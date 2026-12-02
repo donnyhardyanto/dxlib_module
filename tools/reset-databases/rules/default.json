@@ -1,0 +1,7 @@
+{
+  "dev-local":   {"automatic_reset": true,  "skip_confirmation": true,  "wipe": true,  "prune": true},
+  "development": {"automatic_reset": true,  "skip_confirmation": true,  "wipe": true,  "prune": true},
+  "testing":     {"automatic_reset": true,  "skip_confirmation": true,  "wipe": true,  "prune": true},
+  "staging":     {"automatic_reset": false, "skip_confirmation": false, "wipe": false, "prune": false},
+  "production":  {"automatic_reset": false, "skip_confirmation": false, "wipe": false, "prune": false}
+}
