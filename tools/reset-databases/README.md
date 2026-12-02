@@ -234,6 +234,11 @@ JSON: `{"files": [{"name": "a/b.pdf", "sha256": "<64 hex>", "size": 123, "conten
 "metadata": {"kind": "sample"}, "external": true}]}`. A seed function gets a `*SeedContext` with the
 environment, the databases by `NameId` (`*sql.DB`) and the set's files; `Key(name)` gives a file's object key.
 
+`internal/example` is the smallest project part that builds: one migration, one seed file and an alarm on
+stderr. `TestExampleBinaryFromAnEmptyFolder` builds it and runs it from an empty folder with no settings:
+`--version` reports what the binary carries, and `--skip-confirmation` (no environment set, so production)
+is refused before any connection, with the alarm and the audit file as its only traces.
+
 ### Moving an existing tool to the framework
 
 The framework is opt-in: an existing `Config` keeps working unchanged. To move, set `Framework` and give each
