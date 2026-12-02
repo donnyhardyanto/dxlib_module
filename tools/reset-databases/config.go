@@ -1,6 +1,10 @@
 package resetdatabases
 
-import "github.com/donnyhardyanto/dxlib/base"
+import (
+	"io/fs"
+
+	"github.com/donnyhardyanto/dxlib/base"
+)
 
 // Config holds all configuration for the database reset tool
 type Config struct {
@@ -28,6 +32,11 @@ type Config struct {
 
 	// Redis configuration handling (optional)
 	DisableRedisConnections bool // default: true
+
+	// Framework turns on the generic reset framework (environment markers, the rules table, a plan before the
+	// confirmation, migrations up and down, seed files in an object store). nil keeps the behaviour of the tool
+	// before it, unchanged. With it set, the databases must be PostgreSQL and each needs Migrations.
+	Framework *Framework
 }
 
 // DatabaseConfig represents a single database to reset
@@ -47,6 +56,10 @@ type DatabaseConfig struct {
 
 	// DDL output file name
 	DDLOutputFileName string // e.g., "db_my_project_config.sql"
+
+	// Migrations holds the database's migrations (the project's go:embed of a folder of NNNN_name.up.sql and
+	// NNNN_name.down.sql). Used only with Config.Framework, where it replaces CreateDDL and GetSQLContent.
+	Migrations fs.FS
 }
 
 // DatabaseModel interface that all database models must implement

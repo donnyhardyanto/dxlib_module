@@ -31,8 +31,44 @@ func Run(config *Config) {
 		config.DDLOutputFolder = "."
 	}
 
-	// Initialize vault and app
+	if config.Framework != nil {
+		runFramework(config, true)
+		return
+	}
+
 	log.SetFormatSimple()
+	setupVaults()
+
+	app.Set(config.ProjectName,
+		config.ProjectDescription,
+		config.ProjectDescription,
+		false,
+		config.ProjectName+"-debug",
+		"abc",
+	)
+
+	// Setup lifecycle hooks
+	app.App.OnDefineConfiguration = func() error {
+		return defineConfiguration(config)
+	}
+	app.App.OnAfterConfigurationStartAll = func() error {
+		return executeReset(config)
+	}
+	app.App.OnDefineSetVariables = config.OnDefineSetVariables
+	app.App.OnExecute = func() error {
+		return executeSeed(config)
+	}
+	app.App.OnStartStorageReady = nil
+
+	err := app.App.Run()
+	if err != nil {
+		stdos.Exit(1)
+	}
+}
+
+// setupVaults sets the init vault and the encryption vault from the environment; it ends the process when the
+// encryption vault is not named.
+func setupVaults() {
 	app.App.InitVault = vault.NewHashiCorpVault(
 		osUtils.GetEnvDefaultValue("VAULT_ADDRESS", "http://127.0.0.1:8200/"),
 		osUtils.GetEnvDefaultValue("VAULT_TOKEN", " dev-vault-token"),
@@ -65,31 +101,6 @@ func Run(config *Config) {
 		encryptionVaultPath,
 	)
 
-	app.Set(config.ProjectName,
-		config.ProjectDescription,
-		config.ProjectDescription,
-		false,
-		config.ProjectName+"-debug",
-		"abc",
-	)
-
-	// Setup lifecycle hooks
-	app.App.OnDefineConfiguration = func() error {
-		return defineConfiguration(config)
-	}
-	app.App.OnAfterConfigurationStartAll = func() error {
-		return executeReset(config)
-	}
-	app.App.OnDefineSetVariables = config.OnDefineSetVariables
-	app.App.OnExecute = func() error {
-		return executeSeed(config)
-	}
-	app.App.OnStartStorageReady = nil
-
-	err := app.App.Run()
-	if err != nil {
-		stdos.Exit(1)
-	}
 }
 
 // defineConfiguration sets up the configuration phase (extracted from doOnDefineConfiguration)

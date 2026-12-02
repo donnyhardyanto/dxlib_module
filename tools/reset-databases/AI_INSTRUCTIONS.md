@@ -2,6 +2,32 @@
 
 This guide helps AI agents automatically create a database reset tool for any project using the `reset-databases` library.
 
+## Framework mode (`Config.Framework`, v2.2.0 and later)
+
+For a new tool, or when the project asks for environment markers, a plan, migrations or seed files in an
+object store, build it on `Config.Framework`; README.md, "The reset framework", describes both parts. Keep
+to this split:
+
+- **Generic part (this package): never copy or reimplement it** in the project. Markers, the rules table,
+  the plan and its confirmation, skip refusals, migrations up, down and split reports, file checks and the
+  alarm and audit calls all live here.
+- **Project part: data and seed code only.** Write `main.go` as one `Config` value and a `Run` call; embed
+  every migration folder (`NNNN_name.up.sql` and `.down.sql`, each down starting with
+  `-- loses-data: no` or `-- loses-data: <what>`), the seed files, the manifests and, only if it differs from
+  the default, the rules table. Supply `Framework.Alarm` (required) from the project's alarm channels. Seed
+  functions take a `*SeedContext`; they never check the environment themselves, since each seed set names
+  the environments it runs in.
+- **PostgreSQL only** in framework mode; `Migrations` replace `CreateDDL`, `GetSQLContent` and the DDL
+  file.
+- **Never deployed:** do not add the tool to a compose file, a Podman or Kubernetes manifest, an image, a
+  package or a scheduled job, and do not generate one that runs it.
+- **Never weaken a rule to make a run pass:** a marker mismatch, a split chain or a refused skip is resolved
+  by a person (`--set-marker`, the split report), not by a changed rules table or a hand-edited
+  `dxlib_reset.migration_chain`.
+- Check the result with `./<tool> --version` and `./<tool> --plan` against a dev-local target.
+
+The steps below describe the older mode (`Framework` nil), which existing tools keep using.
+
 ## Prerequisites Check
 
 Before creating a reset tool, verify:

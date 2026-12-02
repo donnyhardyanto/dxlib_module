@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs the tests that need a real S3 API (module/user_photo's S3Store) against a throwaway SeaweedFS container.
+# Runs the tests that need a real S3 API (module/user_photo's S3Store, and the reset framework's object store in tools/reset-databases/files) against a throwaway SeaweedFS container.
 #
 #   tools/test-seaweedfs.sh [go test flags...]      e.g. tools/test-seaweedfs.sh -v -run S3
 #
@@ -57,4 +57,4 @@ DXLIB_MODULE_TEST_S3=127.0.0.1:$PORT DXLIB_MODULE_TEST_S3_BUCKET=$BUCKET \
 DXLIB_MODULE_TEST_S3_ADMIN_KEY=$ADMIN_KEY DXLIB_MODULE_TEST_S3_ADMIN_SECRET=$ADMIN_SECRET \
 DXLIB_MODULE_TEST_S3_KEY=$PHOTO_KEY DXLIB_MODULE_TEST_S3_SECRET=$PHOTO_SECRET \
 DXLIB_MODULE_TEST_S3_OTHER_KEY=$OTHER_KEY DXLIB_MODULE_TEST_S3_OTHER_SECRET=$OTHER_SECRET \
-  go test -count=1 "$@" ./module/user_photo/
+  go test -count=1 "$@" ./module/user_photo/ ./tools/reset-databases/files/

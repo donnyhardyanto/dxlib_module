@@ -21,6 +21,11 @@ func RunNoVault(config *Config) {
 		config.DDLOutputFolder = "."
 	}
 
+	if config.Framework != nil {
+		runFramework(config, false)
+		return
+	}
+
 	log.SetFormatSimple()
 
 	app.Set(config.ProjectName,

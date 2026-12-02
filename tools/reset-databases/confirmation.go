@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	stdos "os"
 	"strings"
 )
@@ -11,6 +12,11 @@ import (
 // PromptForConfirmation prompts user for two confirmation keys and validates them
 // Returns error if validation fails or stdin I/O error occurs
 func PromptForConfirmation(key1, key2 string) error {
+	return promptKeys(bufio.NewReader(stdos.Stdin), stdos.Stdout, key1, key2)
+}
+
+// promptKeys asks for the two confirmation keys on the reader and checks them.
+func promptKeys(reader *bufio.Reader, out io.Writer, key1, key2 string) error {
 	// Empty keys would let two presses of Enter confirm a reset
 	if strings.TrimSpace(key1) == "" || strings.TrimSpace(key2) == "" {
 		PrintErrorBanner(
@@ -23,9 +29,7 @@ func PromptForConfirmation(key1, key2 string) error {
 		return errors.New("confirmation keys are not set")
 	}
 
-	reader := bufio.NewReader(stdos.Stdin)
-
-	fmt.Println("Input confirmation key 1?")
+	_, _ = fmt.Fprintln(out, "Input confirmation key 1?")
 	userInputConfirmationKey1, err := reader.ReadString('\n')
 	if err != nil {
 		PrintErrorBanner(
@@ -39,7 +43,7 @@ func PromptForConfirmation(key1, key2 string) error {
 	}
 	userInputConfirmationKey1 = strings.TrimSpace(userInputConfirmationKey1)
 
-	fmt.Println("Input the input confirmation key 2 to confirm:")
+	_, _ = fmt.Fprintln(out, "Input the input confirmation key 2 to confirm:")
 	userInputConfirmationKey2, err := reader.ReadString('\n')
 	if err != nil {
 		PrintErrorBanner(

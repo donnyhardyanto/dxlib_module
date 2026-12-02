@@ -7,7 +7,7 @@ Released under the MIT License; see [LICENSE](LICENSE).
 From v2.0.0 the module path is `github.com/donnyhardyanto/dxlib_module/v2`, as Go requires for a major
 version above 1. Take it with
 
-    go get github.com/donnyhardyanto/dxlib_module/v2@v2.1.0
+    go get github.com/donnyhardyanto/dxlib_module/v2@v2.2.0
 
 and import its packages under that path, for example
 `github.com/donnyhardyanto/dxlib_module/v2/module/session`. A consumer moving from v1.x changes every import
@@ -21,6 +21,13 @@ and credentials from OpenBao with a PostgreSQL connection that follows them (`mo
 v2.1.0 adds, over v2.0.0: TLS for `credentials.RedisConnection` (Valkey over TLS, with an optional client
 certificate), an append-only PostgreSQL audit sink (`module/auth_audit/pgsink`), dxlib v1.135.0 and every other
 dependency at its latest release (klauspost/compress past GO-2026-6865).
+
+v2.2.0 adds, over v2.1.0: the reset framework in `tools/reset-databases` (`Config.Framework`, opt-in):
+environment markers in every store, one rules table per environment, a plan before the confirmation,
+migrations up and down with a report on split chains, and seed files checked by sha256 in an S3-compatible
+store. Existing `resetdb.Config` users are unchanged; the tool's README has the migration note. It also
+takes dxlib v1.136.0, whose own WebSocket copy (crypto/rand mask keys) drops gorilla/websocket v1.5.3 and
+GO-2026-6278 from the module graph.
 
 ## Permission table
 
