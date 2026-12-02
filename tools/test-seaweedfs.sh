@@ -8,6 +8,9 @@
 # use through the credential provider. The anonymous identity may read only the bucket public-test, which a test
 # makes to show that S3Store.Check refuses a bucket readable without a signature.
 #
+# Each bucket is a SeaweedFS collection with volumes of its own, so -volume.max leaves room for the buckets of both
+# packages (8 ran out once the second package made its bucket: HTTP 500 InternalError).
+#
 # PODMAN overrides the container command (default: podman). The container is removed afterwards.
 set -eu
 
@@ -37,7 +40,7 @@ EOF
 cd "$(dirname "$0")/.."
 
 $PODMAN run -d --rm --name "$NAME" -p "127.0.0.1:$PORT:8333" -e S3_CONFIG="$S3_CONFIG" --entrypoint /bin/sh "$IMAGE" -c \
-  'mkdir -p /tmp/data && printf "%s" "$S3_CONFIG" > /tmp/s3.json && exec weed server -dir=/tmp/data -ip=127.0.0.1 -ip.bind=0.0.0.0 -master.volumeSizeLimitMB=64 -volume.max=8 -s3 -s3.port=8333 -s3.config=/tmp/s3.json' >/dev/null
+  'mkdir -p /tmp/data && printf "%s" "$S3_CONFIG" > /tmp/s3.json && exec weed server -dir=/tmp/data -ip=127.0.0.1 -ip.bind=0.0.0.0 -master.volumeSizeLimitMB=64 -volume.max=32 -s3 -s3.port=8333 -s3.config=/tmp/s3.json' >/dev/null
 trap '$PODMAN stop -t 2 "$NAME" >/dev/null 2>&1 || true' EXIT INT TERM
 
 # Ready once the S3 gateway answers HTTP at all; the tests check what it answers. Their admin client then creates
