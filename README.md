@@ -7,7 +7,7 @@ Released under the MIT License; see [LICENSE](LICENSE).
 From v2.0.0 the module path is `github.com/donnyhardyanto/dxlib_module/v2`, as Go requires for a major
 version above 1. Take it with
 
-    go get github.com/donnyhardyanto/dxlib_module/v2@v2.2.0
+    go get github.com/donnyhardyanto/dxlib_module/v2@v2.3.0
 
 and import its packages under that path, for example
 `github.com/donnyhardyanto/dxlib_module/v2/module/session`. A consumer moving from v1.x changes every import
@@ -28,6 +28,12 @@ migrations up and down with a report on split chains, and seed files checked by 
 store. Existing `resetdb.Config` users are unchanged; the tool's README has the migration note. It also
 takes dxlib v1.136.0, whose own WebSocket copy (crypto/rand mask keys) drops gorilla/websocket v1.5.3 and
 GO-2026-6278 from the module graph.
+
+v2.3.0 adds, over v2.2.0: per-tab header tokens, a block on a token mismatch and the client binding in
+`module/session` (every rule off in a zero `Config`; `Store` is unchanged, `Check`, `Resume` and `Unblock` are on
+`ValkeyStore` and the new `TabStore`), the general `auth_audit.Warning` and `Alarm`, and mobile device enrolment
+(`module/device`). It makes `github.com/fxamacker/cbor/v2` (already in the module graph through go-webauthn) a
+direct dependency, for App Attest.
 
 ## Permission table
 
@@ -506,6 +512,91 @@ include the package's `DBStore` tests and a test against the real session store.
 `DXLIB_MODULE_TEST_S3`, `DXLIB_MODULE_TEST_POSTGRES` or `DXLIB_MODULE_TEST_VALKEY`, `go test ./...` skips them.
 `FuzzReencode` feeds the image checks arbitrary bytes (`go test -fuzz FuzzReencode ./module/user_photo/`).
 
+## Mobile devices (`module/device`, v2.3.0)
+
+Enrolment of native app installs (iOS, Android) as devices of a user, each with its own tokens bound to a key
+the device keeps in its Secure Enclave or Android Keystore. `device.New(cfg, conn, registry, audit, alarm,
+verifiers...)` returns a `Manager`; `conn` is a `credentials.RedisConnection`, `registry` a `DBStore` (below) or
+`MemoryStore` (tests), `alarm` an optional `auth_audit.Alarm`.
+
+- **Enrolment**: for a user the service has signed in on the app, `BeginEnrolment` returns a one-time challenge
+  (32 random bytes, base64url; five minutes in Valkey). The install makes a P-256 key pair in the Secure Enclave
+  or Android Keystore and calls `Enrol` with its platform, model, OS version, app version and install date, the
+  public key (DER SubjectPublicKeyInfo), a signature by that key over `EnrolmentMessage(challenge, key)`, and its
+  attestation. The challenge is taken (read and deleted) before anything is checked, so it works once. The device
+  is stored `pending`. Two devices never share a key; a user holds at most `MaxDevicesPerUser` (10) devices that
+  are not revoked.
+- **Attestation**: made over `AttestationChallenge(challenge, key)`, so it vouches for this key and this
+  enrolment, not only for the app. On iOS, `AppAttest` checks the App Attest object as Apple lays out (the chain to
+  Apple's App Attestation Root CA, embedded and checked by its fingerprint at use; the nonce; the key id; the app id
+  `TEAMID.bundle.id`; a zero counter; production, or development when `AllowDevelopment`; the credential id). On
+  Android, `PlayIntegrity` checks a standard Play Integrity token whose request hash is the challenge's hex: the
+  package, the signing certificate, `PLAY_RECOGNIZED`, `MEETS_DEVICE_INTEGRITY` (or `MEETS_STRONG_INTEGRITY`), the
+  age and optionally `LICENSED`; `GooglePlayIntegrity` decodes the token through Google's `decodeIntegrityToken`
+  (build its `Service` with `playintegrity.NewService` and the service account the Play Console links). A platform
+  listed in `RequireAttestation` refuses an install without a passed attestation; elsewhere one without it (a
+  simulator, an emulator, an old device) is enrolled and recorded as such.
+- **Verification**: a pluggable second step proves the install is the user's. A `Verifier` (`OneTimeCode` sends a
+  numeric code through the service's own `CodeSender`, such as an email to the account's address; five attempts,
+  ten minutes, a hash in Valkey) runs through `StartVerification` and `Verify`, which returns the first tokens. A
+  method the service decides itself (an administrator, another enrolled device of the user, a QR code shown in a
+  signed-in web session) calls `Approve(actor, device, method)`; the device then calls `Claim` once, within
+  `ClaimTTL`, with a proof, for its first tokens.
+- **Tokens**: an access token (`AccessTTL`, 10 minutes) and a refresh token (`RefreshTTL`, 30 days), 256-bit
+  random, kept in Valkey as SHA-256 hashes. Every use carries a proof: the device key's signature over
+  `ProofMessage(method, path, unix ms, token, body SHA-256)`, within `ProofSkew` (2 minutes) of the server's clock,
+  each proof accepted once. `Authenticate` refuses a token sent with another device's id, a proof that does not
+  verify with the device key (a token copied to another device), and a proof used twice; each is reported.
+  `Refresh` rotates both tokens; a refresh token used a second time ends every token of the device (it verifies
+  again) and is reported, and `Refresh` reads the registry, so a revoked device gets no new tokens.
+- **Revocation**: `List` returns a user's devices; `Revoke(actor, user, device, reason)` marks the device revoked
+  in the registry, ends its tokens in Valkey at once and marks the device revoked there. Every later step of a
+  revoked device (a token, a verification, an approval, a claim) is refused and reported.
+- **Audit and alarm**: every enrolment, failed enrolment, verification, failed verification, token issue,
+  refused token use and revocation goes to the `auth_audit.Sink` (`device_*` kinds; an unknown or expired token is
+  a normal end and is not audited). The refusals a working app never causes go to the `Alarm` as warnings
+  (`device_token_wrong_device`, `device_proof_invalid`, `device_proof_replayed`, `device_revoked_used`,
+  `device_refresh_reused`, `device_enrol_signature`, `device_attestation_refused`,
+  `device_verification_refused`), never with a token, a token hash or a key.
+- **Valkey**: give the module a prefix of its own. Its ACL user needs the same commands as the session store's
+  (above). Keys: `c:` challenges, `a:` and `r:` tokens, `d:` a device's token set, `k:` a device's key and state,
+  `g:` approvals waiting for a claim, `p:` proofs seen, and the `OneTimeCode`'s `o:` under its own prefix.
+- **The app's side**: build `EnrolmentMessage` and `ProofMessage` byte for byte as their comments say, sign with
+  ECDSA P-256 over SHA-256 (`SecureEnclave.P256.Signing` on iOS, `SHA256withECDSA` with an Android Keystore key),
+  and send signatures as ASN.1 DER. `TestMessagesAreFixed` pins both layouts.
+
+`DBStore` keeps the devices in a PostgreSQL table the service names (`NewDBStore(db, "schema.table")`, with a
+role holding `SELECT, INSERT, UPDATE` on it); enrolments of one user are serialised by a transaction-level advisory
+lock, so the device limit holds under concurrent enrolments:
+
+    CREATE TABLE <schema>.<table> (
+        id                 uuid PRIMARY KEY,
+        user_uuid          uuid NOT NULL,
+        platform           text NOT NULL,
+        model              text NOT NULL,
+        os_version         text NOT NULL,
+        app_version        text NOT NULL,
+        installed_at       timestamptz,
+        enrolled_at        timestamptz NOT NULL,
+        public_key         text NOT NULL,          -- base64 DER SubjectPublicKeyInfo
+        key_id             text NOT NULL UNIQUE,   -- hex SHA-256 of the public key
+        attestation_format text NOT NULL,
+        attestation_detail text NOT NULL,          -- JSON object
+        status             text NOT NULL,
+        verified_method    text NOT NULL,
+        verified_by        text NOT NULL,
+        verified_at        timestamptz,
+        revoked_by         text NOT NULL,
+        revoke_reason      text NOT NULL,
+        revoked_at         timestamptz,
+        last_seen_at       timestamptz
+    );
+    CREATE INDEX ON <schema>.<table> (user_uuid);
+
+Tests: the attestation checks run offline against a certificate chain each test makes (`go test
+./module/device`); the flows run against Valkey (`tools/test-valkey.sh`) and the table against PostgreSQL
+(`tools/test-postgres.sh`).
+
 ## Credentials from OpenBao (`module/credentials`)
 
 `credentials.OpenBao` is the `credentials.Provider` a service ships: every Valkey, PostgreSQL and object-storage
@@ -571,7 +662,7 @@ leaves no session behind and the role can be dropped:
 ### PostgreSQL connections (`credentials.PostgresConnection`)
 
 The PostgreSQL counterpart of `RedisConnection`: a dxlib `databases.DXDatabase` pool opened with the provider's
-credential. Its `Tx` is the one the `DBStore`s of `module/password`, `module/passkey` and `module/user_photo` take:
+credential. Its `Tx` is the one the `DBStore`s of `module/password`, `module/passkey`, `module/user_photo` and `module/device` take:
 
     db := credentials.NewPostgresConnection("login", "db.example.test:5432", "app", "postgres/app", p)
     db.ConnectionOptions = "sslmode=verify-full sslrootcert=/etc/ssl/db-ca.pem"
