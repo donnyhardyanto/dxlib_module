@@ -144,6 +144,56 @@ session store and `RedisConnection` with a prefix-limited user over it, and chec
 certificate, a missing server name or plain TCP all fail at the trial connection. Without
 `DXLIB_MODULE_TEST_VALKEY` (and `DXLIB_MODULE_TEST_VALKEY_TLS` for the TLS tests) set, `go test ./...` skips them.
 
+### Per-tab header token, mismatch block and client binding (v2.3.0)
+
+Every rule below is off in a zero `Config`, so a service that sets none of the new fields keeps today's behaviour,
+keys and ACL. They need no new Valkey command: the ACL above stays as it is.
+
+- **Tab tokens** (`Config.TabTokenHeader`, for example `X-Session-Token`): `Create` returns, besides the cookie, a
+  random 256-bit token for the tab that logged in (`Session.TabToken`), and `Resume` issues one more from the cookie
+  alone, for a page that was loaded or reloaded (the page lost its in-memory token). The page keeps the token in
+  memory only, never in storage or a cookie, and sends it in that header. `Check(ctx, cfg.RequestFrom(r, addr))`
+  accepts a request only when its cookie and its header token belong to the same live session, and slides the
+  idle TTL. Each tab holds its own; a session keeps at most `MaxTabsPerSession` (default 64), and past it the
+  least recently used one is retired. Valkey keeps only SHA-256 hashes: a JSON list in the session hash (field
+  `tt`) and an index key `<KeyPrefix>h:<hash>` per token (session id, user, and a retired mark once its session
+  ends), living for the session's absolute lifetime so a token of an ended session is told apart from one never
+  issued. `Rotate` moves every tab to the new session.
+- **Mismatch** (refused with `ErrTabTokenMismatch`, written to the audit Sink as `session_violation`, and sent to
+  `Config.Alarm` as an `auth_audit.Warning`): a live session's cookie with no tab token
+  (`tab_token_missing`), with one this store never issued (`tab_token_unknown`) or with another user's live
+  session's token (`tab_token_other_session`), and the reverse, a live session's tab token without its cookie
+  (`session_cookie_missing`). With `BlockClientAddress` and/or `BlockUserAccount` on, the client address and the
+  account involved are blocked for `BlockDuration` (default 15 minutes): `Check`, `Resume` and `Create` refuse
+  them with `ErrBlocked` until it runs out or `Unblock` lifts it. Blocks live in Valkey
+  (`<KeyPrefix>ba:<SHA-256 of the address>`, `<KeyPrefix>bu:<user uuid>`).
+- **Not a mismatch** (`ErrStaleTab`, nothing blocked or reported; the page reloads and resumes): a tab token of a
+  session that ended (logout, expiry, a binding rule) or that was retired, one of another live session of the same
+  user (a second login in the same browser), a request that left a tab with the cookie of a session rotated in the
+  last minute, and a session that started before tab tokens were turned on. An unknown or malformed cookie alone
+  is `ErrNotFound`/`ErrInvalidToken`, never a block, so stray traffic blocks nobody.
+- **Client binding** (`EndOnClientAddressChange`, `EndOnUserAgentChange`): `Create` keeps the SHA-256 of the
+  login's client address and User-Agent in the session; a `Check` or `Resume` from another address or with another
+  User-Agent ends the session (`ErrSessionEnded`), audited as `session_ended` and sent to the Alarm. Off, they go
+  to the audit record only, as before.
+- **Limits**: `IdleTTL` and `AbsoluteTTL` stay as they are (for example 30 minutes and 12 hours). Every sign-in
+  issues a new cookie token, CSRF token and tab token; a cookie planted before sign-in is never adopted.
+- **The CSRF token**: a request that carries the tab token in a custom header is already one a cross-site page
+  cannot send (a custom header needs a CORS preflight, and the token is not readable from another origin), so with
+  tab tokens on `CheckCSRF` is optional; it stays for services that use it, and both may be checked.
+- **What a tab token does and does not stop**: it stops cross-site requests, a tab of an ended session, and a
+  token copied between sessions or users. `Resume` mints one from the cookie alone, so a stolen cookie can mint
+  one too: against cookie theft, turn on the client binding. Make `Resume` the first call of every page load, on a
+  same-origin `POST` route, and rate-limit it per client address.
+- **Routes**: call `Check` on every API route. `Get` still checks the cookie alone, for routes the page cannot add
+  a header to (an `<img>`, as `user_photo.Handler`, or a download link): keep such routes read-only.
+- **The client address** is the service's view of the caller (behind a proxy, the address the proxy reports). The
+  package never reads `r.RemoteAddr` or a forwarding header itself.
+- **Alarm**: `auth_audit.Alarm` (`AlarmFunc` adapts a function, `MemoryAlarm` is for tests) receives a `Warning`
+  with the rule (`Kind`), the user, the session's public id, the client address, the User-Agent, the reason and
+  the action taken; never a token or a token hash. It runs on the request's path after the refusal is decided,
+  so keep it quick; a panic in it is logged and the refusal stands.
+
 ## Audit store in PostgreSQL (`module/auth_audit/pgsink`)
 
 `pgsink.DBSink` is an `auth_audit.Sink` that writes each event as one row of a table the service names. It is a

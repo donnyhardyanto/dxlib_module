@@ -26,6 +26,19 @@ const (
 	CredentialRemoved    Kind = "credential_removed"
 	PhotoChanged         Kind = "photo_changed"
 	PhotoRemoved         Kind = "photo_removed"
+	// SessionViolation: a request broke a session rule (a tab token that does not match the cookie, a changed
+	// client address or User-Agent, a blocked address or user). Reason names the rule; Detail the facts.
+	SessionViolation Kind = "session_violation"
+	// SessionEnded: a session ended by the store itself because a request broke a binding rule.
+	SessionEnded Kind = "session_ended"
+	// The mobile device enrolment events (module/device).
+	DeviceEnrolled     Kind = "device_enrolled"
+	DeviceEnrolFailed  Kind = "device_enrol_failed"
+	DeviceVerified     Kind = "device_verified"
+	DeviceVerifyFailed Kind = "device_verify_failed"
+	DeviceRevoked      Kind = "device_revoked"
+	DeviceTokenIssued  Kind = "device_token_issued"
+	DeviceTokenRefused Kind = "device_token_refused"
 )
 
 // Outcome is whether the step did what it was asked to.

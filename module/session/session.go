@@ -8,6 +8,10 @@
 // (RevokeAll). The database stays the authority: the profile in a session is a cache, rebuilt through a
 // ProfileLoader when it is missing.
 //
+// With Config.TabTokenHeader set, each tab also holds a token of its own, sent in a header and kept in memory by
+// the page; Check accepts a request only when the cookie and the tab token belong to the same session, and refuses,
+// reports (Config.Alarm) and optionally blocks the address and account otherwise (tabs.go, README).
+//
 // Every key starts with Config.KeyPrefix, so the Valkey user can be limited to that prefix by ACL. Run Valkey with
 // maxmemory-policy noeviction, so sessions are never dropped silently. One node or a Sentinel-managed primary;
 // Valkey Cluster is not supported (the scripts touch keys found in the per-user set).
@@ -28,6 +32,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/donnyhardyanto/dxlib_module/v2/module/auth_audit"
 )
 
 // Profile is the user's data a session carries. The database is its authority.
@@ -53,7 +59,11 @@ type Session struct {
 	UserUUID   string
 	AuthMethod string
 	// CSRFToken is sent to the page and checked on every state-changing request (CheckCSRF). Empty in List.
-	CSRFToken      string
+	CSRFToken string
+	// TabToken is the per-tab header token, set by Create and Resume when Config.TabTokenHeader is set, and empty
+	// otherwise (and in Get, Check, Rotate and List). Hand it to the page in the response body; the page keeps it
+	// in memory only and sends it in the Config.TabTokenHeader header. Never put it in a cookie or storage.
+	TabToken       string
 	CreatedAt      time.Time
 	AbsoluteExpiry time.Time
 	Profile        Profile
@@ -73,7 +83,9 @@ type LoginInfo struct {
 	// AuthMethod names how the user proved who they are ("password", "passkey"); lower case letters, digits, _ and -.
 	AuthMethod string
 	Profile    Profile
-	// ClientAddress and UserAgent go to the audit record only.
+	// ClientAddress and UserAgent go to the audit record. Their SHA-256 is kept in the session as well, so that
+	// Check can end the session when either changes (Config.EndOnClientAddressChange, EndOnUserAgentChange). The
+	// client address is the service's view of the caller (behind a proxy, the address the proxy reports).
 	ClientAddress string
 	UserAgent     string
 	// AuditDetail adds facts of the login to its audit record (for example the passkey used). Its keys never
@@ -174,6 +186,30 @@ type Config struct {
 	// OperationTimeout bounds propagation and its fail-closed delete, which run even when the caller's request
 	// context has ended (the database change is already committed). Default 5 seconds.
 	OperationTimeout time.Duration
+
+	// TabTokenHeader turns on the per-tab header token when set: the name of the request header that carries it,
+	// for example "X-Session-Token". Create and Resume then issue a token for one tab (Session.TabToken), and Check
+	// accepts a request only when its cookie and its header token belong to the same session. Empty (the
+	// default): no tab tokens, and Check checks the cookie alone.
+	TabTokenHeader string
+	// MaxTabsPerSession caps the tab tokens a session keeps; past it the least recently used one is retired (its
+	// tab is answered ErrStaleTab and reloads). Default 64.
+	MaxTabsPerSession int
+	// BlockClientAddress and BlockUserAccount block, for BlockDuration, the client address and the user account
+	// of a request refused for a tab token mismatch: Check, Resume and Create refuse them with ErrBlocked until
+	// it runs out. Both off by default (a mismatch is then refused and reported only).
+	BlockClientAddress bool
+	BlockUserAccount   bool
+	// BlockDuration is how long a block lasts. Default 15 minutes.
+	BlockDuration time.Duration
+	// EndOnClientAddressChange and EndOnUserAgentChange end a session when a request reaches Check or Resume from
+	// another client address, or with another User-Agent, than its login; the request is refused with
+	// ErrSessionEnded and reported. Off by default: the address and User-Agent then go to the audit record only.
+	EndOnClientAddressChange bool
+	EndOnUserAgentChange     bool
+	// Alarm receives a warning for every mismatch and every session ended by a binding rule (also written to the
+	// audit Sink). Optional.
+	Alarm auth_audit.Alarm
 }
 
 const (
@@ -181,6 +217,8 @@ const (
 	DefaultIdleTTL          = 15 * time.Minute
 	DefaultAbsoluteTTL      = 12 * time.Hour
 	DefaultOperationTimeout = 5 * time.Second
+	DefaultMaxTabs          = 64
+	DefaultBlockDuration    = 15 * time.Minute
 )
 
 var (
@@ -188,6 +226,7 @@ var (
 	authMethodPattern = regexp.MustCompile(`^[a-z0-9_\-]{1,32}$`)
 	sessionIDPattern  = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	cookieNamePattern = regexp.MustCompile(`^__Host-[A-Za-z0-9_\-]{1,64}$`)
+	headerNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9\-]{0,63}$`)
 )
 
 func (c Config) withDefaults() (Config, error) {
@@ -214,6 +253,30 @@ func (c Config) withDefaults() (Config, error) {
 	}
 	if c.IdleTTL > c.AbsoluteTTL {
 		return c, fmt.Errorf("session: IdleTTL (%s) is longer than AbsoluteTTL (%s)", c.IdleTTL, c.AbsoluteTTL)
+	}
+	if c.TabTokenHeader != "" {
+		if !headerNamePattern.MatchString(c.TabTokenHeader) {
+			return c, fmt.Errorf("session: Config.TabTokenHeader %q must be 1 to 64 letters, digits or -", truncate(c.TabTokenHeader, 70))
+		}
+		switch strings.ToLower(c.TabTokenHeader) {
+		case "cookie", "authorization", "host", "origin", "referer", "user-agent", "content-type", "content-length":
+			return c, fmt.Errorf("session: Config.TabTokenHeader %q is a standard header; name one of your own, for example X-Session-Token", c.TabTokenHeader)
+		}
+	}
+	if c.MaxTabsPerSession == 0 {
+		c.MaxTabsPerSession = DefaultMaxTabs
+	}
+	if c.MaxTabsPerSession < 1 || c.MaxTabsPerSession > 1024 {
+		return c, fmt.Errorf("session: Config.MaxTabsPerSession %d must be 1 to 1024", c.MaxTabsPerSession)
+	}
+	if c.BlockDuration == 0 {
+		c.BlockDuration = DefaultBlockDuration
+	}
+	if c.BlockDuration < time.Millisecond {
+		return c, fmt.Errorf("session: Config.BlockDuration (%s) must be at least 1ms", c.BlockDuration)
+	}
+	if (c.BlockClientAddress || c.BlockUserAccount) && c.TabTokenHeader == "" {
+		return c, errors.New("session: Config.BlockClientAddress and BlockUserAccount block on a tab token mismatch, so they need Config.TabTokenHeader")
 	}
 	return c, nil
 }

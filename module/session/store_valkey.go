@@ -68,16 +68,43 @@ local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local function n(x) return string.format('%.0f', x) end
 `
 
-// KEYS: session, index, version marker. ARGV: uuid, method, csrf, profile, version, idle ms, absolute ms, id.
+// luaTabs reads and retires a session's tab tokens. A session hash keeps them in the field 'tt' as a JSON list of
+// {hex SHA-256 of the tab token, last use in ms}; each also has an index key prefix .. 'h:' .. hash holding the
+// session id (s) and user (u), and x = '1' once its session ended or the token was retired. The index key lives
+// for the session's absolute lifetime, so a token of an ended session is told apart from one never issued.
+const luaTabs = `
+local function tabsOf(raw)
+  if (not raw) or raw == '' then return {} end
+  local ok, t = pcall(cjson.decode, raw)
+  if ok and type(t) == 'table' then return t end
+  return {}
+end
+local function retireTabs(prefix, raw)
+  for _, e in ipairs(tabsOf(raw)) do
+    if type(e) == 'table' and e[1] then redis.call('HSET', prefix .. 'h:' .. e[1], 'x', '1') end
+  end
+end
+`
+
+// KEYS: session, index, version marker, and the first tab token's index key when ARGV[11] is set. ARGV: uuid,
+// method, csrf, profile, version, idle ms, absolute ms, id, client address hash, User-Agent hash, tab token hash.
 // Returns {created, absolute expiry, 1 when the profile was stored or 0 when it is older than the propagated one}.
 const scriptCreate = luaNow + `
 local idle, abs = tonumber(ARGV[6]), tonumber(ARGV[7])
 if redis.call('EXISTS', KEYS[1]) == 1 then return redis.error_reply('SESSION_TOKEN_COLLISION') end
+if ARGV[11] ~= '' and redis.call('EXISTS', KEYS[4]) == 1 then return redis.error_reply('SESSION_TAB_TOKEN_COLLISION') end
 local ta = now + abs
 local mv = tonumber(redis.call('HGET', KEYS[3], 'pv') or '')
 local fresh = (not mv) or tonumber(ARGV[5]) >= mv
 redis.call('HSET', KEYS[1], 'u', ARGV[1], 'm', ARGV[2], 'c', ARGV[3], 't0', n(now), 'ta', n(ta))
 if fresh then redis.call('HSET', KEYS[1], 'p', ARGV[4], 'pv', ARGV[5]) end
+if ARGV[9] ~= '' then redis.call('HSET', KEYS[1], 'ah', ARGV[9]) end
+if ARGV[10] ~= '' then redis.call('HSET', KEYS[1], 'uh', ARGV[10]) end
+if ARGV[11] ~= '' then
+  redis.call('HSET', KEYS[1], 'tt', cjson.encode({{ARGV[11], n(now)}}))
+  redis.call('HSET', KEYS[4], 's', ARGV[8], 'u', ARGV[1])
+  redis.call('PEXPIRE', KEYS[4], n(abs))
+end
 redis.call('PEXPIRE', KEYS[1], n(math.min(idle, abs)))
 redis.call('SADD', KEYS[2], ARGV[8])
 if redis.call('PTTL', KEYS[2]) < abs then redis.call('PEXPIRE', KEYS[2], n(abs)) end
@@ -86,11 +113,12 @@ return {n(now), n(ta), 0}
 `
 
 // KEYS: session. ARGV: idle ms, prefix, id.
-const scriptGet = luaNow + `
+const scriptGet = luaNow + luaTabs + `
 local v = redis.call('HMGET', KEYS[1], 'u', 'm', 'c', 't0', 'ta', 'p', 'pv')
 if not v[1] then return false end
 local ta = tonumber(v[5])
 if (not ta) or ta <= now then
+  retireTabs(ARGV[2], redis.call('HGET', KEYS[1], 'tt'))
   redis.call('DEL', KEYS[1])
   redis.call('SREM', ARGV[2] .. 'u:' .. v[1], ARGV[3])
   return false
@@ -101,12 +129,15 @@ return v
 
 // KEYS: old session, new session, version marker. ARGV: prefix, old id, new id, new csrf, idle ms,
 // profile (empty: keep), version (empty: keep). A given profile older than the cached or propagated one is ignored.
-const scriptRotate = luaNow + `
+// The client binding and the tab tokens move to the new session, so every open tab keeps working.
+const scriptRotate = luaNow + luaTabs + `
 local v = redis.call('HMGET', KEYS[1], 'u', 'm', 't0', 'ta', 'p', 'pv')
 if not v[1] then return false end
 local idx = ARGV[1] .. 'u:' .. v[1]
 local ta = tonumber(v[4])
+local b = redis.call('HMGET', KEYS[1], 'ah', 'uh', 'tt')
 if (not ta) or ta <= now then
+  retireTabs(ARGV[1], b[3])
   redis.call('DEL', KEYS[1])
   redis.call('SREM', idx, ARGV[2])
   return false
@@ -118,28 +149,45 @@ if ARGV[6] ~= '' and ((not mv) or tonumber(ARGV[7]) >= mv) and ((not pv) or tonu
 redis.call('HSET', KEYS[2], 'u', v[1], 'm', v[2], 'c', ARGV[4], 't0', v[3], 'ta', v[4])
 if p then redis.call('HSET', KEYS[2], 'p', p) end
 if pv then redis.call('HSET', KEYS[2], 'pv', pv) end
+if b[1] then redis.call('HSET', KEYS[2], 'ah', b[1]) end
+if b[2] then redis.call('HSET', KEYS[2], 'uh', b[2]) end
+if b[3] then
+  redis.call('HSET', KEYS[2], 'tt', b[3])
+  for _, e in ipairs(tabsOf(b[3])) do
+    if type(e) == 'table' and e[1] then redis.call('HSET', ARGV[1] .. 'h:' .. e[1], 's', ARGV[3]) end
+  end
+end
 redis.call('PEXPIRE', KEYS[2], n(math.min(tonumber(ARGV[5]), ta - now)))
 redis.call('DEL', KEYS[1])
 redis.call('SREM', idx, ARGV[2])
 redis.call('SADD', idx, ARGV[3])
+if b[3] then
+  -- For a minute, a request still carrying the old cookie and a tab token is stale rather than a mismatch.
+  redis.call('HSET', ARGV[1] .. 'r:' .. ARGV[2], 's', ARGV[3])
+  redis.call('PEXPIRE', ARGV[1] .. 'r:' .. ARGV[2], 60000)
+end
 return {v[1], v[2], ARGV[4], v[3], v[4], p, pv}
 `
 
 // KEYS: session. ARGV: prefix, id, owner uuid (empty: any owner). Returns the owner's uuid, or false.
-const scriptDelete = `
+const scriptDelete = luaTabs + `
 local u = redis.call('HGET', KEYS[1], 'u')
 if not u then return false end
 if ARGV[3] ~= '' and u ~= ARGV[3] then return false end
+retireTabs(ARGV[1], redis.call('HGET', KEYS[1], 'tt'))
 redis.call('DEL', KEYS[1])
 redis.call('SREM', ARGV[1] .. 'u:' .. u, ARGV[2])
 return u
 `
 
 // KEYS: index. ARGV: prefix. Returns the number of sessions deleted.
-const scriptDeleteAll = `
+const scriptDeleteAll = luaTabs + `
 local ids = redis.call('SMEMBERS', KEYS[1])
 local count = 0
-for _, id in ipairs(ids) do count = count + redis.call('DEL', ARGV[1] .. 's:' .. id) end
+for _, id in ipairs(ids) do
+  retireTabs(ARGV[1], redis.call('HGET', ARGV[1] .. 's:' .. id, 'tt'))
+  count = count + redis.call('DEL', ARGV[1] .. 's:' .. id)
+end
 redis.call('DEL', KEYS[1])
 return count
 `
@@ -293,9 +341,24 @@ func (s *ValkeyStore) Create(ctx context.Context, login LoginInfo) (string, *Ses
 	if err != nil {
 		return "", nil, err
 	}
-	res, err := s.run(ctx, "session create", scriptCreate,
-		[]string{s.sessionKey(id), s.indexKey(userUUID), s.versionKey(userUUID)},
-		userUUID, login.AuthMethod, csrf, profile, version, ms(s.cfg.IdleTTL), ms(s.cfg.AbsoluteTTL), id)
+	if berr := s.refuseBlockedLogin(ctx, userUUID, login.ClientAddress); berr != nil {
+		if aerr := s.writeAudit(ctx, auth_audit.Event{Kind: auth_audit.LoginFailed, UserUUID: userUUID, Outcome: auth_audit.OutcomeFailed, Reason: berr.Error(), Detail: detail}); aerr != nil {
+			return "", nil, errors.Join(berr, aerr)
+		}
+		return "", nil, berr
+	}
+	keys := []string{s.sessionKey(id), s.indexKey(userUUID), s.versionKey(userUUID)}
+	tabToken, tabHash := "", ""
+	if s.cfg.TabTokenHeader != "" {
+		if tabToken, err = NewToken(); err != nil {
+			return "", nil, err
+		}
+		tabHash = hashText(tabToken)
+		keys = append(keys, s.tabKey(tabHash))
+	}
+	res, err := s.run(ctx, "session create", scriptCreate, keys,
+		userUUID, login.AuthMethod, csrf, profile, version, ms(s.cfg.IdleTTL), ms(s.cfg.AbsoluteTTL), id,
+		hashOptional(login.ClientAddress), hashOptional(login.UserAgent), tabHash)
 	if err != nil {
 		err = fmt.Errorf("session: login refused, the session store could not save the session: %w", err)
 		if aerr := s.writeAudit(ctx, auth_audit.Event{Kind: auth_audit.LoginFailed, UserUUID: userUUID, Outcome: auth_audit.OutcomeFailed, Reason: err.Error(), Detail: detail}); aerr != nil {
@@ -307,7 +370,7 @@ func (s *ValkeyStore) Create(ctx context.Context, login LoginInfo) (string, *Ses
 	if len(arr) != 3 {
 		return "", nil, fmt.Errorf("session create: unexpected reply from Valkey (%T, %d items)", res, len(arr))
 	}
-	sess := &Session{ID: id, UserUUID: userUUID, AuthMethod: login.AuthMethod, CSRFToken: csrf,
+	sess := &Session{ID: id, UserUUID: userUUID, AuthMethod: login.AuthMethod, CSRFToken: csrf, TabToken: tabToken,
 		CreatedAt: msTime(arr[0]), AbsoluteExpiry: msTime(arr[1]), Profile: login.Profile}
 	if arr[2] == int64(0) {
 		// The profile the login read is older than a change already propagated: take the current one from the
