@@ -2,6 +2,17 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-021: the lockout status of a locked account reported 0 failed attempts
+
+- **Reported**: 2026-12-03, by the line-by-line audit of module/account_lockout.
+- **Cause**: `GetLockoutStatus` filled `failed_attempts` from the failed-attempt counter. `lockAccount` resets
+  that counter right after it sets the lock (so a wrong password after the lock ends does not re-lock at once), so
+  a locked account showed 0, or only the attempts made since. The count that locked it is kept in the lock's own
+  `failed_count` field, which nothing read.
+- **Fixed**: 2026-12-03. `failed_attempts` is read from the lock's `failed_count`. `lockout_reason` is unchanged.
+  Test: `TestLockoutStatusOfALockedAccountKeepsItsFailedAttempts` (Valkey; reported 0 for 5 before the fix);
+  `tools/test-valkey.sh` runs `./module/account_lockout/` from now on.
+
 ## BUG-004: passkey DBStore.Add can store more passkeys than maxPerUser under concurrent adds
 
 - **Reported**: 2026-12-03, found while writing the device registry's limit check (`module/device`). Present since

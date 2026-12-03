@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/donnyhardyanto/dxlib/log"
+	goredis "github.com/go-redis/redis/v8"
 )
 
 const (
@@ -204,6 +205,19 @@ func (al *DXMAccountLockout) ResetCounterRedis(userID int64) error {
 	}
 
 	return nil
+}
+
+// lockedFailedCountRedis returns the failed attempt count the user's lock was set with (its failed_count
+// field), or 0 when the user is not locked or the lock does not carry one.
+func (al *DXMAccountLockout) lockedFailedCountRedis(userID int64) (int64, error) {
+	s, err := al.Redis.Connection.HGet(al.Redis.Context, al.redisKeyLockedForUser(userID), "failed_count").Result()
+	if err == goredis.Nil || (err == nil && s == "") {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(s, 10, 64)
 }
 
 // GetFailedAttemptCountRedis gets current failed attempt count

@@ -224,8 +224,9 @@ func (al *DXMAccountLockout) GetLockoutStatus(userID int64) (utils.JSON, error) 
 		unlockAt := time.Now().Add(time.Duration(remainingSeconds) * time.Second)
 		status["unlock_at"] = unlockAt.Format(time.RFC3339)
 
-		// Get failed attempt count
-		count, _ := al.GetFailedAttemptCountRedis(userID)
+		// The failed attempts that locked the account, as the lock keeps them: the counter is reset right after
+		// locking, so it holds only the attempts made since.
+		count, _ := al.lockedFailedCountRedis(userID)
 		status["failed_attempts"] = count
 		status["lockout_reason"] = "EXCEEDED_FAILED_ATTEMPTS"
 	}
