@@ -5,6 +5,8 @@
 #
 # VALKEY_TEST_PACKAGES narrows the run to some of those packages, e.g.
 # VALKEY_TEST_PACKAGES="./module/session/" tools/test-valkey.sh -count=20
+# Under heavy-lock, set it after the "--" (a runner does not get the caller's environment):
+# heavy-lock dxlib-module:test-valkey -- env VALKEY_TEST_PACKAGES=./module/session/ tools/test-valkey.sh -count=20
 #
 # PODMAN overrides the container command (it may be several words). By default it is "agentq podman" on macOS,
 # where containers run in agentq's Podman machine, and plain podman on Linux (a runner), where podman runs natively.
