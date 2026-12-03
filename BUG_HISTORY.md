@@ -10,14 +10,21 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
   the request names without the scope check the edits got for BUG-015. A member of a non-root organization can
   create organizations under a sibling organization, under one deeper in the tree, or under an id that does not
   exist (the table has no foreign key to stop it); with no parent at all the new organization sits beside the
-  root, outside every scope but the root's. `OrganizationEdit` also lets a non-root caller set `parent_id` to
-  null, detaching one of its children the same way.
+  root, outside every scope but the root's. (This entry first said `OrganizationEdit` also let a non-root caller
+  detach a child by sending `parent_id` null. It did not: dxlib drops a null from `new` before the update, so such
+  an edit changed nothing and answered success.)
 - **Fixed**: 2026-12-03, on the owner's word that the scope approved for BUG-015 extends to create. The three
   creates check the parent with the rule the edits use (not deleted, in the caller's scope, else 404
-  `PARENT_ORGANIZATION_NOT_FOUND`); a create without a parent, and an edit setting `parent_id` to null, are
-  refused with 400 `PARENT_ID_REQUIRED` unless the caller is a member of the root organization. A bulk upload
-  reads every row and checks every parent before it creates any. Test:
-  `TestOrganizationCreateParentIsScopedToTheCaller` (10 cases fail on the code before the fix).
+  `PARENT_ORGANIZATION_NOT_FOUND`); a create without a parent is refused with 400 `PARENT_ID_REQUIRED` unless the
+  caller is a member of the root organization. An edit sending `parent_id` null for a row that has a parent gets
+  the same 400, as the owner chose: it says the null is not applied instead of answering success for nothing. A
+  bulk upload reads every row and checks every parent before it creates any. Test:
+  `TestOrganizationCreateParentIsScopedToTheCaller` (10 cases fail on the code before the fix; "edit sets null
+  parent" fails there only for the missing 400, the row was never detached).
+- **Follow-up**, 2026-12-03, from review of the fix: an edit that sends the row's own parent back unchanged (a
+  client echoing the row it read) is not checked, by id, by uid and as null for an organization without a
+  parent; before, the caller's own organization could not be edited that way, since its parent is outside the
+  caller's scope (404). Test: `TestOrganizationEditAcceptsTheRowsOwnParentSentBack`.
 
 ## BUG-017: the edit handlers wrote the row's id, uid, soft-delete flag and audit fields sent in new
 
@@ -45,6 +52,10 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
 - **Fixed**: 2026-12-03. Both edits walk up from the new parent and answer 400 `CIRCULAR_REFERENCE` when they
   reach the organization edited; a stored chain that already loops is an error naming where. Test:
   `TestOrganizationEditRefusesAParentThatMakesACycle`.
+- **Follow-up**, 2026-12-03, from review of the fix: edit by uid checked only `parent_uid`; a `parent_id` sent
+  in `new` beside it, or alone, went to the update unchecked. Now a `parent_id` beside `parent_uid` is replaced
+  by the one resolved from the uid, and one sent alone gets the checks of the edit by id (cycle, scope). Test:
+  `TestOrganizationEditRefusesAParentThatMakesACycle/by_uid,_parent_id_sent_raw:_its_grandchild`.
 
 ## BUG-015: the organization read, edit and delete endpoints served any organization to any caller
 
@@ -57,6 +68,9 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
 - **Fixed**: 2026-12-03. Each of them checks the organization named, and a new parent, against the same scope
   as the search; one outside it is answered 404, as if absent, so ids, uids and codes cannot be probed.
   Test: `TestOrganizationEndpointsAreScopedToTheCallersOrganization`.
+- **Follow-up**, 2026-12-03, from review of the fix: edit by uid let a raw `parent_id` in `new` move a child
+  outside the scope; it is checked now (see BUG-016). Test: the cases `move child under sibling by uid, parent_id
+  sent raw` and `... beside parent_uid` of the same test.
 
 ## BUG-013: SelfLoginCaptchaV3 panicked when the request carried no pre-key data
 

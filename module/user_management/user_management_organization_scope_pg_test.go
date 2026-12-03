@@ -122,6 +122,8 @@ func TestOrganizationEndpointsAreScopedToTheCallersOrganization(t *testing.T) {
 		{"edit by uid sibling", 2, um.OrganizationEditByUidHandler, map[string]any{"uid": "uid-b", "new": utils.JSON{"name": "taken over"}}, 404},
 		{"move child under sibling", 2, um.OrganizationEdit, map[string]any{"id": int64(3), "new": utils.JSON{"parent_id": float64(5)}}, 404},
 		{"move child under sibling by uid", 2, um.OrganizationEditByUidHandler, map[string]any{"uid": "uid-a-child", "new": utils.JSON{"parent_uid": "uid-b"}}, 404},
+		{"move child under sibling by uid, parent_id sent raw", 2, um.OrganizationEditByUidHandler, map[string]any{"uid": "uid-a-child", "new": utils.JSON{"parent_id": float64(5)}}, 404},
+		{"move child under sibling by uid, parent_id beside parent_uid", 2, um.OrganizationEditByUidHandler, map[string]any{"uid": "uid-a-child", "new": utils.JSON{"parent_uid": "uid-a", "parent_id": float64(5)}}, 200},
 		{"delete sibling", 2, um.OrganizationDelete, map[string]any{"id": int64(5)}, 404},
 		{"delete grandchild", 2, um.OrganizationDelete, map[string]any{"id": int64(4)}, 404},
 		{"edit child", 2, um.OrganizationEdit, map[string]any{"id": int64(3), "new": utils.JSON{"name": "A child renamed"}}, 200},
@@ -175,6 +177,7 @@ func TestOrganizationEditRefusesAParentThatMakesACycle(t *testing.T) {
 		{"by uid: its child", um.OrganizationEditByUidHandler, map[string]any{"uid": "uid-a", "new": utils.JSON{"parent_uid": "uid-a-child"}}, 400},
 		{"by uid: its grandchild", um.OrganizationEditByUidHandler, map[string]any{"uid": "uid-a", "new": utils.JSON{"parent_uid": "uid-a-grandchild"}}, 400},
 		{"by id: its grandchild", um.OrganizationEdit, map[string]any{"id": int64(2), "new": utils.JSON{"parent_id": float64(4)}}, 400},
+		{"by uid, parent_id sent raw: its grandchild", um.OrganizationEditByUidHandler, map[string]any{"uid": "uid-a", "new": utils.JSON{"parent_id": float64(4)}}, 400},
 		{"by uid: another branch", um.OrganizationEditByUidHandler, map[string]any{"uid": "uid-a-grandchild", "new": utils.JSON{"parent_uid": "uid-b"}}, 200},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -190,6 +193,51 @@ func TestOrganizationEditRefusesAParentThatMakesACycle(t *testing.T) {
 	}
 	if got := organizationColumn(t, d, schema, 4, "parent_id"); got != int64(5) {
 		t.Errorf("valid move not applied: parent %v, want 5", got)
+	}
+}
+
+// A client that sends the row back as it read it, its own parent included, can edit the caller's own
+// organization, whose parent is outside the caller's scope: an unchanged parent is not checked, by id, by uid,
+// and as null for an organization without a parent. Only a changed parent is checked (round 1 of the review of
+// the BUG-015/BUG-018 fixes found them refusing it with 404 or 400).
+func TestOrganizationEditAcceptsTheRowsOwnParentSentBack(t *testing.T) {
+	um, d, schema := newOrganizationScopeStore(t)
+	if _, err := d.Connection.Exec(`INSERT INTO ` + schema + `.organization (id, uid, code, name, parent_id) VALUES
+		(6, 'uid-top', 'top', 'Top', NULL)`); err != nil {
+		t.Fatal(err)
+	}
+
+	type call struct {
+		name   string
+		caller int64
+		do     func(*api.DXAPIEndPointRequest) error
+		params map[string]any
+		want   int
+	}
+	for _, c := range []call{
+		{"own by id, parent_id echoed", 2, um.OrganizationEdit, map[string]any{"id": int64(2), "new": utils.JSON{"name": "A1", "parent_id": float64(1)}}, 200},
+		{"own by uid, parent_uid echoed", 2, um.OrganizationEditByUidHandler, map[string]any{"uid": "uid-a", "new": utils.JSON{"name": "A2", "parent_uid": "uid-root"}}, 200},
+		{"own by uid, parent_id echoed", 2, um.OrganizationEditByUidHandler, map[string]any{"uid": "uid-a", "new": utils.JSON{"name": "A3", "parent_id": float64(1)}}, 200},
+		{"own without parent by id, null echoed", 6, um.OrganizationEdit, map[string]any{"id": int64(6), "new": utils.JSON{"name": "Top1", "parent_id": nil}}, 200},
+		{"own by id, moved under sibling", 2, um.OrganizationEdit, map[string]any{"id": int64(2), "new": utils.JSON{"parent_id": float64(5)}}, 404},
+		{"child by id, null sent", 2, um.OrganizationEdit, map[string]any{"id": int64(3), "new": utils.JSON{"parent_id": nil}}, 400},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			aepr, rec := organizationRequest(c.caller, c.params)
+			err := c.do(aepr)
+			if (err == nil) != (c.want == 200) || rec.Code != c.want {
+				t.Fatalf("status %d (err %v), want %d: %s", rec.Code, err, c.want, rec.Body.String())
+			}
+		})
+	}
+	if got := organizationColumn(t, d, schema, 2, "name"); got != "A3" {
+		t.Errorf("own organization's name %v, want A3", got)
+	}
+	if got := organizationColumn(t, d, schema, 2, "parent_id"); got != int64(1) {
+		t.Errorf("own organization's parent %v, want 1", got)
+	}
+	if got := organizationColumn(t, d, schema, 6, "name"); got != "Top1" {
+		t.Errorf("parentless organization's name %v, want Top1", got)
 	}
 }
 
@@ -316,8 +364,9 @@ func organizationCountByCode(t *testing.T, d *databases.DXDatabase, schema, code
 // A new organization's parent must be in the caller's scope, as for an edit that moves one: a member of a
 // non-root organization creates under that organization or its direct children only, by id, by uid and in a bulk
 // upload; any other parent is answered 404 PARENT_ORGANIZATION_NOT_FOUND as if absent, and nothing is created.
-// Only a member of the root organization may create an organization without a parent, or set an edited one's
-// parent to null (400 PARENT_ID_REQUIRED otherwise). A bulk upload checks every row before it creates any.
+// Only a member of the root organization may create an organization without a parent, or send null as an edited
+// one's parent (400 PARENT_ID_REQUIRED otherwise; dxlib drops that null before the update, so it never detached
+// anything, and the 400 says so instead of answering 200 for nothing). A bulk upload checks every row before it creates any.
 // Before the fix every create took any parent the request named, or none (BUG-018).
 func TestOrganizationCreateParentIsScopedToTheCaller(t *testing.T) {
 	um, d, schema := newOrganizationScopeStore(t)
@@ -398,6 +447,8 @@ func TestOrganizationCreateParentIsScopedToTheCaller(t *testing.T) {
 		}
 	})
 
+	// dxlib drops a null from new before the update, so the child was never detached, before the fix either: this
+	// case fails on the old code only because the 400 the owner chose for it was missing.
 	t.Run("edit sets null parent", func(t *testing.T) {
 		aepr, rec := organizationRequest(2, map[string]any{"id": int64(3), "new": utils.JSON{"parent_id": nil}})
 		if err := um.OrganizationEdit(aepr); err == nil || rec.Code != 400 {
