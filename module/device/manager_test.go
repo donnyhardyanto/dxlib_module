@@ -499,6 +499,66 @@ func TestValkeyRefreshRotatesAndReuseEndsTheDevicesTokens(t *testing.T) {
 	}
 }
 
+// The device's token set holds only tokens that still work: a spent refresh token leaves it at once, an expired
+// access token at the next issue, so an app that refreshes all day keeps it small.
+func TestValkeyTokenSetStaysBoundedOverRefreshes(t *testing.T) {
+	e := newEnv(t, func(c *Config) { c.AccessTTL = 300 * time.Millisecond })
+	ctx := context.Background()
+	p := newPhone(t)
+	if _, err := e.enrol(t, p, uuid.NewString(), false); err != nil {
+		t.Fatal(err)
+	}
+	tp := e.verify(t, p)
+	set := e.prefix + "d:" + p.dev.ID
+	var spent []string
+	for i := 0; i < 6; i++ {
+		time.Sleep(400 * time.Millisecond) // the last access token expires, as it does between refreshes in an app
+		next, err := e.m.Refresh(ctx, p.dev.ID, tp.RefreshToken, p.proof(t, "REFRESH", p.dev.ID, tp.RefreshToken), "")
+		if err != nil {
+			t.Fatalf("refresh %d: %v", i+1, err)
+		}
+		spent = append(spent, tp.RefreshToken)
+		tp = next
+		if n, err := e.admin.SCard(ctx, set).Result(); err != nil || n != 2 {
+			t.Fatalf("after refresh %d the token set holds %d members (%v), want 2: the access and refresh token in use", i+1, n, err)
+		}
+	}
+	// A spent refresh token is out of the set but still known, so its reuse still ends the device's tokens.
+	if _, err := e.m.Refresh(ctx, p.dev.ID, spent[0], p.proof(t, "REFRESH", p.dev.ID, spent[0]), ""); !errors.Is(err, ErrRefused) {
+		t.Fatalf("reuse of the first refresh token: %v", err)
+	}
+	if _, err := e.call(t, p, p.dev.ID, tp.AccessToken); !errors.Is(err, ErrTokenInvalid) {
+		t.Fatalf("the access token in use after the reuse: %v", err)
+	}
+}
+
+// A Revoke that ends the device's tokens after Verify read the registry (still active) is not undone by the issue.
+func TestValkeyIssueAfterARacingRevokeIsRefused(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := context.Background()
+	p := newPhone(t)
+	if _, err := e.enrol(t, p, uuid.NewString(), false); err != nil {
+		t.Fatal(err)
+	}
+	e.verify(t, p)
+	// Revoke's Valkey half only: the registry still says active, as it does for a Verify that read it first.
+	if _, err := e.m.endTokens(ctx, p.dev.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.m.StartVerification(ctx, p.dev.ID, OneTimeCodeMethod, ""); err != nil {
+		t.Fatal(err)
+	}
+	if tp, err := e.m.Verify(ctx, p.dev.ID, OneTimeCodeMethod, e.codes.code(p.dev.ID), ""); !errors.Is(err, ErrRevoked) || tp != nil {
+		t.Fatalf("Verify after the device was revoked in Valkey: %v, %+v", err, tp)
+	}
+	if st, _ := e.admin.HGet(ctx, e.prefix+"k:"+p.dev.ID, "st").Result(); st != "revoked" {
+		t.Fatalf("the revoked mark was overwritten: st=%q", st)
+	}
+	if n, _ := e.admin.Exists(ctx, e.prefix+"d:"+p.dev.ID).Result(); n != 0 {
+		t.Fatal("tokens were stored for a revoked device")
+	}
+}
+
 func TestValkeyAccessTokenExpires(t *testing.T) {
 	e := newEnv(t, func(c *Config) { c.AccessTTL = 300 * time.Millisecond })
 	p := newPhone(t)

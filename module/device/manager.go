@@ -106,7 +106,14 @@ return u
 `
 
 // KEYS: access, refresh, device's token set, device key. ARGV: device, user, access ms, refresh ms, public key.
+// Returns 1, or 0 (nothing stored) when the device is marked revoked: a Revoke that ran after the caller read the
+// registry must not be undone. Members of the token set whose keys have expired are dropped, so the set holds only
+// live tokens.
 const scriptIssue = `
+if redis.call('HGET', KEYS[4], 'st') == 'revoked' then return 0 end
+for _, k in ipairs(redis.call('SMEMBERS', KEYS[3])) do
+  if redis.call('EXISTS', k) == 0 then redis.call('SREM', KEYS[3], k) end
+end
 redis.call('HSET', KEYS[1], 'd', ARGV[1], 'u', ARGV[2])
 redis.call('PEXPIRE', KEYS[1], ARGV[3])
 redis.call('HSET', KEYS[2], 'd', ARGV[1], 'u', ARGV[2], 'x', '0')
@@ -138,12 +145,14 @@ redis.call('PEXPIRE', KEYS[1], ARGV[1])
 return 1
 `
 
-// KEYS: old refresh. Marks it used (kept until it expires, to recognise a second use). Returns 1, or 0 when it was
-// used already or is gone.
+// KEYS: old refresh, device's token set. Marks it used (kept until it expires, to recognise a second use) and takes
+// it out of the token set, which then holds only tokens that still work. Returns 1, or 0 when it was used already
+// or is gone.
 const scriptSpendRefresh = `
 local x = redis.call('HGET', KEYS[1], 'x')
 if x ~= '0' then return 0 end
 redis.call('HSET', KEYS[1], 'x', '1')
+redis.call('SREM', KEYS[2], KEYS[1])
 return 1
 `
 
@@ -494,9 +503,15 @@ func (m *Manager) issue(ctx context.Context, d *Device, clientAddress, why strin
 		return nil, err
 	}
 	now := m.now()
-	if _, err := m.eval(ctx, "device token issue", scriptIssue, []string{m.accessKey(access), m.refreshKey(refresh), m.tokensKey(d.ID), m.deviceKey(d.ID)},
-		d.ID, d.UserUUID, ms(m.cfg.AccessTTL), ms(m.cfg.RefreshTTL), base64.StdEncoding.EncodeToString(d.PublicKey)); err != nil {
+	res, err := m.eval(ctx, "device token issue", scriptIssue, []string{m.accessKey(access), m.refreshKey(refresh), m.tokensKey(d.ID), m.deviceKey(d.ID)},
+		d.ID, d.UserUUID, ms(m.cfg.AccessTTL), ms(m.cfg.RefreshTTL), base64.StdEncoding.EncodeToString(d.PublicKey))
+	if err != nil {
 		return nil, err
+	}
+	if res != int64(1) {
+		// Revoked between the registry read and here: Revoke already ended the device's tokens in Valkey.
+		return nil, errors.Join(ErrRevoked, m.refuse(ctx, auth_audit.DeviceTokenRefused, "", d.UserUUID, d.ID, clientAddress,
+			why+" refused: the device was revoked while its tokens were being issued; no tokens were issued", "refused"))
 	}
 	if err := m.reg.Touch(ctx, d.ID, now.UTC()); err != nil {
 		m.Log.Errorf(err, "device: recording the last use of device %s", d.ID)
@@ -619,7 +634,7 @@ func (m *Manager) Refresh(ctx context.Context, deviceID, refreshToken string, pr
 		return nil, err
 	}
 	if !used {
-		res, err := m.eval(ctx, "device refresh spend", scriptSpendRefresh, []string{key})
+		res, err := m.eval(ctx, "device refresh spend", scriptSpendRefresh, []string{key, m.tokensKey(d.ID)})
 		if err != nil {
 			return nil, err
 		}
