@@ -1,7 +1,10 @@
 package audit_log
 
 import (
+	"bytes"
 	"context"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -54,16 +57,17 @@ func (al *DxmAudit) DoError(callerLog *log.DXLog, errPrev error, logLevel log.DX
 	stack = storableText(stack)
 	logLevelAsString := log.DXLogLevelAsString[logLevel]
 
-	// Temporarily disable OnError to prevent infinite recursion when logging insert errors.
-	// The swap is serialized: two errors logged at once would otherwise save each
-	// other's nil and leave OnError disabled for the rest of the process.
+	// The insert below, and the failure logged after it, log through dxlib's log, which calls log.OnError and so
+	// this method again on the same goroutine: that call returns at once. log.OnError itself is never changed, as
+	// other goroutines read it unsynchronized, and their errors keep reaching every handler meanwhile.
+	g := goroutineID()
+	if _, busy := doErrorActive.LoadOrStore(g, struct{}{}); busy {
+		return nil
+	}
+	defer doErrorActive.Delete(g)
+	// One insert at a time: dxlib's table and database set themselves up on first use without a lock of their own.
 	doErrorMutex.Lock()
 	defer doErrorMutex.Unlock()
-	originalOnError := log.OnError
-	log.OnError = nil
-	defer func() {
-		log.OnError = originalOnError
-	}()
 
 	requestURL := ""
 	if callerLog != nil {
@@ -84,7 +88,7 @@ func (al *DxmAudit) DoError(callerLog *log.DXLog, errPrev error, logLevel log.DX
 	}, []string{"id", "uid"})
 
 	if err != nil {
-		// OnError is still nil here, so Errorf won't trigger recursive DoError
+		// Reaches the other handlers of log.OnError; DoError returns at once for it (the guard above)
 		log.Log.Errorf(err, "AUDIT_LOG_INSERT_ERROR_LOG_FAILED: failed to insert error log to databases")
 	}
 
@@ -106,7 +110,22 @@ func (al *DxmAudit) DoError(callerLog *log.DXLog, errPrev error, logLevel log.DX
 
 var ModuleAuditLog DxmAudit
 
+// doErrorActive holds the goroutines inside DoError.
+var doErrorActive sync.Map
+
 var doErrorMutex sync.Mutex
+
+// goroutineID returns the id of the calling goroutine, read from the first line of its stack ("goroutine 42 [").
+func goroutineID() uint64 {
+	var buf [64]byte
+	b := buf[:runtime.Stack(buf[:], false)]
+	b = bytes.TrimPrefix(b, []byte("goroutine "))
+	if i := bytes.IndexByte(b, ' '); i > 0 {
+		b = b[:i]
+	}
+	id, _ := strconv.ParseUint(string(b), 10, 64)
+	return id
+}
 
 func init() {
 	ModuleAuditLog = DxmAudit{}

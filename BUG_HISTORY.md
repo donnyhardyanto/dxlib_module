@@ -2,6 +2,21 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-025: while one error was written to error_log, every other goroutine's errors skipped all log handlers
+
+- **Reported**: 2026-12-03, by the line-by-line audit of module/audit_log.
+- **Cause**: `DxmAudit.DoError` kept itself from re-entering (its insert logs through dxlib's log, which calls
+  `log.OnError` again) by setting dxlib's global `log.OnError` to nil for the length of its insert and restoring it
+  after. Every other goroutine reads `log.OnError` in `LogText` without a lock, so this was a data race, and
+  meanwhile their warnings and errors reached no handler at all: no error_log row, no Telegram message, no log
+  file. In the test, 8 goroutines logging 25 errors each reached the handler chain 9 to 25 times out of 200.
+- **Fixed**: 2026-12-03. `log.OnError` is never written. A call of `DoError` made from inside `DoError` on the same
+  goroutine (the insert's own logging, and the insert failure it logs) returns at once; the goroutines inside it
+  are kept in a `sync.Map` by goroutine id. Inserts still run one at a time, as dxlib's table and database set
+  themselves up on first use without a lock. The insert failure now reaches the other handlers of the chain
+  (Telegram, log file); before, it reached only the console. Test: `TestDoErrorLeavesTheGlobalHandlerAlone`
+  (`go test -race`: data race on `log.OnError` and 9 to 25 of 200 errors handled before the fix).
+
 ## BUG-024: the reset tool without Config.Framework panicked on a missing or malformed setting
 
 - **Reported**: 2026-12-03, by the line-by-line audit of tools/reset-databases.
