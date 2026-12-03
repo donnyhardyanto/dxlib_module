@@ -2,6 +2,17 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-019: the FCM drain panicked when a retry-delay setting was 0 or negative
+
+- **Reported**: 2026-12-03, by the line-by-line audit of module/push_notification.
+- **Cause**: `calculateMessageNextRetryTime` and `calculateTopicMessageNextRetryTime` drew their ±10% jitter with
+  `crypto/rand.Int(rand.Reader, big.NewInt(2*jitterRange))`. With `FCMMessageMaxRetryDelayInSeconds` or
+  `FCMTopicMessageMaxRetryDelayInSeconds` set to 0 or less the delay is capped to 0 or below, the range is 0 and
+  `rand.Int` panics (`crypto/rand: argument to Int is <= 0`). The drain calls it after every failed send, in the
+  per-application goroutine `Execute` starts with no recover, so the first failed send stopped the process.
+- **Fixed**: 2026-12-03. Both go through `nextRetryTime`: a delay of 0 or less retries on the next pass, a range
+  of 0 adds no jitter. Test: `TestNextRetryTimeTakesAnyDelaySetting` (panics on the code before the fix).
+
 ## BUG-018: creating an organization takes any parent, outside the caller's scope too
 
 - **Reported**: 2026-12-03, by the line-by-line audit of module/user_management.

@@ -1524,66 +1524,45 @@ func (f *FirebaseCloudMessaging) updateTopicMessageStatus(ctx context.Context, m
 	return nextRetryTime, err
 }
 
-// Update the calculateMessageNextRetryTime function using crypto/rand
+// calculateMessageNextRetryTime returns when a device message is tried again
+// after retryCount failed attempts (FCMMessageMaxRetryDelayInSeconds caps it).
 func (f *FirebaseCloudMessaging) calculateMessageNextRetryTime(retryCount int64) time.Time {
-	// Exponential backoff with jitter
-	baseDelay := float64(5 * time.Second)
-	maxDelay := float64(FCMMessageMaxRetryDelayInSeconds) * float64(time.Second)
-
-	// Calculate exponential delay
-	delay := baseDelay * math.Pow(2, float64(retryCount))
-
-	// Cap at maximum delay
-	if delay > maxDelay {
-		delay = maxDelay
-	}
-
-	// Add jitter (±10% randomization) using crypto/rand
-	jitterRange := int64(delay * 0.1)
-
-	// Generate random jitter between -jitterRange and +jitterRange
-	maxJitter := big.NewInt(jitterRange * 2)
-	randomBig, err := rand.Int(rand.Reader, maxJitter)
-	if err != nil {
-		// If a random generation fails, use no jitter
-		return time.Now().Add(time.Duration(delay))
-	}
-
-	jitter := randomBig.Int64() - jitterRange
-	finalDelay := time.Duration(delay) + time.Duration(jitter)
-
-	return time.Now().Add(finalDelay)
+	return nextRetryTime(retryCount, FCMMessageMaxRetryDelayInSeconds)
 }
 
-// Update the calculateTopicMessageNextRetryTime function using crypto/rand
+// calculateTopicMessageNextRetryTime is calculateMessageNextRetryTime for topic
+// messages (FCMTopicMessageMaxRetryDelayInSeconds caps it).
 func (f *FirebaseCloudMessaging) calculateTopicMessageNextRetryTime(retryCount int64) time.Time {
-	// Exponential backoff with jitter
+	return nextRetryTime(retryCount, FCMTopicMessageMaxRetryDelayInSeconds)
+}
+
+// nextRetryTime is an exponential back-off from 5 seconds, doubled per failed
+// attempt, capped at maxDelaySeconds, with ±10% jitter from crypto/rand. A cap
+// of 0 or less retries on the next pass. No setting may make it panic: the
+// drain calls it in a goroutine with no recover (BUG-019).
+func nextRetryTime(retryCount int64, maxDelaySeconds int64) time.Time {
 	baseDelay := float64(5 * time.Second)
-	maxDelay := float64(FCMTopicMessageMaxRetryDelayInSeconds) * float64(time.Second)
+	maxDelay := float64(maxDelaySeconds) * float64(time.Second)
 
-	// Calculate exponential delay
 	delay := baseDelay * math.Pow(2, float64(retryCount))
-
-	// Cap at maximum delay
 	if delay > maxDelay {
 		delay = maxDelay
 	}
+	if delay <= 0 || math.IsNaN(delay) {
+		return time.Now()
+	}
 
-	// Add jitter (±10% randomization) using crypto/rand
 	jitterRange := int64(delay * 0.1)
-
-	// Generate random jitter between -jitterRange and +jitterRange
-	maxJitter := big.NewInt(jitterRange * 2)
-	randomBig, err := rand.Int(rand.Reader, maxJitter)
+	if jitterRange <= 0 {
+		return time.Now().Add(time.Duration(delay))
+	}
+	randomBig, err := rand.Int(rand.Reader, big.NewInt(jitterRange*2))
 	if err != nil {
 		// If a random generation fails, use no jitter
 		return time.Now().Add(time.Duration(delay))
 	}
-
 	jitter := randomBig.Int64() - jitterRange
-	finalDelay := time.Duration(delay) + time.Duration(jitter)
-
-	return time.Now().Add(finalDelay)
+	return time.Now().Add(time.Duration(delay) + time.Duration(jitter))
 }
 
 var ModulePushNotification DxmPushNotification
