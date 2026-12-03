@@ -2,6 +2,18 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-029: on MariaDB a RESET_PER_MONTH form number counter never started again in a new month
+
+- **Reported**: 2026-12-03, by the line-by-line audit of module/form_number_management.
+- **Cause**: the MariaDB query of `Generate` assigned `last_year` and `last_month` before `last_sequence` in its
+  `ON DUPLICATE KEY UPDATE` list. MariaDB evaluates those assignments left to right and each expression sees the
+  columns assigned before it, so the `CASE` compared the new month with itself, always found it equal, and the
+  counter went on from the last month's sequence (`M-2612-0042` where `M-2612-0001` was due). PostgreSQL, SQL
+  Server and Oracle evaluate every assignment against the stored row and are not affected.
+- **Fixed**: 2026-12-03. `last_sequence` is assigned first. Test: `TestMariaDBResetPerMonthStartsAgainInANewMonth`
+  against MariaDB 11.4.5 through the new `tools/test-mariadb.sh` (failed with `M-2612-0042` before the fix), with
+  `TestMariaDBContinuousKeepsCounting`.
+
 ## BUG-028: webapp app and page edits wrote is_deleted, uid and the audit columns a request sent
 
 - **Reported**: 2026-12-03, by the built-in security field check of module/webapp.

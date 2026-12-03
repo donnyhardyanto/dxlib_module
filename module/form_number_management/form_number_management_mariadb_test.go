@@ -1,0 +1,105 @@
+package form_number_management
+
+// Runs against a real MariaDB, as tools/test-mariadb.sh starts one:
+//
+//	DXLIB_MODULE_TEST_MARIADB=127.0.0.1:13306 DXLIB_MODULE_TEST_MARIADB_ROOT_PASSWORD=... go test ./module/form_number_management
+//
+// Without the variables it is skipped.
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/donnyhardyanto/dxlib/base"
+	"github.com/donnyhardyanto/dxlib/databases"
+	"github.com/donnyhardyanto/dxlib/tables"
+)
+
+func mariaDBCounters(t *testing.T) (*DxmFormNumberManagement, *databases.DXDatabase) {
+	t.Helper()
+	addr := os.Getenv("DXLIB_MODULE_TEST_MARIADB")
+	if addr == "" {
+		t.Skip("DXLIB_MODULE_TEST_MARIADB is not set; run tools/test-mariadb.sh")
+	}
+	nameId := fmt.Sprintf("form-number-mariadb-test-%d", time.Now().UnixNano())
+	d := databases.Manager.NewDatabase(nameId, false, false)
+	d.DatabaseType = base.DXDatabaseTypeMariaDB
+	d.Address = addr
+	d.UserName = "root"
+	d.UserPassword = os.Getenv("DXLIB_MODULE_TEST_MARIADB_ROOT_PASSWORD")
+	d.DatabaseName = "form_number_management"
+	d.IsConfigured = true
+	cs, err := d.GetConnectionString()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.ConnectionString = cs
+	d.NonSensitiveConnectionString = "test"
+	if err := d.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"DROP TABLE IF EXISTS form_number_management.form_number_counters",
+		`CREATE TABLE form_number_management.form_number_counters (
+			id bigint AUTO_INCREMENT PRIMARY KEY,
+			nameid varchar(100) NOT NULL UNIQUE,
+			type varchar(20) NOT NULL DEFAULT 'CONTINUOUS',
+			template varchar(100) NOT NULL DEFAULT '%s-%06d',
+			prefix varchar(20) NOT NULL DEFAULT 'F',
+			last_year bigint NOT NULL,
+			last_month bigint NOT NULL,
+			last_sequence bigint NOT NULL,
+			updated_at datetime)`,
+	} {
+		if _, err := d.Connection.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	fnm := &DxmFormNumberManagement{}
+	fnm.DatabaseNameId = nameId
+	fnm.FormNumberCounter = tables.NewDXRawTableSimple(nameId,
+		"form_number_management.form_number_counters", "form_number_management.form_number_counters", "form_number_management.form_number_counters",
+		"id", "uid", "nameid", "data", nil, nil, nil, nil, nil)
+	return fnm, d
+}
+
+// A RESET_PER_MONTH counter last used in an earlier month starts again at 1. On MariaDB the counter kept
+// counting (BUG-029): ON DUPLICATE KEY UPDATE assigns left to right, so last_year and last_month were already
+// the new month when the CASE compared them.
+func TestMariaDBResetPerMonthStartsAgainInANewMonth(t *testing.T) {
+	fnm, d := mariaDBCounters(t)
+	if _, err := d.Connection.Exec(`INSERT INTO form_number_management.form_number_counters
+		(nameid, type, template, prefix, last_year, last_month, last_sequence)
+		VALUES ('monthly', 'RESET_PER_MONTH', '%s-%s-%04d', 'M', 2000, 1, 41)`); err != nil {
+		t.Fatal(err)
+	}
+	yymm := time.Now().UTC().Format("0601")
+	for i, want := range []string{"M-" + yymm + "-0001", "M-" + yymm + "-0002"} {
+		got, err := fnm.Generate(context.Background(), "monthly", "UTC")
+		if err != nil {
+			t.Fatalf("call %d: %v", i+1, err)
+		}
+		if got != want {
+			t.Fatalf("call %d: %q, want %q", i+1, got, want)
+		}
+	}
+}
+
+func TestMariaDBContinuousKeepsCounting(t *testing.T) {
+	fnm, d := mariaDBCounters(t)
+	if _, err := d.Connection.Exec(`INSERT INTO form_number_management.form_number_counters
+		(nameid, type, template, prefix, last_year, last_month, last_sequence)
+		VALUES ('running', 'CONTINUOUS', '%s-%06d', 'C', 2000, 1, 41)`); err != nil {
+		t.Fatal(err)
+	}
+	got, err := fnm.Generate(context.Background(), "running", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "C-000042" {
+		t.Fatalf("%q, want C-000042", got)
+	}
+}
