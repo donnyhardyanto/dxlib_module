@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/donnyhardyanto/dxlib/api"
@@ -78,7 +80,8 @@ func (um *DxmUserManagement) parseAndCreateOrganizationsFromCSV(buf *bytes.Buffe
 		}
 	}
 
-	// Process each row
+	// Read every row first: their parents are checked before any is created.
+	var rows []bulkOrganizationRow
 	lineNum := 1 // Keep track of line numbers for error reporting
 	for {
 		lineNum++
@@ -109,15 +112,10 @@ func (um *DxmUserManagement) parseAndCreateOrganizationsFromCSV(buf *bytes.Buffe
 			continue
 		}
 
-		// Create organization
-		_, err = um.doOrganizationCreate(aepr.Context, &aepr.Log, organizationData)
-		if err != nil {
-			return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity, "",
-				"FAILED_TO_CREATE_ORGANIZATION_LINE_%d: %s", lineNum, err.Error())
-		}
+		rows = append(rows, bulkOrganizationRow{label: fmt.Sprintf("LINE_%d", lineNum), data: organizationData})
 	}
 
-	return nil
+	return um.createBulkOrganizations(aepr, rows)
 }
 
 func (um *DxmUserManagement) parseAndCreateOrganizationsFromXLSX(buf *bytes.Buffer, aepr *api.DXAPIEndPointRequest) error {
@@ -126,6 +124,8 @@ func (um *DxmUserManagement) parseAndCreateOrganizationsFromXLSX(buf *bytes.Buff
 		return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity, "", "FAILED_TO_PARSE_XLSX: %s", err.Error())
 	}
 
+	// Read every row of every sheet first: their parents are checked before any is created.
+	var rows []bulkOrganizationRow
 	for _, sheet := range xlFile.Sheets {
 		if len(sheet.Rows) < 2 {
 			return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity, "", "XLSX_FILE_MUST_HAVE_HEADER_AND_DATA")
@@ -182,25 +182,70 @@ func (um *DxmUserManagement) parseAndCreateOrganizationsFromXLSX(buf *bytes.Buff
 				continue
 			}
 
-			if _, err = um.doOrganizationCreate(aepr.Context, &aepr.Log, organizationData); err != nil {
-				// Check for specific PostgreSQL errors
-				if strings.Contains(err.Error(), "invalid input syntax for type double precision") {
-					return aepr.WriteResponseAndNewErrorf(
-						http.StatusUnprocessableEntity, "",
-						"INVALID_NUMERIC_VALUE_AT_ROW_%d: Please ensure all numeric fields contain valid numbers",
-						rowIdx+2,
-					)
-				}
-				return aepr.WriteResponseAndNewErrorf(
-					http.StatusUnprocessableEntity, "",
-					"FAILED_TO_CREATE_ORGANIZATION_AT_ROW_%d: %s",
-					rowIdx+2,
-					err.Error(),
-				)
-			}
+			rows = append(rows, bulkOrganizationRow{label: fmt.Sprintf("AT_ROW_%d", rowIdx+2), data: organizationData})
 		}
 	}
 
+	return um.createBulkOrganizations(aepr, rows)
+}
+
+// bulkOrganizationRow is one organization of a bulk upload; label names its place in the file in errors
+// (LINE_n for CSV, AT_ROW_n for XLSX).
+type bulkOrganizationRow struct {
+	label string
+	data  map[string]interface{}
+}
+
+// bulkParentId reads a bulk row's parent_id, a string in CSV and a float64 in XLSX; nil when the row has none.
+func bulkParentId(v any) (*int64, bool) {
+	if v == nil {
+		return nil, true
+	}
+	if s, ok := v.(string); ok {
+		n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+		if err != nil {
+			return nil, false
+		}
+		return &n, true
+	}
+	n, ok := int64FromJSONNumber(v)
+	if !ok {
+		return nil, false
+	}
+	return &n, true
+}
+
+// createBulkOrganizations checks the parent of every row against the caller's scope
+// (organizationNewParentAllowedOr4xx), then creates the rows in order. A row refused stops the upload before
+// anything is created; a row the database refuses stops it after the rows before it were created.
+func (um *DxmUserManagement) createBulkOrganizations(aepr *api.DXAPIEndPointRequest, rows []bulkOrganizationRow) error {
+	for _, row := range rows {
+		parentId, ok := bulkParentId(row.data["parent_id"])
+		if !ok {
+			return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity, "",
+				"INVALID_PARENT_ID_%s: %v", row.label, row.data["parent_id"])
+		}
+		if err := um.organizationNewParentAllowedOr4xx(aepr, parentId); err != nil {
+			return errors.Wrapf(err, "ORGANIZATION_PARENT_REFUSED_%s", row.label)
+		}
+		if parentId != nil {
+			row.data["parent_id"] = *parentId
+		}
+	}
+	for _, row := range rows {
+		if _, err := um.doOrganizationCreate(aepr.Context, &aepr.Log, row.data); err != nil {
+			// Check for specific PostgreSQL errors
+			if strings.Contains(err.Error(), "invalid input syntax for type double precision") {
+				return aepr.WriteResponseAndNewErrorf(
+					http.StatusUnprocessableEntity, "",
+					"INVALID_NUMERIC_VALUE_%s: Please ensure all numeric fields contain valid numbers",
+					row.label,
+				)
+			}
+			return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity, "",
+				"FAILED_TO_CREATE_ORGANIZATION_%s: %s", row.label, err.Error())
+		}
+	}
 	return nil
 }
 
@@ -339,8 +384,11 @@ func (um *DxmUserManagement) OrganizationCreate(aepr *api.DXAPIEndPointRequest) 
 		"type": organizationType,
 	}
 
-	_, _, err = aepr.AssignParameterNullableInt64(&o, "parent_id")
+	_, parentId, err := aepr.AssignParameterNullableInt64(&o, "parent_id")
 	if err != nil {
+		return err
+	}
+	if err = um.organizationNewParentAllowedOr4xx(aepr, parentId); err != nil {
 		return err
 	}
 
@@ -398,8 +446,11 @@ func (um *DxmUserManagement) OrganizationCreateByUid(aepr *api.DXAPIEndPointRequ
 	if err != nil {
 		return err
 	}
-	_, parentOrganization, err := um.Organization.ShouldGetByUid(aepr.Context, &aepr.Log, parentUid)
+	_, parentOrganization, err := um.Organization.GetByUidNotDeletedAuto(aepr.Context, &aepr.Log, parentUid)
 	if err != nil {
+		return err
+	}
+	if err = um.organizationParentInScopeOr404(aepr, parentOrganization, parentUid); err != nil {
 		return err
 	}
 	parentOrganizationId, err := utils.GetInt64FromKV(parentOrganization, "id")
@@ -561,16 +612,55 @@ func (um *DxmUserManagement) organizationParentMakesCycle(ctx context.Context, l
 	}
 }
 
-// organizationParentAllowedOr4xx checks a new parent for organizationId: it must exist, not be deleted, be in the
-// caller's scope (else 404 PARENT_ORGANIZATION_NOT_FOUND, as when absent) and not make a cycle (400
-// CIRCULAR_REFERENCE). It returns the error it answered; nil means the parent may be set.
-func (um *DxmUserManagement) organizationParentAllowedOr4xx(aepr *api.DXAPIEndPointRequest, organizationId int64, parentRow utils.JSON, key any) error {
+// organizationParentInScopeOr404 answers 404 PARENT_ORGANIZATION_NOT_FOUND, as for a parent that does not exist,
+// when parentRow is nil (absent or deleted) or outside the caller's scope, and returns that error; nil means the
+// organization may be placed under it.
+func (um *DxmUserManagement) organizationParentInScopeOr404(aepr *api.DXAPIEndPointRequest, parentRow utils.JSON, key any) error {
 	callerId, err := callerOrganizationId(aepr)
 	if err != nil {
 		return err
 	}
 	if parentRow == nil || !organizationRowInScope(callerId, parentRow) {
 		return aepr.WriteResponseAndNewErrorf(http.StatusNotFound, "PARENT_ORGANIZATION_NOT_FOUND", "Parent organization %v not found", key)
+	}
+	return nil
+}
+
+// organizationNoParentAllowedOr400 answers 400 PARENT_ID_REQUIRED to a caller outside the root organization: an
+// organization without a parent sits beside the root, outside every scope but the root's. Nil means the caller
+// may create or leave an organization without a parent.
+func (um *DxmUserManagement) organizationNoParentAllowedOr400(aepr *api.DXAPIEndPointRequest) error {
+	callerId, err := callerOrganizationId(aepr)
+	if err != nil {
+		return err
+	}
+	if callerId != rootOrganizationId {
+		return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "PARENT_ID_REQUIRED",
+			"PARENT_ID_REQUIRED: only a member of the root organization may have an organization without a parent")
+	}
+	return nil
+}
+
+// organizationNewParentAllowedOr4xx checks the parent of an organization about to be created: none
+// (organizationNoParentAllowedOr400), or an existing organization in the caller's scope
+// (organizationParentInScopeOr404).
+func (um *DxmUserManagement) organizationNewParentAllowedOr4xx(aepr *api.DXAPIEndPointRequest, parentId *int64) error {
+	if parentId == nil {
+		return um.organizationNoParentAllowedOr400(aepr)
+	}
+	_, parentRow, err := um.Organization.GetByIdNotDeletedAuto(aepr.Context, &aepr.Log, *parentId)
+	if err != nil {
+		return err
+	}
+	return um.organizationParentInScopeOr404(aepr, parentRow, *parentId)
+}
+
+// organizationParentAllowedOr4xx checks a new parent for organizationId: it must exist, not be deleted, be in the
+// caller's scope (else 404 PARENT_ORGANIZATION_NOT_FOUND, as when absent) and not make a cycle (400
+// CIRCULAR_REFERENCE). It returns the error it answered; nil means the parent may be set.
+func (um *DxmUserManagement) organizationParentAllowedOr4xx(aepr *api.DXAPIEndPointRequest, organizationId int64, parentRow utils.JSON, key any) error {
+	if err := um.organizationParentInScopeOr404(aepr, parentRow, key); err != nil {
+		return err
 	}
 	parentId, err := utils.GetInt64FromKV(parentRow, "id")
 	if err != nil {
@@ -655,7 +745,11 @@ func (um *DxmUserManagement) OrganizationEdit(aepr *api.DXAPIEndPointRequest) (e
 	if dropped := DropBuiltInRowFields(newData); len(dropped) > 0 {
 		aepr.Log.Warnf("OrganizationEdit: ignored the built-in fields %v sent in new", dropped)
 	}
-	if v, ok := newData["parent_id"]; ok && v != nil {
+	if v, ok := newData["parent_id"]; ok && v == nil {
+		if err = um.organizationNoParentAllowedOr400(aepr); err != nil {
+			return err
+		}
+	} else if ok {
 		parentId, ok := int64FromJSONNumber(v)
 		if !ok {
 			return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "", "PARENT_ID_IS_NOT_AN_INTEGER:%v", v)

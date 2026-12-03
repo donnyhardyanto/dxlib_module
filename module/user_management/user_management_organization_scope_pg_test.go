@@ -30,7 +30,7 @@ func newOrganizationScopeStore(t *testing.T) (*DxmUserManagement, *databases.DXD
 	ddl := []string{
 		`CREATE TABLE ` + schema + `.organization (
 			id bigserial PRIMARY KEY,
-			uid text NOT NULL,
+			uid text NOT NULL DEFAULT gen_random_uuid()::text,
 			code text NOT NULL,
 			name text NOT NULL,
 			type text NOT NULL DEFAULT 'UNIT',
@@ -39,6 +39,7 @@ func newOrganizationScopeStore(t *testing.T) (*DxmUserManagement, *databases.DXD
 			utag text,
 			is_deleted boolean NOT NULL DEFAULT false,
 			created_at timestamptz NOT NULL DEFAULT now(),
+			created_by_user_id text,
 			created_by_user_nameid text,
 			last_modified_at timestamptz,
 			last_modified_by_user_id text,
@@ -50,6 +51,7 @@ func newOrganizationScopeStore(t *testing.T) (*DxmUserManagement, *databases.DXD
 			(3, 'uid-a-child', 'a-child', 'A child', 2),
 			(4, 'uid-a-grandchild', 'a-grandchild', 'A grandchild', 3),
 			(5, 'uid-b', 'b', 'B', 1)`,
+		"SELECT setval(pg_get_serial_sequence('" + schema + ".organization', 'id'), 5)",
 	}
 	for _, q := range ddl {
 		if _, err := d.Connection.Exec(q); err != nil {
@@ -300,4 +302,109 @@ func TestDoUserEditIgnoresBuiltInFields(t *testing.T) {
 		t.Errorf("built-in fields written from the request: uid %q, is_deleted %v, created_by %q, last_modified_by %v",
 			uid, isDeleted, createdBy, lastModifiedBy)
 	}
+}
+
+func organizationCountByCode(t *testing.T, d *databases.DXDatabase, schema, code string) int {
+	t.Helper()
+	var n int
+	if err := d.Connection.QueryRow(`SELECT count(*) FROM `+schema+`.organization WHERE code = $1`, code).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// A new organization's parent must be in the caller's scope, as for an edit that moves one: a member of a
+// non-root organization creates under that organization or its direct children only, by id, by uid and in a bulk
+// upload; any other parent is answered 404 PARENT_ORGANIZATION_NOT_FOUND as if absent, and nothing is created.
+// Only a member of the root organization may create an organization without a parent, or set an edited one's
+// parent to null (400 PARENT_ID_REQUIRED otherwise). A bulk upload checks every row before it creates any.
+// Before the fix every create took any parent the request named, or none (BUG-018).
+func TestOrganizationCreateParentIsScopedToTheCaller(t *testing.T) {
+	um, d, schema := newOrganizationScopeStore(t)
+
+	fields := func(code string, extra map[string]any) map[string]any {
+		m := map[string]any{"code": code, "name": "N " + code, "type": "UNIT"}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return m
+	}
+	type call struct {
+		name   string
+		caller int64
+		do     func(*api.DXAPIEndPointRequest) error
+		params map[string]any
+		want   int
+	}
+	for _, c := range []call{
+		{"by id under sibling", 2, um.OrganizationCreate, fields("c-sibling", map[string]any{"parent_id": int64(5)}), 404},
+		{"by id under grandchild", 2, um.OrganizationCreate, fields("c-grandchild", map[string]any{"parent_id": int64(4)}), 404},
+		{"by id under absent", 2, um.OrganizationCreate, fields("c-absent", map[string]any{"parent_id": int64(99)}), 404},
+		{"by id under own", 2, um.OrganizationCreate, fields("c-own", map[string]any{"parent_id": int64(2)}), 200},
+		{"by id under child", 2, um.OrganizationCreate, fields("c-child", map[string]any{"parent_id": int64(3)}), 200},
+		{"root under sibling", 1, um.OrganizationCreate, fields("c-root", map[string]any{"parent_id": int64(5)}), 200},
+		{"by uid under sibling", 2, um.OrganizationCreateByUid, fields("u-sibling", map[string]any{"parent_uid": "uid-b"}), 404},
+		{"by uid under own", 2, um.OrganizationCreateByUid, fields("u-own", map[string]any{"parent_uid": "uid-a"}), 200},
+		{"by uid under absent", 2, um.OrganizationCreateByUid, fields("u-absent", map[string]any{"parent_uid": "uid-none"}), 404},
+		{"no parent", 2, um.OrganizationCreate, fields("c-none", nil), 400},
+		{"null parent", 2, um.OrganizationCreate, fields("c-null", map[string]any{"parent_id": nil}), 400},
+		{"root without parent", 1, um.OrganizationCreate, fields("c-root-none", nil), 200},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			aepr, rec := organizationRequest(c.caller, c.params)
+			err := c.do(aepr)
+			if (err == nil) != (c.want == 200) || (c.want != 200 && rec.Code != c.want) {
+				t.Fatalf("status %d (err %v), want %d: %s", rec.Code, err, c.want, rec.Body.String())
+			}
+			created := organizationCountByCode(t, d, schema, c.params["code"].(string))
+			if c.want == 200 && created != 1 {
+				t.Errorf("in-scope create stored %d rows", created)
+			}
+			if c.want != 200 && created != 0 {
+				t.Errorf("out-of-scope create stored %d rows", created)
+			}
+		})
+	}
+
+	bulk := func(caller int64, body string) (error, *httptest.ResponseRecorder) {
+		aepr, rec := organizationRequest(caller, nil)
+		aepr.Request = httptest.NewRequest(http.MethodPost, "/organization/bulk", strings.NewReader(body))
+		aepr.EffectiveRequestHeader = map[string]string{"Content-Type": "text/csv"}
+		return um.OrganizationCreateBulk(aepr), rec
+	}
+	for _, c := range []struct{ name, body, refused string }{
+		{"bulk csv under sibling", "code;name;type;parent_id\nb-own;B own;UNIT;2\nb-sibling;B sibling;UNIT;5\n", "b-sibling"},
+		{"bulk csv without parent", "code;name;type;parent_id\nb-own2;B own;UNIT;2\nb-none;B none;UNIT;\n", "b-none"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if err, rec := bulk(2, c.body); err == nil {
+				t.Fatalf("bulk create accepted (status %d)", rec.Code)
+			}
+			for _, code := range []string{c.refused, "b-own", "b-own2"} {
+				if n := organizationCountByCode(t, d, schema, code); n != 0 {
+					t.Errorf("refused upload stored %d rows of %s", n, code)
+				}
+			}
+		})
+	}
+	t.Run("bulk csv in scope", func(t *testing.T) {
+		if err, rec := bulk(2, "code;name;type;parent_id\nb-ok1;B ok;UNIT;2\nb-ok2;B ok;UNIT;3\n"); err != nil {
+			t.Fatalf("in-scope bulk refused: %v (status %d) %s", err, rec.Code, rec.Body.String())
+		}
+		for _, code := range []string{"b-ok1", "b-ok2"} {
+			if n := organizationCountByCode(t, d, schema, code); n != 1 {
+				t.Errorf("in-scope bulk stored %d rows of %s", n, code)
+			}
+		}
+	})
+
+	t.Run("edit sets null parent", func(t *testing.T) {
+		aepr, rec := organizationRequest(2, map[string]any{"id": int64(3), "new": utils.JSON{"parent_id": nil}})
+		if err := um.OrganizationEdit(aepr); err == nil || rec.Code != 400 {
+			t.Fatalf("status %d (err %v), want 400", rec.Code, err)
+		}
+		if got := organizationColumn(t, d, schema, 3, "parent_id"); got != int64(2) {
+			t.Errorf("child detached: parent %v", got)
+		}
+	})
 }

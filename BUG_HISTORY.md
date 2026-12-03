@@ -2,6 +2,23 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-018: creating an organization takes any parent, outside the caller's scope too
+
+- **Reported**: 2026-12-03, by the line-by-line audit of module/user_management.
+- **Cause**: `user_management_organization.go` `OrganizationCreate` (`parent_id`), `OrganizationCreateByUid`
+  (`parent_uid`) and `OrganizationCreateBulk` (`doOrganizationCreate`, the `parent_id` column) store the parent
+  the request names without the scope check the edits got for BUG-015. A member of a non-root organization can
+  create organizations under a sibling organization, under one deeper in the tree, or under an id that does not
+  exist (the table has no foreign key to stop it); with no parent at all the new organization sits beside the
+  root, outside every scope but the root's. `OrganizationEdit` also lets a non-root caller set `parent_id` to
+  null, detaching one of its children the same way.
+- **Fixed**: 2026-12-03, on the owner's word that the scope approved for BUG-015 extends to create. The three
+  creates check the parent with the rule the edits use (not deleted, in the caller's scope, else 404
+  `PARENT_ORGANIZATION_NOT_FOUND`); a create without a parent, and an edit setting `parent_id` to null, are
+  refused with 400 `PARENT_ID_REQUIRED` unless the caller is a member of the root organization. A bulk upload
+  reads every row and checks every parent before it creates any. Test:
+  `TestOrganizationCreateParentIsScopedToTheCaller` (10 cases fail on the code before the fix).
+
 ## BUG-017: the edit handlers wrote the row's id, uid, soft-delete flag and audit fields sent in new
 
 - **Reported**: 2026-12-03, by the line-by-line audit of module/user_management and module/self.
