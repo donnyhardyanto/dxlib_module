@@ -2629,6 +2629,9 @@ func (s *DxmSelf) SelfProfileEdit(aepr *api.DXAPIEndPointRequest) (err error) {
 	if err != nil {
 		return err
 	}
+	if dropped := user_management.DropBuiltInRowFields(newValues); len(dropped) > 0 {
+		aepr.Log.Warnf("SelfProfileEdit: ignored the built-in fields %v sent in new", dropped)
+	}
 	err = user_management.ModuleUserManagement.User.DoEdit(aepr, userId, newValues)
 	if err != nil {
 		return err

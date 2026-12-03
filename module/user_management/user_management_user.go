@@ -925,6 +925,9 @@ func (um *DxmUserManagement) DoUserEdit(aepr *api.DXAPIEndPointRequest, userId i
 	if err != nil {
 		return 0, nil, err
 	}
+	if dropped := DropBuiltInRowFields(newKeyValues); len(dropped) > 0 {
+		aepr.Log.Warnf("DoUserEdit: ignored the built-in fields %v sent in new", dropped)
+	}
 
 	p1 := utils.JSON{}
 	membershipNumber, ok := newKeyValues["membership_number"].(string)

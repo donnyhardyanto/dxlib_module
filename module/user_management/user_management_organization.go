@@ -652,6 +652,9 @@ func (um *DxmUserManagement) OrganizationEdit(aepr *api.DXAPIEndPointRequest) (e
 	if err != nil {
 		return err
 	}
+	if dropped := DropBuiltInRowFields(newData); len(dropped) > 0 {
+		aepr.Log.Warnf("OrganizationEdit: ignored the built-in fields %v sent in new", dropped)
+	}
 	if v, ok := newData["parent_id"]; ok && v != nil {
 		parentId, ok := int64FromJSONNumber(v)
 		if !ok {
@@ -709,7 +712,9 @@ func (um *DxmUserManagement) OrganizationEditByUidHandler(aepr *api.DXAPIEndPoin
 
 	// Prevent status and is_deleted bypass — use dedicated activate/suspend/delete APIs
 	delete(newData, "status")
-	delete(newData, "is_deleted")
+	if dropped := DropBuiltInRowFields(newData); len(dropped) > 0 {
+		aepr.Log.Warnf("OrganizationEditByUidHandler: ignored the built-in fields %v sent in new", dropped)
+	}
 
 	// The organization edited must be in the caller's scope, answered as absent otherwise.
 	_, uid, err := aepr.GetParameterValueAsString(um.Organization.FieldNameForRowUid)

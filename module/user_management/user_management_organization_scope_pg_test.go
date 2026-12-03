@@ -7,6 +7,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/donnyhardyanto/dxlib/api"
@@ -37,6 +39,7 @@ func newOrganizationScopeStore(t *testing.T) (*DxmUserManagement, *databases.DXD
 			utag text,
 			is_deleted boolean NOT NULL DEFAULT false,
 			created_at timestamptz NOT NULL DEFAULT now(),
+			created_by_user_nameid text,
 			last_modified_at timestamptz,
 			last_modified_by_user_id text,
 			last_modified_by_user_nameid text)`,
@@ -185,5 +188,116 @@ func TestOrganizationEditRefusesAParentThatMakesACycle(t *testing.T) {
 	}
 	if got := organizationColumn(t, d, schema, 4, "parent_id"); got != int64(5) {
 		t.Errorf("valid move not applied: parent %v, want 5", got)
+	}
+}
+
+// forgedBuiltInFields are values a request might send in new for columns the library sets itself.
+func forgedBuiltInFields() utils.JSON {
+	return utils.JSON{
+		"id":                           float64(99),
+		"uid":                          "forged-uid",
+		"is_deleted":                   true,
+		"created_at":                   "2000-01-01T00:00:00Z",
+		"created_by_user_nameid":       "forged-creator",
+		"last_modified_by_user_id":     "forged-id",
+		"last_modified_by_user_nameid": "forged-modifier",
+	}
+}
+
+// Edit by id and edit by uid write only the values a request may set: the row's id, uid, soft-delete flag and
+// audit fields sent in new are ignored, whatever the endpoint declares or passes through. Before the fix they
+// were written as sent (BUG-017).
+func TestOrganizationEditIgnoresBuiltInFields(t *testing.T) {
+	um, d, schema := newOrganizationScopeStore(t)
+	for _, c := range []struct {
+		name   string
+		do     func(*api.DXAPIEndPointRequest) error
+		params map[string]any
+		id     int64
+		uid    string
+	}{
+		{"by id", um.OrganizationEdit, map[string]any{"id": int64(3)}, 3, "uid-a-child"},
+		{"by uid", um.OrganizationEditByUidHandler, map[string]any{"uid": "uid-b"}, 5, "uid-b"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			createdAt := organizationColumn(t, d, schema, c.id, "created_at")
+			newData := forgedBuiltInFields()
+			newData["name"] = "renamed " + c.name
+			c.params["new"] = newData
+			aepr, rec := organizationRequest(1, c.params)
+			if err := c.do(aepr); err != nil {
+				t.Fatalf("edit failed: %v (status %d) %s", err, rec.Code, rec.Body.String())
+			}
+			if got := organizationColumn(t, d, schema, c.id, "name"); got != "renamed "+c.name {
+				t.Errorf("name %v, the allowed field was not written", got)
+			}
+			if got := organizationColumn(t, d, schema, c.id, "uid"); got != c.uid {
+				t.Errorf("uid rewritten to %v", got)
+			}
+			if got := organizationColumn(t, d, schema, c.id, "is_deleted"); got != false {
+				t.Errorf("is_deleted written from the request")
+			}
+			if got := organizationColumn(t, d, schema, c.id, "created_at"); !reflect.DeepEqual(got, createdAt) {
+				t.Errorf("created_at rewritten to %v", got)
+			}
+			for _, col := range []string{"last_modified_by_user_id", "last_modified_by_user_nameid"} {
+				if got := organizationColumn(t, d, schema, c.id, col); got != nil && strings.HasPrefix(got.(string), "forged") {
+					t.Errorf("%s written from the request: %v", col, got)
+				}
+			}
+			var n int
+			if err := d.Connection.QueryRow(`SELECT count(*) FROM ` + schema + `.organization WHERE id = 99`).Scan(&n); err != nil || n != 0 {
+				t.Errorf("a row was re-keyed to id 99 (count %d, err %v)", n, err)
+			}
+		})
+	}
+}
+
+// DoUserEdit (UserEdit, UserEditByUid) ignores the same built-in fields (BUG-017).
+func TestDoUserEditIgnoresBuiltInFields(t *testing.T) {
+	nameId, d, schema := newPGTestDatabase(t, "user-edit")
+	for _, q := range []string{
+		`CREATE TABLE ` + schema + `.user (
+			id bigserial PRIMARY KEY,
+			uid text NOT NULL,
+			loginid text NOT NULL,
+			fullname text NOT NULL,
+			is_deleted boolean NOT NULL DEFAULT false,
+			created_at timestamptz NOT NULL DEFAULT '2026-01-01T00:00:00Z',
+			created_by_user_nameid text NOT NULL DEFAULT 'creator',
+			last_modified_at timestamptz,
+			last_modified_by_user_id text,
+			last_modified_by_user_nameid text)`,
+		"CREATE VIEW " + schema + ".v_user AS SELECT * FROM " + schema + ".user",
+		`INSERT INTO ` + schema + `.user (id, uid, loginid, fullname, is_deleted) VALUES (7, 'uid-7', 'someone', 'Some One', false)`,
+	} {
+		if _, err := d.Connection.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	um := &DxmUserManagement{}
+	um.DatabaseNameId = nameId
+	um.User = tables.NewDXTableSimple(nameId, schema+".user", schema+".user", schema+".v_user",
+		"id", "uid", "loginid", "data", nil, nil, nil, nil, nil)
+
+	newData := forgedBuiltInFields()
+	newData["fullname"] = "Renamed"
+	aepr, rec := organizationRequest(1, map[string]any{"new": newData})
+	if _, _, err := um.DoUserEdit(aepr, 7); err != nil {
+		t.Fatalf("edit failed: %v (status %d) %s", err, rec.Code, rec.Body.String())
+	}
+	var fullname, uid, createdBy string
+	var isDeleted bool
+	var lastModifiedBy *string
+	if err := d.Connection.QueryRow(`SELECT fullname, uid, is_deleted, created_by_user_nameid, last_modified_by_user_nameid FROM `+schema+`.user WHERE id = 7`).
+		Scan(&fullname, &uid, &isDeleted, &createdBy, &lastModifiedBy); err != nil {
+		t.Fatalf("user 7 not found after the edit (re-keyed?): %v", err)
+	}
+	if fullname != "Renamed" {
+		t.Errorf("fullname %q, the allowed field was not written", fullname)
+	}
+	if uid != "uid-7" || isDeleted || createdBy != "creator" || (lastModifiedBy != nil && *lastModifiedBy == "forged-modifier") {
+		t.Errorf("built-in fields written from the request: uid %q, is_deleted %v, created_by %q, last_modified_by %v",
+			uid, isDeleted, createdBy, lastModifiedBy)
 	}
 }

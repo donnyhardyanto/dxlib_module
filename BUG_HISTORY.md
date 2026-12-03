@@ -2,6 +2,22 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-017: the edit handlers wrote the row's id, uid, soft-delete flag and audit fields sent in new
+
+- **Reported**: 2026-12-03, by the line-by-line audit of module/user_management and module/self.
+- **Cause**: `OrganizationEdit`, `OrganizationEditByUidHandler`, `DoUserEdit` (behind `UserEdit` and
+  `UserEditByUid`) and `SelfProfileEdit` wrote the `new` object of the request into the row as it came (the
+  uid edit dropped only `status` and `is_deleted`). When a consuming service declared `new` as a passthrough
+  object, or declared one of these fields in it, a request could soft-delete or undelete a row, change its id
+  or uid, or rewrite `created_at`, `created_by_*` and `last_modified_by_*`; through `SelfProfileEdit` any
+  signed-in user could do so to their own user row. `DoUserEdit` sets no audit fields itself, so what was sent
+  was stored.
+- **Fixed**: 2026-12-03. The four handlers drop those columns from `new` before writing (the new exported
+  `user_management.DropBuiltInRowFields`, `IsBuiltInRowField`) and log the names dropped. No handler in
+  module/user_management, module/self or module/password declares an endpoint, so none declares one of these
+  fields as a parameter. Tests: `TestOrganizationEditIgnoresBuiltInFields`, `TestDoUserEditIgnoresBuiltInFields`,
+  `TestSelfProfileEditIgnoresBuiltInFields`, `TestDropBuiltInRowFields`.
+
 ## BUG-016: editing an organization by uid accepted a parent that made it its own ancestor
 
 - **Reported**: 2026-12-03, by the line-by-line audit of module/user_management.
