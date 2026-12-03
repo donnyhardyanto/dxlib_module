@@ -18,6 +18,10 @@ func privilegeVersionKey(userId int64) string {
 // This prevents the 0==0 blind spot where both a stale session and a missing key default to 0,
 // causing the middleware to skip session regeneration after privilege changes.
 func (um *DxmUserManagement) GetOrInitUserPrivilegeVersion(ctx context.Context, userId int64) int64 {
+	if um.SessionRedis == nil || um.SessionRedis.Connection == nil {
+		// No session store wired: no version to compare, as IncrementUserPrivilegeVersion has nothing to bump
+		return 0
+	}
 	key := privilegeVersionKey(userId)
 	val, err := um.SessionRedis.Connection.Get(ctx, key).Int64()
 	if err != nil {

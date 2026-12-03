@@ -1185,6 +1185,9 @@ func (um *DxmUserManagement) UserDeleteByUid(aepr *api.DXAPIEndPointRequest) (er
 
 func (um *DxmUserManagement) UserSuspend(aepr *api.DXAPIEndPointRequest) (err error) {
 	_, userId, err := aepr.GetParameterValueAsInt64("id")
+	if err != nil {
+		return err
+	}
 
 	err = databases.Manager.GetOrCreate(um.DatabaseNameId).Tx(aepr.Context, &aepr.Log, sql.LevelReadCommitted, func(tx *databases.DXDatabaseTx) (err2 error) {
 		_, user, err2 := um.User.TxSelectOne(tx, nil, utils.JSON{
@@ -1228,6 +1231,9 @@ func (um *DxmUserManagement) UserSuspend(aepr *api.DXAPIEndPointRequest) (err er
 
 func (um *DxmUserManagement) UserActivate(aepr *api.DXAPIEndPointRequest) (err error) {
 	_, userId, err := aepr.GetParameterValueAsInt64("id")
+	if err != nil {
+		return err
+	}
 
 	err = databases.Manager.GetOrCreate(um.DatabaseNameId).Tx(aepr.Context, &aepr.Log, sql.LevelReadCommitted, func(tx *databases.DXDatabaseTx) (err2 error) {
 		_, user, err2 := um.User.TxSelectOne(tx, nil, utils.JSON{
@@ -1271,6 +1277,9 @@ func (um *DxmUserManagement) UserActivate(aepr *api.DXAPIEndPointRequest) (err e
 
 func (um *DxmUserManagement) UserUndelete(aepr *api.DXAPIEndPointRequest) (err error) {
 	_, userId, err := aepr.GetParameterValueAsInt64("id")
+	if err != nil {
+		return err
+	}
 
 	err = databases.Manager.GetOrCreate(um.DatabaseNameId).Tx(aepr.Context, &aepr.Log, sql.LevelReadCommitted, func(tx *databases.DXDatabaseTx) (err2 error) {
 		_, user, err2 := um.User.TxSelectOne(tx, nil, utils.JSON{
@@ -1416,6 +1425,9 @@ func (um *DxmUserManagement) passwordHashVerify(tryPassword string, hashedPasswo
 
 	lvSalt := lvSeparateElements[0]
 	lvSaltMethod := lvSeparateElements[1]
+	if len(lvSaltMethod.Value) != 1 {
+		return false, errors.Errorf("passwordHashVerify:INVALID_HASH_METHOD_ELEMENT_LENGTH_%d", len(lvSaltMethod.Value))
+	}
 	saltMethod := lvSaltMethod.Value[0]
 	lvHashedUserPasswordBlock := lvSeparateElements[2]
 
@@ -1458,6 +1470,9 @@ func (um *DxmUserManagement) extractSaltMethodFromHash(hexHash string) (byte, er
 	if len(elements) < 3 {
 		return 0, errors.New("extractSaltMethodFromHash:INVALID_HASH_FORMAT")
 	}
+	if len(elements[1].Value) != 1 {
+		return 0, errors.Errorf("extractSaltMethodFromHash:INVALID_HASH_METHOD_ELEMENT_LENGTH_%d", len(elements[1].Value))
+	}
 	return elements[1].Value[0], nil
 }
 
@@ -1470,6 +1485,10 @@ func (um *DxmUserManagement) UserPasswordVerify(ctx context.Context, l *dxlibLog
 	}
 	if userPasswordRow == nil {
 		return false, errors.New("userPasswordVerify:USER_PASSWORD_NOT_FOUND")
+	}
+	userPasswordRowId, err := utils.GetInt64FromKV(userPasswordRow, "id")
+	if err != nil {
+		return false, err
 	}
 	userPasswordValue, err := utils.GetStringFromKV(userPasswordRow, "value")
 	if err != nil {
@@ -1485,8 +1504,10 @@ func (um *DxmUserManagement) UserPasswordVerify(ctx context.Context, l *dxlibLog
 		if extractErr == nil && storedMethod != um.CurrentPasswordHashMethod {
 			newHash, hashErr := um.passwordHashCreate(tryPassword)
 			if hashErr == nil {
+				// Only the row just verified: the user's earlier rows keep their own hashes, and a row a
+				// concurrent change or reset inserted after the read is left alone.
 				_, _, rehashErr := um.UserPassword.UpdateAuto(ctx, l, utils.JSON{"value": newHash},
-					utils.JSON{"user_id": userId}, nil)
+					utils.JSON{"id": userPasswordRowId, "user_id": userId}, nil)
 				if rehashErr != nil {
 					l.Warnf("UserPasswordVerify: failed to rehash password for user_id=%d: %v", userId, rehashErr)
 				}
@@ -1507,6 +1528,10 @@ func (um *DxmUserManagement) TxUserPasswordVerify(tx *databases.DXDatabaseTx, us
 	if userPasswordRow == nil {
 		return false, errors.New("userPasswordVerify:USER_PASSWORD_NOT_FOUND")
 	}
+	userPasswordRowId, err := utils.GetInt64FromKV(userPasswordRow, "id")
+	if err != nil {
+		return false, err
+	}
 	userPasswordValue, err := utils.GetStringFromKV(userPasswordRow, "value")
 	if err != nil {
 		return false, err
@@ -1521,8 +1546,9 @@ func (um *DxmUserManagement) TxUserPasswordVerify(tx *databases.DXDatabaseTx, us
 		if extractErr == nil && storedMethod != um.CurrentPasswordHashMethod {
 			newHash, hashErr := um.passwordHashCreate(tryPassword)
 			if hashErr == nil {
+				// Only the row just verified (see UserPasswordVerify)
 				_, _, rehashErr := um.UserPassword.TxUpdateAuto(tx, utils.JSON{"value": newHash},
-					utils.JSON{"user_id": userId}, nil)
+					utils.JSON{"id": userPasswordRowId, "user_id": userId}, nil)
 				if rehashErr != nil {
 					dxlibLog.Log.Warnf("TxUserPasswordVerify: failed to rehash password for user_id=%d: %v", userId, rehashErr)
 				}

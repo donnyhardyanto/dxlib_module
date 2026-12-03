@@ -968,7 +968,11 @@ func (s *DxmSelf) SelfLoginCaptchaV3(aepr *api.DXAPIEndPointRequest) (err error)
 		return err
 	}
 
-	preKeyData := aepr.EncryptionParameters["PRE_KEY_DATA"].(utils.JSON)
+	// Left by the decryption step; an endpoint type whose unpack sets no PRE_KEY_DATA has no captcha to check
+	preKeyData, ok := aepr.EncryptionParameters["PRE_KEY_DATA"].(utils.JSON)
+	if !ok {
+		return errors.Errorf("SelfLoginCaptchaV3:PRE_KEY_DATA_NOT_IN_ENCRYPTION_PARAMETERS:%T", aepr.EncryptionParameters["PRE_KEY_DATA"])
+	}
 
 	storedCaptchaId, err := utils.GetStringFromKV(preKeyData, "captcha_id")
 	if err != nil {

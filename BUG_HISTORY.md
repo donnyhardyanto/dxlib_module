@@ -2,6 +2,45 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-013: SelfLoginCaptchaV3 panicked when the request carried no pre-key data
+
+- **Reported**: 2026-12-03, by the line-by-line audit of module/self.
+- **Cause**: `self.go` `SelfLoginCaptchaV3` read the stored captcha with an unchecked type assertion,
+  `aepr.EncryptionParameters["PRE_KEY_DATA"].(utils.JSON)`. On an endpoint type whose decryption step sets no
+  `PRE_KEY_DATA` (or sets something else) the handler panicked instead of answering.
+- **Fixed**: 2026-12-03. The assertion is checked; a missing or wrong value is an error naming the key and the type
+  found. Test: `TestSelfLoginCaptchaV3WithoutPreKeyDataIsAnError`.
+
+## BUG-012: GetOrInitUserPrivilegeVersion panicked without a session store
+
+- **Reported**: 2026-12-03, by the line-by-line audit of module/user_management.
+- **Cause**: `user_management_privilege_version.go` used `um.SessionRedis.Connection` without the nil check that
+  `IncrementUserPrivilegeVersion` and the other privilege-version functions have, so building a session object
+  with no session store wired panicked.
+- **Fixed**: 2026-12-03. It answers 0 (no version to compare) when no session store is wired. Test:
+  `TestGetOrInitUserPrivilegeVersionWithoutSessionStore`.
+
+## BUG-011: a stored password hash with an empty method element panicked the login
+
+- **Reported**: 2026-12-03, by the line-by-line audit of module/user_management.
+- **Cause**: `user_management_user.go` `passwordHashVerify` and `extractSaltMethodFromHash` read the hash method as
+  `Value[0]` of the second LV element without checking its length; a damaged or hand-written `user_password` row
+  whose method element is empty panicked every login of that user.
+- **Fixed**: 2026-12-03. A method element that is not exactly one byte is an error naming its length. Test:
+  `TestPasswordHashWithEmptyMethodIsAnError`.
+
+## BUG-010: a login that rehashed the password rewrote every password row of the user
+
+- **Reported**: 2026-12-03, by the line-by-line audit of module/user_management.
+- **Cause**: `UserPasswordVerify` and `TxUserPasswordVerify`, on a right password stored with an older hash
+  method than `CurrentPasswordHashMethod`, updated `user_password` `WHERE user_id = X`. Every row of the user
+  got the current password's hash: the password history was lost, and a row inserted by a concurrent password
+  change or reset between the read and the rehash was overwritten with the old password's hash, so the old
+  password worked again and the new one did not.
+- **Fixed**: 2026-12-03. The rehash updates only the row it verified (`WHERE id = <that row> AND user_id = X`).
+  Test: `TestUserPasswordVerifyRehashWritesOnlyTheVerifiedRow` (PostgreSQL, `tools/test-postgres.sh`, which now
+  runs `./module/user_management/` too).
+
 ## BUG-009: a split report that could not be written went to the alarm channels and the audit, SQL included
 
 - **Reported**: 2026-12-03, by a review of the reset framework in `tools/reset-databases` (611352b) after
