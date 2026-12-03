@@ -1,6 +1,8 @@
 package webapp
 
 import (
+	"net/http"
+
 	"github.com/donnyhardyanto/dxlib/api"
 	dxlibModule "github.com/donnyhardyanto/dxlib/module"
 	"github.com/donnyhardyanto/dxlib/tables"
@@ -37,9 +39,39 @@ func (w *DxmWebapp) AppList(aepr *api.DXAPIEndPointRequest) (err error) {
 	return w.App.RequestSearchPagingList(aepr)
 }
 
+// requiredString and requiredInt64 read a parameter the handler cannot do
+// without. A parameter the endpoint does not declare, or declares optional and
+// the request leaves out, is answered 400 naming it instead of a nil
+// dereference (BUG-027).
+func requiredString(aepr *api.DXAPIEndPointRequest, k string) (string, error) {
+	isExist, v, err := aepr.GetParameterValueAsString(k)
+	if err != nil {
+		return "", err
+	}
+	if !isExist {
+		return "", aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "", "REQUEST_FIELD_VALUE_IS_NOT_EXIST:%s", k)
+	}
+	return v, nil
+}
+
+func requiredInt64(aepr *api.DXAPIEndPointRequest, k string) (int64, error) {
+	isExist, v, err := aepr.GetParameterValueAsInt64(k)
+	if err != nil {
+		return 0, err
+	}
+	if !isExist {
+		return 0, aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "", "REQUEST_FIELD_VALUE_IS_NOT_EXIST:%s", k)
+	}
+	return v, nil
+}
+
 func (w *DxmWebapp) AppCreate(aepr *api.DXAPIEndPointRequest) (err error) {
+	nameId, err := requiredString(aepr, "nameid")
+	if err != nil {
+		return err
+	}
 	_, err = w.App.DoCreate(aepr, map[string]any{
-		"nameid": aepr.ParameterValues["nameid"].Value.(string),
+		"nameid": nameId,
 	})
 	return err
 }
@@ -61,10 +93,22 @@ func (w *DxmWebapp) PageList(aepr *api.DXAPIEndPointRequest) (err error) {
 }
 
 func (w *DxmWebapp) PageCreate(aepr *api.DXAPIEndPointRequest) (err error) {
+	appId, err := requiredInt64(aepr, "app_id")
+	if err != nil {
+		return err
+	}
+	nameId, err := requiredString(aepr, "nameid")
+	if err != nil {
+		return err
+	}
+	content, err := requiredString(aepr, "content")
+	if err != nil {
+		return err
+	}
 	_, err = w.Page.DoCreate(aepr, map[string]any{
-		"app_id":  aepr.ParameterValues["app_id"].Value.(int64),
-		"nameid":  aepr.ParameterValues["nameid"].Value.(string),
-		"content": aepr.ParameterValues["content"].Value.(string),
+		"app_id":  appId,
+		"nameid":  nameId,
+		"content": content,
 	})
 	return err
 }

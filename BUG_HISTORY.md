@@ -2,6 +2,19 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-027: webapp and external_system create handlers panicked on a parameter left out
+
+- **Reported**: 2026-12-03, by the line-by-line audit of module/webapp and module/external_system.
+- **Cause**: `DxmWebapp.AppCreate`, `DxmWebapp.PageCreate` and `DxmExternalSystem.ExternalSystemCreate` read their
+  parameters as `aepr.ParameterValues[k].Value.(T)`. An endpoint that does not declare one of them, or declares it
+  optional and gets a request without it, has no entry there, so the handler dereferenced nil; dxlib recovers the
+  panic and answers 500 with a stack in the log, naming no parameter. A value of another type panicked the same way
+  (`external_system` checked only `configuration`).
+- **Fixed**: 2026-12-03. Each parameter is read through dxlib's typed getters; one left out is answered 400
+  `REQUEST_FIELD_VALUE_IS_NOT_EXIST:<name>`, one of the wrong type 400 naming it. Tests:
+  `module/webapp` and `module/external_system` `TestCreateWithoutParametersIsABadRequest` (both panicked before
+  the fix).
+
 ## BUG-026: an image update that failed after its checks had already overwritten the stored source
 
 - **Reported**: 2026-12-03, by the line-by-line audit of lib.
