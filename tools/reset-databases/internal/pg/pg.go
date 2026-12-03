@@ -133,9 +133,14 @@ type State struct {
 	Relations, Routines int64
 	// LargeObjects counts the large objects, which belong to no schema.
 	LargeObjects int64
+	// Extensions are the extensions installed in a schema Clear drops: they go with it.
+	Extensions []Extension
 	// Fingerprint changes when a row is written or a relation, routine or large object is made or dropped.
 	Fingerprint string
 }
+
+// Extension is an installed extension and the schema it lives in.
+type Extension struct{ Name, Schema string }
 
 // Rows sums the rows of every table.
 func (s State) Rows() (n int64) {
@@ -173,10 +178,17 @@ func catalogState(ctx context.Context, q Querier) (State, string, error) {
 		err = q.QueryRowContext(ctx, `SELECT count(*), coalesce(md5(string_agg(oid::text, ',' ORDER BY oid)), '')
 			FROM pg_catalog.pg_largeobject_metadata`).Scan(&s.LargeObjects, &loDigest)
 	}
+	if err == nil {
+		s.Extensions, err = extensions(ctx, q)
+	}
 	if err != nil {
 		return State{}, "", fmt.Errorf("reading the database's catalog: %w", err)
 	}
-	return s, relDigest + procDigest + loDigest, nil
+	digest := relDigest + procDigest + loDigest
+	for _, x := range s.Extensions {
+		digest += fmt.Sprintf("\n%q.%q", x.Schema, x.Name)
+	}
+	return s, digest, nil
 }
 
 // ReadState counts the rows of every table exactly, and takes the fingerprint in the same pass: each row version
@@ -203,6 +215,26 @@ func ReadState(ctx context.Context, q Querier) (State, error) {
 	}
 	s.Fingerprint = hex.EncodeToString(h.Sum(nil))
 	return s, nil
+}
+
+// extensions lists the extensions whose schema Clear drops (the same schemas it lists), by name.
+func extensions(ctx context.Context, q Querier) ([]Extension, error) {
+	rows, err := q.QueryContext(ctx, `SELECT x.extname, n.nspname FROM pg_catalog.pg_extension x
+		JOIN pg_catalog.pg_namespace n ON n.oid = x.extnamespace
+		WHERE `+fmt.Sprintf(userObject, "pg_namespace", "n")+` ORDER BY 1`)
+	if err != nil {
+		return nil, fmt.Errorf("listing the extensions: %w", err)
+	}
+	defer rows.Close()
+	var out []Extension
+	for rows.Next() {
+		var x Extension
+		if err := rows.Scan(&x.Name, &x.Schema); err != nil {
+			return nil, fmt.Errorf("listing the extensions: %w", err)
+		}
+		out = append(out, x)
+	}
+	return out, rows.Err()
 }
 
 func tables(ctx context.Context, q Querier, kinds string) ([]Table, error) {
@@ -245,8 +277,10 @@ func LockTables(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
-// Clear, inside a transaction, drops every schema but PostgreSQL's, the extensions' and the framework's, and
-// unlinks the large objects. The public schema is made again with the owner and the grants it had.
+// Clear, inside a transaction, drops every schema but PostgreSQL's, those an extension made and the framework's,
+// and unlinks the large objects. An extension installed in a schema it drops is dropped with it (State.Extensions
+// names them, so the plan shows them); the carried migrations must create it again. The public schema is made
+// again with the owner and the grants it had.
 func Clear(ctx context.Context, conn *sql.Conn) error {
 	rows, err := conn.QueryContext(ctx, `SELECT n.nspname, pg_catalog.pg_get_userbyid(n.nspowner) FROM pg_catalog.pg_namespace n
 		WHERE `+fmt.Sprintf(userObject, "pg_namespace", "n")+` ORDER BY 1`)

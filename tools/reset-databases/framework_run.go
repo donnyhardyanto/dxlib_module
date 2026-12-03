@@ -246,17 +246,33 @@ func openDXDatabase(nameID string) (*sql.DB, string, error) {
 	return db, fmt.Sprintf("%s (%s/%s)", nameID, d.Address, d.DatabaseName), nil
 }
 
-// openPostgres opens a pool on one database; options are libpq keyword settings such as "sslmode=disable".
+// openPostgres opens a pool on one database; options are libpq keyword settings such as "sslmode=verify-full".
 func openPostgres(host, port, user, password, database, options string) (*sql.DB, error) {
-	cfg, err := pgx.ParseConfig(strings.TrimSpace(options))
+	cfg, err := postgresConfig(host, port, user, password, database, options)
 	if err != nil {
-		return nil, fmt.Errorf("reading the connection options: %w", err)
+		return nil, err
 	}
-	p, err := strconv.ParseUint(port, 10, 16)
-	if err != nil {
+	return stdlib.OpenDB(*cfg), nil
+}
+
+// postgresConfig reads the host, the port and the options as one keyword string, so the TLS settings and the
+// fallbacks (sslmode=prefer's plaintext try, with this host) are planned for the host the settings name, not for
+// the default one. The address comes after the options and wins over a host or port they carry. The user, the
+// password and the database are set afterwards, as they are, so a password may hold spaces or quotes.
+func postgresConfig(host, port, user, password, database, options string) (*pgx.ConnConfig, error) {
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
 		return nil, fmt.Errorf("the port %q: %w", port, err)
 	}
-	cfg.Host, cfg.Port, cfg.User, cfg.Password, cfg.Database = host, uint16(p), user, password, database
-	cfg.Fallbacks = nil
-	return stdlib.OpenDB(*cfg), nil
+	conn := strings.TrimSpace(options) + " host=" + keywordValue(host) + " port=" + keywordValue(port)
+	cfg, err := pgx.ParseConfig(strings.TrimSpace(conn))
+	if err != nil {
+		return nil, fmt.Errorf("reading the connection options with the host %s: %w", host, err)
+	}
+	cfg.User, cfg.Password, cfg.Database = user, password, database
+	return cfg, nil
+}
+
+// keywordValue quotes a value for a libpq keyword string.
+func keywordValue(v string) string {
+	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(v) + "'"
 }

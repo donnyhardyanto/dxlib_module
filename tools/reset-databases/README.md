@@ -136,7 +136,9 @@ Kubernetes manifest, a container image, an OS package or a scheduled job.
    `dxlib_reset.environment_marker`, the object store the object `.dxlib-reset-environment-marker.json`, and a
    Valkey store, when the project adds `marker.Valkey` through `Framework.Markers`, the key
    `dxlib-reset:environment-marker`. A marker is written once, at the first reset of an empty store, and never
-   changed by a reset. Before writing anything the tool reads every marker and compares it with the
+   changed by a reset. A database's first marker is written inside its reset transaction, after the recheck
+   under the locks; the other stores' first markers once the databases are committed and before any file is
+   written. A reset that is refused or rolled back leaves no new marker. Before writing anything the tool reads every marker and compares it with the
    environment its settings name; a mismatch, or a missing marker on a store that holds data, stops the run
    and warns. `--set-marker <env>` changes the markers on purpose, behind the confirmation keys and an audit
    record.
@@ -170,19 +172,30 @@ Kubernetes manifest, a container image, an OS package or a scheduled job.
    (down), or split: an unknown migration, a changed checksum or diverging chains. A split stops everything
    before any change, raises a warning, and writes a report (`<project>-<database>-split-<time>.md`, mode
    0600, in `ReportFolder`) with both chains, the split point, each differing migration's SQL and checksum,
-   the environment, and what is needed to continue, ready to hand to a person or an assistant. Nothing is
-   guessed or forced. `--migrate` keeps the data and moves each database up or down only (an install that
+   the environment, and what is needed to continue, ready to hand to a person or an assistant. When the report
+   cannot be written, its text is printed in the run's output only; the warning and the audit name the path
+   and the reason, never the SQL. Nothing is guessed or forced. `--migrate` keeps the data and moves each database up or down only (an install that
    keeps its data); a reset clears the database and runs every migration up.
 9. **Warnings** for every refusal (marker mismatch, split chain, skip refused, rule refused, object replaced,
    marker changed) go to `Framework.Alarm`, the project's alarm channels (required). Neither warnings nor the
    audit carry a secret the framework knows of.
 
-A reset runs per database under an advisory lock and in one transaction: it locks the tables, checks the
-fingerprint and the marker again, drops the user schemas (keeping `dxlib_reset`), recreates `public` with its
-owner and grants, and applies every migration with its chain row. The transactions of all databases commit
+A reset runs per database under an advisory lock and in one transaction (read committed, so the recheck sees
+every commit made while it waited for the locks): it locks the tables, checks the fingerprint and the marker
+again, writes the first marker when the plan found none, drops the user schemas (keeping `dxlib_reset`),
+recreates `public` with its owner and grants, and applies every migration with its chain row. An extension
+installed in a dropped schema (`public` included) is dropped with it: the plan names each one, and the carried
+migrations must create it again (`CREATE EXTENSION IF NOT EXISTS ...`). A table made after the recheck and
+before the schemas are dropped is not seen; stop the services that write to the database before a reset. The transactions of all databases commit
 only after every one has succeeded, but two databases are not one atomic commit: a failure between two
 commits leaves the first reset. Then the files, `OnDefineSetVariables`, the seed sets of the environment in
 order, and `OnSeed`.
+
+Connections: each database's address, user, password and name come from dxlib's storage settings under its
+`NameId`; its connection options (`sslmode`, `sslrootcert` and the other libpq keywords) are read together with the host
+and port, so `sslmode=verify-full` checks the certificate against that host, `require` encrypts, `prefer` (the
+default) tries TLS first and `disable` connects in plaintext. A host or port in the options is overridden by
+the address.
 
 Exit status: 0 done (also `--plan`, `--version`, and a stop at the plan), 1 refused or failed, 2 the command
 line or the configuration is not usable.

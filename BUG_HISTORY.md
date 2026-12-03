@@ -2,6 +2,66 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-009: a split report that could not be written went to the alarm channels and the audit, SQL included
+
+- **Reported**: 2026-12-03, by a review of the reset framework in `tools/reset-databases` (611352b) after
+  it was pushed; not in a tagged release (v2.2.0 is not tagged yet).
+- **Cause**: `engine.go` `refuseSplit` appended the whole report text to the refusal's detail when the file
+  could not be written. The detail goes to `Framework.Alarm` and to the audit, so the migrations' SQL reached
+  both.
+- **Fixed**: 2026-12-03. The text is printed in the run's output only; the warning and the audit name the path
+  and the error. Test: `TestSplitReportThatCannotBeWrittenStaysOutOfAlarmAndAudit`.
+
+## BUG-008: a reset refused at the recheck still left new environment markers
+
+- **Reported**: 2026-12-03, by a review of the reset framework in `tools/reset-databases` (611352b) after
+  it was pushed; not in a tagged release (v2.2.0 is not tagged yet).
+- **Cause**: `execute.go` wrote every missing marker (database, object store, Valkey) in transactions of its
+  own before the per-database reset transactions began. A reset refused afterwards (the target written to
+  after the plan) or rolled back left the new markers behind.
+- **Fixed**: 2026-12-03. A database's first marker is written inside its reset transaction, after the recheck
+  under the locks (`marker.CreateIn`), so it lands only with the commit. The other stores' first markers are
+  written once the databases are committed and before any file. With `--migrate` a database's marker is
+  written after its recheck. Test: `TestARefusedResetWritesNoMarker`.
+
+## BUG-007: a reset dropped the extensions installed in public without the plan saying so
+
+- **Reported**: 2026-12-03, by a review of the reset framework in `tools/reset-databases` (611352b) after
+  it was pushed; not in a tagged release (v2.2.0 is not tagged yet).
+- **Cause**: `internal/pg` `Clear` drops every user schema with `CASCADE`, `public` included, which drops the
+  extensions installed there. The state the plan is made from left extension objects out, so neither the
+  plan nor its fingerprint showed them.
+- **Fixed**: 2026-12-03. The state lists each extension installed in a schema the reset drops; the plan names
+  them as an operation and in the `IRREVERSIBLE` line, and they are part of the fingerprint, so one added after
+  the plan stops the reset at the recheck. The carried migrations must create them again; the README says so.
+  Test: `TestExtensionsTheResetDropsAreInThePlan`.
+
+## BUG-006: the recheck under the locks could miss a commit made while the reset waited for them
+
+- **Reported**: 2026-12-03, by a review of the reset framework in `tools/reset-databases` (611352b) after
+  it was pushed; not in a tagged release (v2.2.0 is not tagged yet).
+- **Cause**: `execute.go` began each reset transaction as `REPEATABLE READ`. Its first statement, the catalog
+  query in `pg.LockTables`, fixed the snapshot before `LOCK TABLE` waited for another session. A row that
+  session committed during the wait was not seen by the recheck, which then matched the plan, and the reset
+  cleared a row the plan never showed.
+- **Fixed**: 2026-12-03. The reset transactions are `READ COMMITTED`: the recheck, made once the locks are
+  held, reads every committed row. Test: `TestRecheckSeesACommitMadeWhileTheResetWaitsForTheLocks` (another
+  session holds an uncommitted insert, commits once the reset waits for the lock; the reset is refused and the
+  row stays).
+
+## BUG-005: the reset framework connected in plaintext whatever the sslmode
+
+- **Reported**: 2026-12-03, by a review of the reset framework in `tools/reset-databases` (611352b) after
+  it was pushed; not in a tagged release (v2.2.0 is not tagged yet).
+- **Cause**: `framework_run.go` `openPostgres` parsed the connection options alone, so pgx planned TLS for its
+  default host (a Unix socket, which has none), then set the TCP host afterwards and cleared the fallbacks.
+  `sslmode=require`, `verify-full` and `prefer` all reached a remote database in plaintext.
+- **Fixed**: 2026-12-03. `postgresConfig` parses one keyword string holding the options and then the quoted
+  host and port (the address wins over a host or port in the options), keeps pgx's fallbacks, and sets the
+  user, password and database afterwards. Tests: `TestPostgresConfigKeepsTLSForTheHost` (verify-full: TLS
+  with the host as server name; require: TLS; prefer and the default: TLS with a plaintext fallback to the
+  same host; disable: none) and `TestPostgresConfigAddressWinsOverTheOptions`, neither making a connection.
+
 ## BUG-002: the reset template still asked for Go 1.27.2 after the move to Go 1.27.3
 
 - **Reported**: 2026-10-28, by the after-the-fact review of 9fc5720 and 63c668e (the Go 1.27.3

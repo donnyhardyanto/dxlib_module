@@ -50,15 +50,6 @@ func (e *engine) execute(ctx context.Context, pl *plan) error {
 		}
 	}
 
-	for _, r := range pl.readings {
-		if r.Marker == nil {
-			if err := r.Store.Create(ctx, e.newMarker()); err != nil {
-				return fmt.Errorf("writing the first environment marker to %s: %w", r.Store.Describe(), err)
-			}
-			e.printf("Marker %s written to %s.\n", e.p.effective, r.Store.Describe())
-		}
-	}
-
 	if pl.migrate {
 		for i, d := range pl.dbs {
 			c := conns[i]
@@ -69,14 +60,23 @@ func (e *engine) execute(ctx context.Context, pl *plan) error {
 			if !sameChain(applied, d.applied) || cmp.Kind != d.cmp.Kind {
 				return fmt.Errorf("%s: its migrations changed after the plan (now %s at %s); nothing more was written. Run again to see the new plan", d.t.name, cmp.Kind, lastID(applied))
 			}
+			if r, ok := pl.readingOf(d.t); ok && r.Marker == nil {
+				if err := r.Store.Create(ctx, e.newMarker()); err != nil {
+					return fmt.Errorf("writing the first environment marker to %s: %w", r.Store.Describe(), err)
+				}
+				e.printf("Marker %s written to %s.\n", e.p.effective, r.Store.Describe())
+			}
 			if err := migrate.Run(ctx, c, cmp, func(s string) { e.printf("%s: %s done\n", d.t.name, s) }); err != nil {
 				return fmt.Errorf("%s: %w", d.t.name, err)
 			}
 		}
-		return nil
+		return e.writeOtherMarkers(ctx, pl)
 	}
 
 	if err := e.resetDatabases(ctx, pl, conns); err != nil {
+		return err
+	}
+	if err := e.writeOtherMarkers(ctx, pl); err != nil {
 		return err
 	}
 	if pl.files != nil {
@@ -96,10 +96,53 @@ func (e *engine) execute(ctx context.Context, pl *plan) error {
 	return e.seed(ctx, pl)
 }
 
+// readingOf is the plan's reading of the target's own marker.
+func (pl *plan) readingOf(t *target) (marker.Reading, bool) {
+	for _, r := range pl.readings {
+		if p, ok := r.Store.(*marker.Postgres); ok && p.DB == t.db {
+			return r, true
+		}
+	}
+	return marker.Reading{}, false
+}
+
+// writeOtherMarkers writes the first marker of every store that is not one of the databases (the object store,
+// Valkey, the project's own), once the databases are done and before any file is written: a reset refused or
+// rolled back leaves none of them, and a store that gets data has its marker first.
+func (e *engine) writeOtherMarkers(ctx context.Context, pl *plan) error {
+	for _, r := range pl.readings {
+		if r.Marker != nil || e.isTarget(r.Store) {
+			continue
+		}
+		if err := r.Store.Create(ctx, e.newMarker()); err != nil {
+			return fmt.Errorf("writing the first environment marker to %s (the databases are committed already; run again to finish): %w", r.Store.Describe(), err)
+		}
+		e.printf("Marker %s written to %s.\n", e.p.effective, r.Store.Describe())
+	}
+	return nil
+}
+
+func (e *engine) isTarget(s marker.Store) bool {
+	p, ok := s.(*marker.Postgres)
+	if !ok {
+		return false
+	}
+	for _, t := range e.targets {
+		if p.DB == t.db {
+			return true
+		}
+	}
+	return false
+}
+
 // resetDatabases clears each database and applies the carried chain, each in one transaction that holds every
-// table's lock; all are committed together at the end, once every one has succeeded.
+// table's lock; all are committed together at the end, once every one has succeeded. The transactions read
+// committed data at each statement, so the recheck made once the locks are held sees every commit made while the
+// reset waited for them; a snapshot taken before the wait would miss those, and the reset would clear rows the plan
+// never showed.
 func (e *engine) resetDatabases(ctx context.Context, pl *plan, conns []*sql.Conn) error {
 	var begun []*sql.Conn
+	marked := make([]bool, len(pl.dbs))
 	rollback := func() {
 		for _, c := range begun {
 			pg.Rollback(c)
@@ -107,12 +150,13 @@ func (e *engine) resetDatabases(ctx context.Context, pl *plan, conns []*sql.Conn
 	}
 	for i, d := range pl.dbs {
 		c := conns[i]
-		if err := pg.Exec(ctx, c, "BEGIN ISOLATION LEVEL REPEATABLE READ"); err != nil {
+		if err := pg.Exec(ctx, c, "BEGIN ISOLATION LEVEL READ COMMITTED"); err != nil {
 			rollback()
 			return fmt.Errorf("%s: starting the transaction: %w", d.t.name, err)
 		}
 		begun = append(begun, c)
-		err := e.resetOne(ctx, d, c)
+		var err error
+		marked[i], err = e.resetOne(ctx, pl, d, c)
 		if err != nil {
 			rollback()
 			return fmt.Errorf("%s: %w; every database was rolled back, nothing was written", d.t.name, err)
@@ -131,51 +175,67 @@ func (e *engine) resetDatabases(ctx context.Context, pl *plan, conns []*sql.Conn
 			return fmt.Errorf("committing %s failed (%w); committed before it: %v; the others were rolled back. Run the reset again to bring them together", pl.dbs[i].t.name, err, committed)
 		}
 		e.printf("%s: committed.\n", pl.dbs[i].t.name)
+		if marked[i] {
+			e.printf("Marker %s written to PostgreSQL %s, in the same transaction.\n", e.p.effective, pl.dbs[i].t.name)
+		}
 	}
 	return nil
 }
 
-func (e *engine) resetOne(ctx context.Context, d dbPlan, c *sql.Conn) error {
+// resetOne rechecks the plan under the locks, writes the database's first marker when the plan saw none, clears
+// the database and applies the carried chain, all in the transaction its caller holds. It tells whether it wrote
+// the marker.
+func (e *engine) resetOne(ctx context.Context, pl *plan, d dbPlan, c *sql.Conn) (bool, error) {
 	if err := pg.LockTables(ctx, c); err != nil {
-		return err
+		return false, err
 	}
 	st, err := pg.ReadState(ctx, c)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if st.Fingerprint != d.state.Fingerprint {
-		return fmt.Errorf("it was written to after the plan (now %d rows in %d tables, the plan saw %d in %d); run again to see the new plan", st.Rows(), len(st.Tables), d.state.Rows(), len(d.state.Tables))
+		return false, fmt.Errorf("it was written to after the plan (now %d rows in %d tables, %d extensions; the plan saw %d in %d, %d extensions); run again to see the new plan", st.Rows(), len(st.Tables), len(st.Extensions), d.state.Rows(), len(d.state.Tables), len(d.state.Extensions))
 	}
 	applied, err := migrate.Applied(ctx, c)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !sameChain(applied, d.applied) {
-		return fmt.Errorf("its recorded migrations changed after the plan (now at %s)", lastID(applied))
+		return false, fmt.Errorf("its recorded migrations changed after the plan (now at %s)", lastID(applied))
 	}
 	m, err := marker.ReadPostgres(ctx, c)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if m == nil || e.p.table.Effective(m.Environment) != e.p.effective {
+	reading, _ := pl.readingOf(d.t)
+	write := false
+	switch {
+	case reading.Marker == nil && m != nil:
+		return false, fmt.Errorf("an environment marker (%s) was written to it after the plan; run again to see the new plan", m.Environment)
+	case reading.Marker == nil:
+		if err := marker.CreateIn(ctx, c, e.newMarker()); err != nil {
+			return false, fmt.Errorf("writing its first environment marker: %w", err)
+		}
+		write = true
+	case m == nil || e.p.table.Effective(m.Environment) != e.p.effective:
 		found := "none"
 		if m != nil {
 			found = m.Environment
 		}
-		return fmt.Errorf("its environment marker is %s inside the transaction, not %s", found, e.p.effective)
+		return false, fmt.Errorf("its environment marker is %s inside the transaction, not %s", found, e.p.effective)
 	}
 	if err := pg.Clear(ctx, c); err != nil {
-		return err
+		return false, err
 	}
 	if err := migrate.Clear(ctx, c); err != nil {
-		return err
+		return false, err
 	}
 	for i, mg := range d.t.carried {
 		if err := migrate.UpTx(ctx, c, mg, i+1); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return write, nil
 }
 
 func (e *engine) applyFiles(ctx context.Context, pl *plan) error {

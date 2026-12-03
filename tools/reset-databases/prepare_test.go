@@ -42,6 +42,8 @@ func entryOf(name string, data []byte, external bool) files.Entry {
 type recorder struct {
 	warnings []Warning
 	events   []AuditEvent
+	// onAudit, when set, runs at each audit event: a test changes the target there, at a known step of the run.
+	onAudit func(AuditEvent)
 }
 
 func (r *recorder) alarm(_ context.Context, w Warning) error {
@@ -50,6 +52,9 @@ func (r *recorder) alarm(_ context.Context, w Warning) error {
 }
 func (r *recorder) audit(_ context.Context, e AuditEvent) error {
 	r.events = append(r.events, e)
+	if r.onAudit != nil {
+		r.onAudit(e)
+	}
 	return nil
 }
 

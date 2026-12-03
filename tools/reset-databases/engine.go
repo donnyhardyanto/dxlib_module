@@ -229,7 +229,10 @@ func (e *engine) refuseSplit(ctx context.Context, dp dbPlan) error {
 	path := filepath.Join(folder, fmt.Sprintf("%s-%s-split-%s.md", e.cfg.ProjectName, dp.t.cfg.NameId, e.now().UTC().Format("20060102T150405Z")))
 	r := &refusal{kind: WarnSplitChain, store: dp.t.name, detail: "the database's migration chain and the carried one are split (" + dp.cmp.Reason + "); nothing was changed, and nothing is guessed or forced"}
 	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
-		r.detail += fmt.Sprintf("; writing the report to %s failed too (%v), so it follows here:\n%s", path, err, text)
+		// The report holds the migrations' SQL: it goes to this run's output only, never to the alarm channels
+		// or the audit, which get the reason and the path.
+		r.detail += fmt.Sprintf("; the report could not be written to %s (%v), so it was printed in this run's output only", path, err)
+		e.printf("\n==== Split report (not written to %s) ====\n%s\n==== End of the split report ====\n", path, text)
 	} else {
 		r.report = path
 	}
@@ -367,6 +370,14 @@ func (e *engine) render(pl *plan) {
 		if d.state.HoldsData() {
 			irreversible = append(irreversible, fmt.Sprintf("%s: %d rows in %d tables are deleted", d.t.name, rows, len(d.state.Tables)))
 		}
+		if x := d.state.Extensions; len(x) > 0 {
+			names, where := make([]string, len(x)), make([]string, len(x))
+			for i, ext := range x {
+				names[i], where[i] = ext.Name, fmt.Sprintf("%s (in %s)", ext.Name, ext.Schema)
+			}
+			next("%s: drop the extensions %s with the schemas that hold them; the carried migrations must create them again", d.t.name, strings.Join(where, ", "))
+			irreversible = append(irreversible, fmt.Sprintf("%s: the extensions %s are dropped", d.t.name, strings.Join(names, ", ")))
+		}
 		next("%s: apply %d migrations, %s", d.t.name, len(d.t.carried), chainRange(d.t.carried))
 	}
 	if pl.files != nil {
@@ -429,7 +440,7 @@ func (pl *plan) summary(e *engine) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "migrate=%t", pl.migrate)
 	for _, d := range pl.dbs {
-		fmt.Fprintf(&b, "; %s rows=%d tables=%d chain=%s/%s up=%d down=%d", d.t.name, d.state.Rows(), len(d.state.Tables), d.cmp.Kind, lastID(d.applied), len(d.cmp.Up), len(d.cmp.Down))
+		fmt.Fprintf(&b, "; %s rows=%d tables=%d extensions=%d chain=%s/%s up=%d down=%d", d.t.name, d.state.Rows(), len(d.state.Tables), len(d.state.Extensions), d.cmp.Kind, lastID(d.applied), len(d.cmp.Up), len(d.cmp.Down))
 	}
 	if pl.files != nil {
 		fmt.Fprintf(&b, "; files %s delete=%d upload=%d replace=%d keep=%d", pl.filesMode, len(pl.files.Delete), len(pl.files.Upload), len(pl.files.Replace), len(pl.files.Keep))

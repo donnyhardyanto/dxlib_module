@@ -58,6 +58,27 @@ func (p *Postgres) write(ctx context.Context, f func(tx *sql.Tx) (sql.Result, er
 		return fmt.Errorf("starting a transaction on %s: %w", p.Describe(), err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := makeTable(ctx, tx); err != nil {
+		return fmt.Errorf("%s: %w", p.Describe(), err)
+	}
+	r, err := f(tx)
+	if err != nil {
+		return fmt.Errorf("writing the marker in %s: %w", p.Describe(), err)
+	}
+	if err := oneRow(r); err != nil {
+		return fmt.Errorf("%s: %w", p.Describe(), err)
+	}
+	return tx.Commit()
+}
+
+// ExecQuerier is a connection or a transaction that both reads and writes.
+type ExecQuerier interface {
+	pg.Querier
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// makeTable makes the marker's table when it is missing, and refuses one someone else made.
+func makeTable(ctx context.Context, x ExecQuerier) error {
 	for _, s := range []string{
 		"CREATE SCHEMA IF NOT EXISTS " + pg.Schema,
 		"REVOKE ALL ON SCHEMA " + pg.Schema + " FROM PUBLIC",
@@ -67,22 +88,33 @@ func (p *Postgres) write(ctx context.Context, f func(tx *sql.Tx) (sql.Result, er
 			written_at  timestamptz NOT NULL,
 			written_by  text NOT NULL)`,
 	} {
-		if _, err := tx.ExecContext(ctx, s); err != nil {
-			return fmt.Errorf("making the marker's table in %s: %w", p.Describe(), err)
+		if _, err := x.ExecContext(ctx, s); err != nil {
+			return fmt.Errorf("making the marker's table: %w", err)
 		}
 	}
 	// The schema may have been there before, made by someone else.
-	if _, err := pg.TableExists(ctx, tx, pgTable); err != nil {
+	_, err := pg.TableExists(ctx, x, pgTable)
+	return err
+}
+
+func oneRow(r sql.Result) error {
+	if n, err := r.RowsAffected(); err != nil || n != 1 {
+		return fmt.Errorf("the marker is no longer what was read (rows written: %d, %v); nothing was changed, run again", n, err)
+	}
+	return nil
+}
+
+// CreateIn writes the first marker through a connection inside the transaction its caller holds, and commits
+// nothing: the marker lands only when that transaction commits, so a transaction rolled back leaves none.
+func CreateIn(ctx context.Context, x ExecQuerier, m Marker) error {
+	if err := makeTable(ctx, x); err != nil {
 		return err
 	}
-	r, err := f(tx)
+	r, err := x.ExecContext(ctx, pgInsert, m.Environment, m.WrittenAt, m.WrittenBy)
 	if err != nil {
-		return fmt.Errorf("writing the marker in %s: %w", p.Describe(), err)
+		return fmt.Errorf("writing the marker: %w", err)
 	}
-	if n, err := r.RowsAffected(); err != nil || n != 1 {
-		return fmt.Errorf("the marker in %s is no longer what was read (rows written: %d, %v); nothing was changed, run again", p.Describe(), n, err)
-	}
-	return tx.Commit()
+	return oneRow(r)
 }
 
 const pgInsert = "INSERT INTO " + pg.Schema + "." + pgTable + " (environment, written_at, written_by) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING"
