@@ -3,6 +3,21 @@
 One `BUG-NNN` entry per bug; a fixed entry moves to [BUG_HISTORY.md](BUG_HISTORY.md) with the fixing
 commit, which says `Fixes BUG-NNN`. The repository's GitHub issues are disabled.
 
+## BUG-004: passkey DBStore.Add can store more passkeys than maxPerUser under concurrent adds
+
+- **Reported**: 2026-12-03, found while writing the device registry's limit check (`module/device`). Present since
+  the passkey module came in (985b23a, 2026-11-15; v2.0.0 and later).
+- **Cause**: `module/passkey/store_db.go` `Add` counts the user's passkeys with `SELECT ... FOR UPDATE` and inserts
+  when the count is under the limit. `FOR UPDATE` locks only the rows that exist when it runs. For a user with no
+  passkeys there is no row to lock, so two concurrent adds both count 0 and both insert. With rows present, the
+  second add waits for the first to commit, then re-reads only the rows it had locked, not the row the first
+  inserted, so both pass at a count of `maxPerUser - 1` as well. Each add then holds one more than the limit
+  allows. `MemoryStore` takes a mutex and is not affected.
+- **Fix** (not made yet): take a transaction-level advisory lock on the user before counting, as
+  `module/device` `DBStore.Add` does (`pg_advisory_xact_lock(hashtextextended('<text>:' || user uuid, seed))`),
+  so adds of one user run one after another whether or not the user has rows. A test runs concurrent adds for a
+  user with none and for one at `maxPerUser - 1`, and expects exactly `maxPerUser` rows.
+
 ## BUG-003: TestValkeyRefusedCredentialReconnectsOnce fails now and then with "redis: client is closed"
 
 - **Reported**: 2026-11-16, while adding the OpenBao provider. Seen in 2 of 5 runs of the whole credentials
