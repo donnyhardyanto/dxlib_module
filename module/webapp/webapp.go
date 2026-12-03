@@ -6,6 +6,7 @@ import (
 	"github.com/donnyhardyanto/dxlib/api"
 	dxlibModule "github.com/donnyhardyanto/dxlib/module"
 	"github.com/donnyhardyanto/dxlib/tables"
+	"github.com/donnyhardyanto/dxlib_module/v2/module/user_management"
 )
 
 type DxmWebapp struct {
@@ -80,8 +81,32 @@ func (w *DxmWebapp) AppRead(aepr *api.DXAPIEndPointRequest) (err error) {
 	return w.App.RequestRead(aepr)
 }
 
+// editWithoutBuiltInFields writes the fields of new into the row named by the
+// id parameter, never the columns the library sets itself (id, uid,
+// is_deleted, created_*, last_modified_*, deleted_*), whatever the endpoint
+// declares for new (BUG-028). The table's RequestEdit writes new as it comes.
+func editWithoutBuiltInFields(aepr *api.DXAPIEndPointRequest, t *tables.DXTable, handlerName string) error {
+	_, id, err := aepr.GetParameterValueAsInt64(t.FieldNameForRowId)
+	if err != nil {
+		return err
+	}
+	_, newKeyValues, err := aepr.GetParameterValueAsJSON("new")
+	if err != nil {
+		return err
+	}
+	for k, v := range newKeyValues {
+		if v == nil {
+			delete(newKeyValues, k)
+		}
+	}
+	if dropped := user_management.DropBuiltInRowFields(newKeyValues); len(dropped) > 0 {
+		aepr.Log.Warnf("%s: ignored the built-in fields %v sent in new", handlerName, dropped)
+	}
+	return t.DoUpdate(aepr, id, newKeyValues)
+}
+
 func (w *DxmWebapp) AppEdit(aepr *api.DXAPIEndPointRequest) (err error) {
-	return w.App.RequestEdit(aepr)
+	return editWithoutBuiltInFields(aepr, w.App, "AppEdit")
 }
 
 func (w *DxmWebapp) AppDelete(aepr *api.DXAPIEndPointRequest) (err error) {
@@ -118,7 +143,7 @@ func (w *DxmWebapp) PageRead(aepr *api.DXAPIEndPointRequest) (err error) {
 }
 
 func (w *DxmWebapp) PageEdit(aepr *api.DXAPIEndPointRequest) (err error) {
-	return w.Page.RequestEdit(aepr)
+	return editWithoutBuiltInFields(aepr, w.Page, "PageEdit")
 }
 
 func (w *DxmWebapp) PageDelete(aepr *api.DXAPIEndPointRequest) (err error) {

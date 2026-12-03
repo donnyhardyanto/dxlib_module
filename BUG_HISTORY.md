@@ -2,6 +2,19 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-028: webapp app and page edits wrote is_deleted, uid and the audit columns a request sent
+
+- **Reported**: 2026-12-03, by the built-in security field check of module/webapp.
+- **Cause**: `DxmWebapp.AppEdit` and `DxmWebapp.PageEdit` called dxlib's `DXTable.RequestEdit`, which writes every
+  key of `new` into the row. An endpoint that declares `new` as a passthrough object, or a client that sends the
+  whole row back, set `uid`, `is_deleted`, `created_at`, `created_by_*` and `last_modified_by_*` as sent: a row could
+  be soft-deleted, re-keyed or re-attributed through an edit. The same shape as BUG-017 in the user, organization
+  and profile edits.
+- **Fixed**: 2026-12-03. Both edits drop those fields (`user_management.DropBuiltInRowFields`) before the write and
+  log the names dropped as a warning. Test: `TestEditIgnoresBuiltInFields` (PostgreSQL, `tools/test-postgres.sh`,
+  which now runs `module/webapp`; before the fix the UPDATE set `uid`, `is_deleted` and the `created_*` and
+  `last_modified_by_*` columns from the request).
+
 ## BUG-027: webapp and external_system create handlers panicked on a parameter left out
 
 - **Reported**: 2026-12-03, by the line-by-line audit of module/webapp and module/external_system.

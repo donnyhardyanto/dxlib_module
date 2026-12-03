@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs the tests that need a real PostgreSQL (the DBStores of module/passkey, module/password, the password, organization and user rows of module/user_management, the profile edit of module/self, module/user_photo and module/device, module/auth_audit/pgsink, and the reset framework in tools/reset-databases) against a throwaway PostgreSQL container.
+# Runs the tests that need a real PostgreSQL (the DBStores of module/passkey, module/password, the password, organization and user rows of module/user_management, the profile edit of module/self, the edits of module/webapp, module/user_photo and module/device, module/auth_audit/pgsink, and the reset framework in tools/reset-databases) against a throwaway PostgreSQL container.
 #
 #   tools/test-postgres.sh [go test flags...]      e.g. tools/test-postgres.sh -v -run Postgres
 #
@@ -30,4 +30,4 @@ until $PODMAN exec -e PGPASSWORD="$ADMIN_PASSWORD" "$NAME" psql -h 127.0.0.1 -U 
 done
 
 DXLIB_MODULE_TEST_POSTGRES=127.0.0.1:$PORT DXLIB_MODULE_TEST_POSTGRES_ADMIN_PASSWORD=$ADMIN_PASSWORD \
-  go test -count=1 "$@" ./module/passkey/ ./module/password/ ./module/user_management/ ./module/self/ ./module/user_photo/ ./module/device/ ./module/auth_audit/pgsink/ ./tools/reset-databases/
+  go test -count=1 "$@" ./module/passkey/ ./module/password/ ./module/user_management/ ./module/self/ ./module/webapp/ ./module/user_photo/ ./module/device/ ./module/auth_audit/pgsink/ ./tools/reset-databases/
