@@ -704,9 +704,72 @@ func TestValkeyOneTimeCodeAttemptsRunOut(t *testing.T) {
 	if len(e.alarm.OfKind(WarnVerifyExhausted)) != 1 {
 		t.Fatalf("warnings %+v", e.alarm.Warnings())
 	}
-	// A new step works.
+	// Locked out: a new Start sends no code and says when one can be sent again.
+	sent := e.codes.code(p.dev.ID)
+	if _, err := e.m.StartVerification(ctx, p.dev.ID, OneTimeCodeMethod, ""); !errors.Is(err, ErrAttemptsExhausted) || !errors.Is(err, ErrRefused) ||
+		!strings.Contains(err.Error(), "can be sent again in") {
+		t.Fatalf("Start while locked out: %v", err)
+	}
+	if e.codes.code(p.dev.ID) != sent {
+		t.Fatal("a code was sent while the device was locked out")
+	}
+	failures := e.prefix + "otp:f:" + p.dev.ID
+	if ttl, _ := e.admin.PTTL(ctx, failures).Result(); ttl < 9*time.Minute || ttl > 10*time.Minute {
+		t.Fatalf("the lock-out lasts %v, want the code TTL (10 minutes) from the last wrong answer", ttl)
+	}
+	// Once it runs out (here: deleted), a new step works and a right answer clears the count.
+	e.admin.Del(ctx, failures)
 	if tp := e.verify(t, p); tp.AccessToken == "" {
 		t.Fatal("no token")
+	}
+}
+
+// A new Start replaces the code but does not buy new guesses: MaxAttempts counts per device.
+func TestValkeyOneTimeCodeAttemptsSurviveANewStart(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := context.Background()
+	p := newPhone(t)
+	if _, err := e.enrol(t, p, uuid.NewString(), false); err != nil {
+		t.Fatal(err)
+	}
+	wrong := func(n int) error {
+		var err error
+		for i := 0; i < n; i++ {
+			_, err = e.m.Verify(ctx, p.dev.ID, OneTimeCodeMethod, "wrong", "")
+		}
+		return err
+	}
+	if _, err := e.m.StartVerification(ctx, p.dev.ID, OneTimeCodeMethod, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := wrong(3); errors.Is(err, ErrAttemptsExhausted) {
+		t.Fatalf("exhausted after 3: %v", err)
+	}
+	if _, err := e.m.StartVerification(ctx, p.dev.ID, OneTimeCodeMethod, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := wrong(1); errors.Is(err, ErrAttemptsExhausted) {
+		t.Fatalf("exhausted after 4: %v", err)
+	}
+	if err := wrong(1); !errors.Is(err, ErrAttemptsExhausted) {
+		t.Fatalf("the fifth wrong answer, after a new Start: %v", err)
+	}
+	// A right answer before the limit clears the count.
+	q := newPhone(t)
+	if _, err := e.enrol(t, q, uuid.NewString(), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.m.StartVerification(ctx, q.dev.ID, OneTimeCodeMethod, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.m.Verify(ctx, q.dev.ID, OneTimeCodeMethod, "wrong", ""); err == nil {
+		t.Fatal("a wrong code was accepted")
+	}
+	if _, err := e.m.Verify(ctx, q.dev.ID, OneTimeCodeMethod, e.codes.code(q.dev.ID), ""); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := e.admin.Exists(ctx, e.prefix+"otp:f:"+q.dev.ID).Result(); n != 0 {
+		t.Fatal("the wrong-answer count stayed after a right answer")
 	}
 }
 

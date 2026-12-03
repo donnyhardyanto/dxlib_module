@@ -541,8 +541,12 @@ verifiers...)` returns a `Manager`; `conn` is a `credentials.RedisConnection`, `
   listed in `RequireAttestation` refuses an install without a passed attestation; elsewhere one without it (a
   simulator, an emulator, an old device) is enrolled and recorded as such.
 - **Verification**: a pluggable second step proves the install is the user's. A `Verifier` (`OneTimeCode` sends a
-  numeric code through the service's own `CodeSender`, such as an email to the account's address; five attempts,
-  ten minutes, a hash in Valkey) runs through `StartVerification` and `Verify`, which returns the first tokens. A
+  numeric code through the service's own `CodeSender`, such as an email to the account's address; ten minutes, a
+  hash in Valkey) runs through `StartVerification` and `Verify`, which returns the first tokens. `MaxAttempts`
+  (five) counts wrong answers per device, across new codes: a new `StartVerification` replaces the code but not
+  the count. At the limit the device is locked out until `TTL` has passed since its last wrong answer, and
+  `StartVerification` sends no code meanwhile (`ErrAttemptsExhausted`, saying when one can be sent again); a right
+  answer clears the count. The service still limits how often codes are sent to one user or address. A
   method the service decides itself (an administrator, another enrolled device of the user, a QR code shown in a
   signed-in web session) calls `Approve(actor, device, method)`; the device then calls `Claim` once, within
   `ClaimTTL`, with a proof, for its first tokens.
@@ -564,7 +568,10 @@ verifiers...)` returns a `Manager`; `conn` is a `credentials.RedisConnection`, `
   `device_verification_refused`), never with a token, a token hash or a key.
 - **Valkey**: give the module a prefix of its own. Its ACL user needs the same commands as the session store's
   (above). Keys: `c:` challenges, `a:` and `r:` tokens, `d:` a device's token set, `k:` a device's key and state,
-  `g:` approvals waiting for a claim, `p:` proofs seen, and the `OneTimeCode`'s `o:` under its own prefix.
+  `g:` approvals waiting for a claim, `p:` proofs seen (keyed on the device and the signature with s normalised, so
+  the same signature with s replaced by n-s is the same proof), and the `OneTimeCode`'s `o:` codes and `f:`
+  wrong-answer counts under its own prefix. A device's `d:` set holds only its tokens that still work: a spent
+  refresh token leaves it when spent (its key stays until it expires, so a second use is still recognised).
 - **The app's side**: build `EnrolmentMessage` and `ProofMessage` byte for byte as their comments say, sign with
   ECDSA P-256 over SHA-256 (`SecureEnclave.P256.Signing` on iOS, `SHA256withECDSA` with an Android Keystore key),
   and send signatures as ASN.1 DER. `TestMessagesAreFixed` pins both layouts.

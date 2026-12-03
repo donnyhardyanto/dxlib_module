@@ -385,7 +385,13 @@ func (m *Manager) StartVerification(ctx context.Context, deviceID, method, clien
 	if err != nil {
 		return Prompt{}, err
 	}
-	return v.Start(ctx, *d)
+	p, err := v.Start(ctx, *d)
+	if errors.Is(err, ErrAttemptsExhausted) {
+		// Reported when the attempts ran out; a later Start while locked out is audited only.
+		return Prompt{}, errors.Join(m.refuse(ctx, auth_audit.DeviceVerifyFailed, "", d.UserUUID, d.ID, clientAddress,
+			fmt.Sprintf("verification by %s not started: %v", method, err), "refused"), err)
+	}
+	return p, err
 }
 
 // TokenPair is a device's access and refresh token. Hand both to the app; Valkey keeps their hashes only.
