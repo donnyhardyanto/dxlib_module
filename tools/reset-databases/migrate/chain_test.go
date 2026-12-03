@@ -76,6 +76,9 @@ func TestTransactionControlReadsPastQuotes(t *testing.T) {
 		"SAVEPOINT a; ROLLBACK TO a;",
 		"SELECT E'it\\'s; COMMIT';",
 		"CREATE FUNCTION g() RETURNS void AS $f$ BEGIN; COMMIT; $f$ LANGUAGE sql;",
+		"SELECT CASE WHEN true THEN 1 ELSE 2 END;",
+		"CREATE FUNCTION h() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT CASE WHEN true THEN 2 END; END;",
+		"CREATE OR REPLACE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (1); END; SELECT 1;",
 	} {
 		if w := transactionControl(s); w != "" {
 			t.Errorf("%q: found %s", s, w)
@@ -88,6 +91,12 @@ func TestTransactionControlReadsPastQuotes(t *testing.T) {
 		"PREPARE TRANSACTION 'x';": "PREPARE TRANSACTION",
 		"SELECT 'x'; COMMIT":       "COMMIT",
 		"BEGIN ISOLATION LEVEL x;": "BEGIN",
+		// END is PostgreSQL's COMMIT.
+		"SELECT 1; END;":       "END",
+		"END TRANSACTION;":     "END",
+		"select 1;\nend work;": "END",
+		"CREATE FUNCTION h() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END; END;": "END",
+		"SELECT CASE WHEN true THEN 1 END; COMMIT;":                                     "COMMIT",
 	} {
 		if w := transactionControl(s); w != want {
 			t.Errorf("%q: found %q, want %q", s, w, want)

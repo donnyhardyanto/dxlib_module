@@ -2,6 +2,19 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-022: a migration holding END (PostgreSQL's COMMIT) passed the loader's transaction check
+
+- **Reported**: 2026-12-03, by the line-by-line audit of tools/reset-databases.
+- **Cause**: `migrate.transactionControl` refused a migration with `COMMIT`, `ROLLBACK`, `ABORT`, `BEGIN`,
+  `START TRANSACTION` or `PREPARE TRANSACTION`, but not `END [WORK | TRANSACTION]`, which PostgreSQL runs as
+  `COMMIT`. A migration with `END;` was loaded, and when run it committed the reset's transaction at that point,
+  so a failure after it no longer rolled back what came before.
+- **Fixed**: 2026-12-03. A statement starting with `END` is refused like `COMMIT`. To keep the `END` that closes a
+  `CASE` expression or a SQL-standard routine body (`BEGIN ATOMIC ... END`) from being taken for it, statements
+  are split as psql splits them: a semicolon inside such a body does not end the statement. Test:
+  `TestTransactionControlReadsPastQuotes` (`SELECT 1; END;`, `END TRANSACTION;`, `end work`, and an extra `END`
+  after a `BEGIN ATOMIC` body were all passed before the fix).
+
 ## BUG-021: the lockout status of a locked account reported 0 failed attempts
 
 - **Reported**: 2026-12-03, by the line-by-line audit of module/account_lockout.

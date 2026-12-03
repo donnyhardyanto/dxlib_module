@@ -107,14 +107,22 @@ func Load(fsys fs.FS) ([]Migration, error) {
 
 // transactionControl returns the first statement that would start or end a transaction. It reads past comments,
 // quotes and dollar quotes; the run checks the transaction itself too.
+//
+// A statement ends at a semicolon outside a CASE expression or a SQL-standard routine body (BEGIN ATOMIC ... END),
+// as psql splits them: the semicolons inside such a body do not end the CREATE statement, and its closing END is
+// not the END that commits.
 func transactionControl(s string) string {
 	var words []string
+	// n counts the words of the statement, depth the CASE expressions and BEGIN ATOMIC bodies open in it.
+	n, depth, beginSeen := 0, 0, false
 	check := func() string {
-		defer func() { words = nil }()
+		defer func() { words, n, depth, beginSeen = nil, 0, 0, false }()
 		if len(words) == 0 {
 			return ""
 		}
 		switch words[0] {
+		case "END":
+			return words[0]
 		case "COMMIT", "ROLLBACK", "ABORT":
 			if words[0] == "ROLLBACK" && len(words) > 1 && words[1] == "TO" {
 				return ""
@@ -163,8 +171,10 @@ func transactionControl(s string) string {
 			tag := dollarTag.FindString(rest)
 			i += until(rest, tag, len(tag))
 		case rest[0] == ';':
-			if w := check(); w != "" {
-				return w
+			if depth == 0 {
+				if w := check(); w != "" {
+					return w
+				}
 			}
 			i++
 		case isWord(rest[0]):
@@ -172,9 +182,21 @@ func transactionControl(s string) string {
 			for j < len(rest) && isWord(rest[j]) {
 				j++
 			}
+			w := strings.ToUpper(rest[:j])
 			if len(words) < 3 {
-				words = append(words, strings.ToUpper(rest[:j]))
+				words = append(words, w)
 			}
+			n++
+			switch {
+			case beginSeen && w == "ATOMIC":
+				depth++
+			case w == "CASE" && n > 1:
+				depth++
+			case w == "END" && depth > 0:
+				depth--
+			}
+			// A BEGIN that is not the statement's first word opens a body only as BEGIN ATOMIC.
+			beginSeen = w == "BEGIN" && n > 1
 			i += j
 		default:
 			i++
