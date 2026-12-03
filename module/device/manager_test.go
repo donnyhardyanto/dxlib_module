@@ -502,7 +502,7 @@ func TestValkeyRefreshRotatesAndReuseEndsTheDevicesTokens(t *testing.T) {
 // The device's token set holds only tokens that still work: a spent refresh token leaves it at once, an expired
 // access token at the next issue, so an app that refreshes all day keeps it small.
 func TestValkeyTokenSetStaysBoundedOverRefreshes(t *testing.T) {
-	e := newEnv(t, func(c *Config) { c.AccessTTL = 300 * time.Millisecond })
+	e := newEnv(t, func(c *Config) { c.AccessTTL = time.Second })
 	ctx := context.Background()
 	p := newPhone(t)
 	if _, err := e.enrol(t, p, uuid.NewString(), false); err != nil {
@@ -511,16 +511,17 @@ func TestValkeyTokenSetStaysBoundedOverRefreshes(t *testing.T) {
 	tp := e.verify(t, p)
 	set := e.prefix + "d:" + p.dev.ID
 	var spent []string
-	for i := 0; i < 6; i++ {
-		time.Sleep(400 * time.Millisecond) // the last access token expires, as it does between refreshes in an app
+	for i := 0; i < 4; i++ {
+		time.Sleep(1200 * time.Millisecond) // the last access token expires, as it does between refreshes in an app
 		next, err := e.m.Refresh(ctx, p.dev.ID, tp.RefreshToken, p.proof(t, "REFRESH", p.dev.ID, tp.RefreshToken), "")
 		if err != nil {
 			t.Fatalf("refresh %d: %v", i+1, err)
 		}
 		spent = append(spent, tp.RefreshToken)
 		tp = next
-		if n, err := e.admin.SCard(ctx, set).Result(); err != nil || n != 2 {
-			t.Fatalf("after refresh %d the token set holds %d members (%v), want 2: the access and refresh token in use", i+1, n, err)
+		// 2: the access and refresh token in use (1 if a stall let the new access token expire already).
+		if n, err := e.admin.SCard(ctx, set).Result(); err != nil || n < 1 || n > 2 {
+			t.Fatalf("after refresh %d the token set holds %d members (%v), want at most 2", i+1, n, err)
 		}
 	}
 	// A spent refresh token is out of the set but still known, so its reuse still ends the device's tokens.

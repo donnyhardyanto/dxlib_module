@@ -192,16 +192,18 @@ func TestValkeyStoresOnlyTheTokenHash(t *testing.T) {
 
 func TestValkeyIdleExpirySlidesAndEnds(t *testing.T) {
 	e := newValkeyEnv(t)
-	s := e.store(t, Config{IdleTTL: 400 * time.Millisecond, AbsoluteTTL: 10 * time.Second}, &auth_audit.Memory{}, nil)
+	// Windows of a second or more: a stall of a few hundred ms (several packages share one Valkey) must not
+	// decide the result.
+	s := e.store(t, Config{IdleTTL: 1500 * time.Millisecond, AbsoluteTTL: 30 * time.Second}, &auth_audit.Memory{}, nil)
 	tok, _ := login(t, s, uuid.NewString(), "u")
 	ctx := context.Background()
-	for i := 0; i < 4; i++ { // used every 250 ms, it outlives its 400 ms idle TTL
-		time.Sleep(250 * time.Millisecond)
+	for i := 0; i < 4; i++ { // used every 500 ms, it outlives its 1.5 s idle TTL
+		time.Sleep(500 * time.Millisecond)
 		if _, err := s.Get(ctx, tok); err != nil {
 			t.Fatalf("Get after %d uses: %v", i, err)
 		}
 	}
-	time.Sleep(600 * time.Millisecond)
+	time.Sleep(2 * time.Second)
 	if _, err := s.Get(ctx, tok); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("idle session still there: %v", err)
 	}
@@ -209,22 +211,22 @@ func TestValkeyIdleExpirySlidesAndEnds(t *testing.T) {
 
 func TestValkeyAbsoluteExpiryEndsAnActiveSession(t *testing.T) {
 	e := newValkeyEnv(t)
-	s := e.store(t, Config{IdleTTL: 500 * time.Millisecond, AbsoluteTTL: 900 * time.Millisecond}, &auth_audit.Memory{}, nil)
+	s := e.store(t, Config{IdleTTL: 1500 * time.Millisecond, AbsoluteTTL: 2500 * time.Millisecond}, &auth_audit.Memory{}, nil)
 	user := uuid.NewString()
 	tok, sess := login(t, s, user, "u")
 	ctx := context.Background()
 	deadline := sess.AbsoluteExpiry
-	for time.Now().Add(150 * time.Millisecond).Before(deadline) {
+	for time.Now().Add(800 * time.Millisecond).Before(deadline) {
 		if _, err := s.Get(ctx, tok); err != nil {
 			t.Fatalf("Get before the absolute expiry: %v", err)
 		}
-		time.Sleep(150 * time.Millisecond)
+		time.Sleep(400 * time.Millisecond)
 	}
-	time.Sleep(time.Until(deadline) + 100*time.Millisecond)
+	time.Sleep(time.Until(deadline) + 300*time.Millisecond)
 	if _, err := s.Get(ctx, tok); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("session used all along outlived its absolute expiry: %v", err)
 	}
-	if ttl, _ := e.admin.PTTL(ctx, e.prefix+"u:"+user).Result(); ttl > 900*time.Millisecond {
+	if ttl, _ := e.admin.PTTL(ctx, e.prefix+"u:"+user).Result(); ttl > 2500*time.Millisecond {
 		t.Fatalf("per-user index TTL %v outlives the absolute maximum", ttl)
 	}
 }

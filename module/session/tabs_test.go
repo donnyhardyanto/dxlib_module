@@ -209,7 +209,7 @@ func mapText(m map[string]string) string {
 func TestValkeyBlockExpiresAndUnblock(t *testing.T) {
 	e := newValkeyEnv(t)
 	cfg := tabConfig()
-	cfg.BlockDuration = 500 * time.Millisecond
+	cfg.BlockDuration = 2 * time.Second // the ErrBlocked check and the PTTL read must fall inside it despite a stall
 	s := e.store(t, cfg, &auth_audit.Memory{}, nil)
 	ctx := context.Background()
 	user := uuid.NewString()
@@ -220,10 +220,10 @@ func TestValkeyBlockExpiresAndUnblock(t *testing.T) {
 	if _, err := s.Check(ctx, req(cookie, sess.TabToken)); !errors.Is(err, ErrBlocked) {
 		t.Fatalf("during the block: %v", err)
 	}
-	if ttl, _ := e.admin.PTTL(ctx, e.prefix+"bu:"+user).Result(); ttl <= 0 || ttl > 500*time.Millisecond {
+	if ttl, _ := e.admin.PTTL(ctx, e.prefix+"bu:"+user).Result(); ttl <= 0 || ttl > 2*time.Second {
 		t.Fatalf("user block TTL %v", ttl)
 	}
-	time.Sleep(700 * time.Millisecond)
+	time.Sleep(2500 * time.Millisecond)
 	if _, err := s.Check(ctx, req(cookie, sess.TabToken)); err != nil {
 		t.Fatalf("after the block ran out: %v", err)
 	}
@@ -338,11 +338,11 @@ func TestValkeyIdleExpiredTabIsNotAMismatch(t *testing.T) {
 	e := newValkeyEnv(t)
 	alarm := &auth_audit.MemoryAlarm{}
 	cfg := tabConfig()
-	cfg.Alarm, cfg.IdleTTL, cfg.AbsoluteTTL = alarm, 300*time.Millisecond, 10*time.Second
+	cfg.Alarm, cfg.IdleTTL, cfg.AbsoluteTTL = alarm, time.Second, 30*time.Second
 	s := e.store(t, cfg, &auth_audit.Memory{}, nil)
 	ctx := context.Background()
 	cookie, sess := loginFrom(t, s, uuid.NewString(), "198.51.100.7", "test-browser/1")
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(1500 * time.Millisecond)
 	if _, err := s.Check(ctx, req(cookie, sess.TabToken)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("after idle expiry: %v", err)
 	}

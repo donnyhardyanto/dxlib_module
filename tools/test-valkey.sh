@@ -3,6 +3,9 @@
 #
 #   tools/test-valkey.sh [go test flags...]      e.g. tools/test-valkey.sh -v -run Valkey
 #
+# VALKEY_TEST_PACKAGES narrows the run to some of those packages, e.g.
+# VALKEY_TEST_PACKAGES="./module/session/" tools/test-valkey.sh -count=20
+#
 # PODMAN overrides the container command (it may be several words). By default it is "agentq podman" on macOS,
 # where containers run in agentq's Podman machine, and plain podman on Linux (a runner), where podman runs natively.
 # The container is removed afterwards.
@@ -79,4 +82,4 @@ done
 
 DXLIB_MODULE_TEST_VALKEY=127.0.0.1:$PORT DXLIB_MODULE_TEST_VALKEY_ADMIN_PASSWORD=$ADMIN_PASSWORD \
 DXLIB_MODULE_TEST_VALKEY_TLS=127.0.0.1:$TLS_PORT DXLIB_MODULE_TEST_VALKEY_TLS_DIR=$TLS_DIR \
-  go test -count=1 "$@" ./module/session/ ./module/credentials/ ./module/passkey/ ./module/user_photo/ ./module/device/
+  go test -count=1 "$@" ${VALKEY_TEST_PACKAGES:-./module/session/ ./module/credentials/ ./module/passkey/ ./module/user_photo/ ./module/device/}
