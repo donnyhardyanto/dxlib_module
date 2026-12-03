@@ -5,9 +5,11 @@ import (
 	"crypto/elliptic"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"strconv"
 )
 
@@ -76,6 +78,29 @@ func verifySignature(pub *ecdsa.PublicKey, msg, sig []byte) bool {
 	}
 	h := sha256.Sum256(msg)
 	return ecdsa.VerifyASN1(pub, h[:], sig)
+}
+
+// canonicalSignature re-encodes an ASN.1 ECDSA P-256 signature with s replaced by min(s, n-s). An ECDSA signature
+// (r, s) and (r, n-s) both verify, so a replay check keyed on the bytes as sent would take the second as new. The
+// signature itself is not refused for a high s: the Secure Enclave and the Android Keystore do not normalise it.
+func canonicalSignature(sig []byte) ([]byte, bool) {
+	var v struct{ R, S *big.Int }
+	rest, err := asn1.Unmarshal(sig, &v)
+	if err != nil || len(rest) != 0 || v.R == nil || v.S == nil || v.R.Sign() <= 0 || v.S.Sign() <= 0 {
+		return nil, false
+	}
+	n := elliptic.P256().Params().N
+	if v.S.Cmp(n) >= 0 || v.R.Cmp(n) >= 0 {
+		return nil, false
+	}
+	if hi := new(big.Int).Sub(n, v.S); hi.Cmp(v.S) < 0 {
+		v.S = hi
+	}
+	out, err := asn1.Marshal(v)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
 }
 
 func keyID(der []byte) string {

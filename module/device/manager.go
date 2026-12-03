@@ -68,8 +68,16 @@ func (m *Manager) refreshKey(t string) string   { return m.cfg.KeyPrefix + "r:" 
 func (m *Manager) tokensKey(id string) string   { return m.cfg.KeyPrefix + "d:" + id }
 func (m *Manager) deviceKey(id string) string   { return m.cfg.KeyPrefix + "k:" + id }
 func (m *Manager) claimKey(id string) string    { return m.cfg.KeyPrefix + "g:" + id }
-func (m *Manager) proofKey(sig []byte) string {
-	return m.cfg.KeyPrefix + "p:" + hashText(string(sig))
+
+// proofKey names a proof's once-record by the device and the signature in its canonical form, so the same
+// signature with s replaced by n-s (which also verifies) is the same proof. ok is false for a signature that is
+// not ASN.1 (r, s).
+func (m *Manager) proofKey(deviceID string, sig []byte) (string, bool) {
+	c, ok := canonicalSignature(sig)
+	if !ok {
+		return "", false
+	}
+	return m.cfg.KeyPrefix + "p:" + hashText(deviceID+":"+string(c)), true
 }
 
 func ms(d time.Duration) string { return strconv.FormatInt(d.Milliseconds(), 10) }
@@ -580,7 +588,12 @@ func (m *Manager) Authenticate(ctx context.Context, r AuthRequest) (*Principal, 
 	if err := m.checkProof(ctx, d, ProofMessage(r.Method, r.Path, r.Proof.UnixMillis, r.AccessToken, r.BodySHA256), r.Proof, r.ClientAddress, "request"); err != nil {
 		return nil, err
 	}
-	res, err := m.eval(ctx, "device proof record", scriptProofOnce, []string{m.proofKey(r.Proof.Signature)}, ms(2*m.cfg.ProofSkew))
+	pk, ok := m.proofKey(d.ID, r.Proof.Signature)
+	if !ok {
+		// checkProof verified it, so this cannot happen; refuse rather than record nothing.
+		return nil, m.refuse(ctx, auth_audit.DeviceTokenRefused, WarnProofInvalid, d.UserUUID, d.ID, r.ClientAddress, "request refused: the proof's signature is not ASN.1 (r, s)", "refused")
+	}
+	res, err := m.eval(ctx, "device proof record", scriptProofOnce, []string{pk}, ms(2*m.cfg.ProofSkew))
 	if err != nil {
 		return nil, err
 	}

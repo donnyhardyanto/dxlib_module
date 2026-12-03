@@ -5,14 +5,17 @@ package device
 // call below also proves the module works under such an ACL. Without the variables they are skipped.
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/base64"
 	"errors"
+	"math/big"
 	"os"
 	"strings"
 	"sync"
@@ -380,6 +383,73 @@ func TestValkeyTokenFromAnotherDeviceIsRefusedAndReported(t *testing.T) {
 	// An unknown token is a plain refusal.
 	if _, err := e.call(t, a, a.dev.ID, "unknown"); !errors.Is(err, ErrTokenInvalid) {
 		t.Fatalf("unknown token: %v", err)
+	}
+}
+
+// flipS returns the same ECDSA signature with s replaced by n-s: a different DER string that verifies as well.
+func flipS(t *testing.T, sig []byte) []byte {
+	t.Helper()
+	var v struct{ R, S *big.Int }
+	if _, err := asn1.Unmarshal(sig, &v); err != nil {
+		t.Fatal(err)
+	}
+	v.S = new(big.Int).Sub(elliptic.P256().Params().N, v.S)
+	out, err := asn1.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestValkeyProofWithSFlippedIsAReplay(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := context.Background()
+	p := newPhone(t)
+	if _, err := e.enrol(t, p, uuid.NewString(), false); err != nil {
+		t.Fatal(err)
+	}
+	tp := e.verify(t, p)
+	pr := p.proof(t, "GET", "/api/me", tp.AccessToken)
+	flipped := Proof{UnixMillis: pr.UnixMillis, Signature: flipS(t, pr.Signature)}
+	h := sha256.Sum256(ProofMessage("GET", "/api/me", pr.UnixMillis, tp.AccessToken, ""))
+	if bytes.Equal(flipped.Signature, pr.Signature) || !ecdsa.VerifyASN1(&p.key.PublicKey, h[:], flipped.Signature) {
+		t.Fatal("the flipped signature must differ from the original and still verify")
+	}
+	r := AuthRequest{DeviceID: p.dev.ID, AccessToken: tp.AccessToken, Method: "GET", Path: "/api/me", Proof: pr}
+	if _, err := e.m.Authenticate(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	r.Proof = flipped
+	if _, err := e.m.Authenticate(ctx, r); !errors.Is(err, ErrRefused) {
+		t.Fatalf("the proof with s flipped: %v", err)
+	}
+	if len(e.alarm.OfKind(WarnProofReplayed)) != 1 || len(e.alarm.OfKind(WarnProofInvalid)) != 0 {
+		t.Fatalf("want one device_proof_replayed and no device_proof_invalid, got %+v", e.alarm.Warnings())
+	}
+	// The other way round: the flipped one first, then the original.
+	pr2 := p.proof(t, "GET", "/api/me", tp.AccessToken)
+	r.Proof = Proof{UnixMillis: pr2.UnixMillis, Signature: flipS(t, pr2.Signature)}
+	if _, err := e.m.Authenticate(ctx, r); err != nil {
+		t.Fatalf("a high-s or low-s proof sent first is accepted: %v", err)
+	}
+	r.Proof = pr2
+	if _, err := e.m.Authenticate(ctx, r); !errors.Is(err, ErrRefused) || len(e.alarm.OfKind(WarnProofReplayed)) != 2 {
+		t.Fatalf("the original after its flipped twin: %v, %+v", err, e.alarm.Warnings())
+	}
+}
+
+func TestCanonicalSignature(t *testing.T) {
+	p := newPhone(t)
+	sig := p.sign(t, []byte("m"))
+	a, ok1 := canonicalSignature(sig)
+	b, ok2 := canonicalSignature(flipS(t, sig))
+	if !ok1 || !ok2 || !bytes.Equal(a, b) {
+		t.Fatalf("a signature and its flipped twin must have one canonical form (%v %v)", ok1, ok2)
+	}
+	for name, bad := range map[string][]byte{"empty": nil, "not asn1": []byte("xyz"), "trailing": append(append([]byte{}, sig...), 0)} {
+		if _, ok := canonicalSignature(bad); ok {
+			t.Fatalf("%s: accepted", name)
+		}
 	}
 }
 
