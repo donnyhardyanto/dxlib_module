@@ -2,6 +2,22 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-026: an image update that failed after its checks had already overwritten the stored source
+
+- **Reported**: 2026-12-03, by the line-by-line audit of lib.
+- **Cause**: `ImageObjectStorage.Update` uploaded the source to its object storage right after the dimension check
+  (`image.DecodeConfig`, which reads the header only) and decoded, scaled and encoded the processed images after.
+  A body with a valid header and cut or corrupt pixel data, a processed image whose object storage is not
+  configured, or a scale that could not be encoded was refused (422 or 404) with the source already replaced and
+  the processed images still the old ones. A very wide image scaled to a narrow width rounded to 0 rows (400x1 at
+  width 10), so every such upload failed with `RESIZED_IMAGE_WEBP_ENCODE_FAILED:(10x0)` after the write.
+- **Fixed**: 2026-12-03. The image is decoded and every processed image is scaled and encoded before anything is
+  written; then the source is uploaded, then each processed image. A processed image is at least one row high, and
+  a configured width of 0 or less is refused (500 `PROCESSED_IMAGE_WIDTH_NOT_POSITIVE`) before the write. A storage
+  failure during the uploads can still leave a new source with some old processed images; the error names the
+  storage. Tests: `TestImageUpdateCorruptBodyStoresNothing`, `TestImageUpdateUnknownProcessedStorageStoresNothing`,
+  `TestImageUpdateWideImageKeepsOnePixelHeight` (all failed before the fix), `TestImageUpdateValidImageStoresSourceThenVariants`.
+
 ## BUG-025: while one error was written to error_log, every other goroutine's errors skipped all log handlers
 
 - **Reported**: 2026-12-03, by the line-by-line audit of module/audit_log.

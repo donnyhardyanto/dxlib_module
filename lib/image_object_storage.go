@@ -257,15 +257,9 @@ func (ios *ImageObjectStorage) Update(aepr *api.DXAPIEndPointRequest, filename s
 		return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity, "", "PIXEL_FLOOD_PROTECTION:%s", err.Error())
 	}
 
-	// Upload the original file
-	uploadInfo, err := objectStorage.UploadStream(aepr.Context, bytes.NewReader(buf.Bytes()), filename, filename, "application/octet-stream", false, bodyLen)
-	if err != nil {
-		return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity, "", "FAILED_TO_UPLOAD_SOURCE_IMAGE_TO_OBJECT_STORAGE:%s=%s", ios.ObjectStorageSourceNameId, err.Error())
-	}
-
-	aepr.Log.Infof("Original upload info result: %d", uploadInfo.Size)
-
-	// Decode the image with timeout protection
+	// Decode and render every processed image before anything is written, so a
+	// body that only looks like an image, or a processed image that cannot be
+	// made, leaves the stored source and its variants as they were (BUG-026).
 	img, formatName, err := ios.DecodeImageWithTimeout(buf.Bytes())
 	if err != nil {
 		if err.Error() == "IMAGE_DECODE_TIMEOUT:POSSIBLE_DECOMPRESSION_BOMP" {
@@ -280,10 +274,23 @@ func (ios *ImageObjectStorage) Update(aepr *api.DXAPIEndPointRequest, filename s
 	originalWidth := bounds.Dx()
 	originalHeight := bounds.Dy()
 
-	for _, processedImage := range ios.ProcessedImages {
-		objectStorage, ok := object_storage.Manager.ObjectStorages[processedImage.ObjectStorageNameId]
+	type renderedImage struct {
+		storage     *object_storage.DXObjectStorage
+		storageName string
+		key         string
+		width       int
+		height      int
+		data        []byte
+	}
+	rendered := make([]renderedImage, 0, len(ios.ProcessedImages))
+
+	for processedImageNameId, processedImage := range ios.ProcessedImages {
+		processedStorage, ok := object_storage.Manager.ObjectStorages[processedImage.ObjectStorageNameId]
 		if !ok {
 			return aepr.WriteResponseAndNewErrorf(http.StatusNotFound, "", "OBJECT_STORAGE_NAME_NOT_FOUND:%s", processedImage.ObjectStorageNameId)
+		}
+		if processedImage.Width <= 0 {
+			return aepr.WriteResponseAndNewErrorf(http.StatusInternalServerError, "", "PROCESSED_IMAGE_WIDTH_NOT_POSITIVE:%s=%d", processedImageNameId, processedImage.Width)
 		}
 
 		// Set a maximum target height based on an aspect ratio and configured width
@@ -293,6 +300,10 @@ func (ios *ImageObjectStorage) Update(aepr *api.DXAPIEndPointRequest, filename s
 		if int64(targetHeight) > ios.MaxPixelHeight {
 			targetHeight = int(ios.MaxPixelHeight)
 		}
+		// A very wide image scaled down rounds to 0 rows, which no encoder takes.
+		if targetHeight < 1 {
+			targetHeight = 1
+		}
 
 		// Create a context with timeout for image scaling
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(ios.MaxImageProcessLimitInSeconds)*time.Second)
@@ -300,7 +311,6 @@ func (ios *ImageObjectStorage) Update(aepr *api.DXAPIEndPointRequest, filename s
 
 		// Use a goroutine to scale the image with a timeout
 		scaleDone := make(chan bool, 1)
-		var scaleErr error
 
 		go func() {
 			// Resize the image
@@ -315,9 +325,6 @@ func (ios *ImageObjectStorage) Update(aepr *api.DXAPIEndPointRequest, filename s
 			return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity, "", "PIXEL_FLOOD_PROTECTION:image_scaling_timeout")
 		case <-scaleDone:
 			cancel()
-			if scaleErr != nil {
-				return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity, "", "FAILED_TO_SCALE_IMAGE:%s", scaleErr.Error())
-			}
 		}
 
 		// Encode the resized image to WebP
@@ -325,7 +332,6 @@ func (ios *ImageObjectStorage) Update(aepr *api.DXAPIEndPointRequest, filename s
 		if err := nativewebp.Encode(&resizedBuf, resizedImg, nil); err != nil {
 			return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity, "", "RESIZED_IMAGE_WEBP_ENCODE_FAILED:(%dx%d) %s", processedImage.Width, targetHeight, err.Error())
 		}
-		// Upload the resized image
 		processedWebpName := filename
 		ext2 := filepath.Ext(filename)
 		if ext2 != "" {
@@ -336,14 +342,34 @@ func (ios *ImageObjectStorage) Update(aepr *api.DXAPIEndPointRequest, filename s
 		// Sisipkan sub-folder PathPrefix (mis. "thumb") bila diset. Simetris dengan
 		// DownloadProcessedImage agar key upload == key download.
 		processedWebpName = injectPathPrefix(processedWebpName, processedImage.PathPrefix)
-		buf := resizedBuf.Bytes()
-		bufLen := int64(len(buf))
-		uploadInfo, err := objectStorage.UploadStream(aepr.Context, bytes.NewReader(buf), processedWebpName, processedWebpName, "image/webp", false, bufLen)
+		rendered = append(rendered, renderedImage{
+			storage:     processedStorage,
+			storageName: processedImage.ObjectStorageNameId,
+			key:         processedWebpName,
+			width:       processedImage.Width,
+			height:      targetHeight,
+			data:        resizedBuf.Bytes(),
+		})
+	}
+
+	// Upload the original file
+	uploadInfo, err := objectStorage.UploadStream(aepr.Context, bytes.NewReader(buf.Bytes()), filename, filename, "application/octet-stream", false, bodyLen)
+	if err != nil {
+		return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity, "", "FAILED_TO_UPLOAD_SOURCE_IMAGE_TO_OBJECT_STORAGE:%s=%s", ios.ObjectStorageSourceNameId, err.Error())
+	}
+
+	aepr.Log.Infof("Original upload info result: %d", uploadInfo.Size)
+
+	// Upload the resized images. A storage failure here still leaves the
+	// variants written so far next to the new source; the error names the one
+	// that failed.
+	for _, r := range rendered {
+		uploadInfo, err := r.storage.UploadStream(aepr.Context, bytes.NewReader(r.data), r.key, r.key, "image/webp", false, int64(len(r.data)))
 		if err != nil {
-			return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity, "", "FAILED_TO_UPLOAD_RESIZED_IMAGE_TO_OBJECT_STORAGE:(%s)=%s", processedImage.ObjectStorageNameId, err.Error())
+			return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity, "", "FAILED_TO_UPLOAD_RESIZED_IMAGE_TO_OBJECT_STORAGE:(%s)=%s", r.storageName, err.Error())
 		}
 
-		aepr.Log.Infof("Resized WebP (%dx%d) upload info result size: %d", processedImage.Width, targetHeight, uploadInfo.Size)
+		aepr.Log.Infof("Resized WebP (%dx%d) upload info result size: %d", r.width, r.height, uploadInfo.Size)
 	}
 
 	return nil
