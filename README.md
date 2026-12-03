@@ -548,6 +548,10 @@ include the package's `DBStore` tests and a test against the real session store.
 `DXLIB_MODULE_TEST_S3`, `DXLIB_MODULE_TEST_POSTGRES` or `DXLIB_MODULE_TEST_VALKEY`, `go test ./...` skips them.
 `FuzzReencode` feeds the image checks arbitrary bytes (`go test -fuzz FuzzReencode ./module/user_photo/`).
 
+`tools/test-mariadb.sh` runs the form number counter of `module/form_number_management` against
+`mariadb:11.4.5`; without `DXLIB_MODULE_TEST_MARIADB`, `go test ./...` skips it. `tools/test-postgres.sh` also
+runs the edit tests of `module/webapp`.
+
 ## Mobile devices (`module/device`, v2.3.0)
 
 Enrolment of native app installs (iOS, Android) as devices of a user, each with its own tokens bound to a key
