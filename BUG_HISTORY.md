@@ -2,6 +2,29 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-016: editing an organization by uid accepted a parent that made it its own ancestor
+
+- **Reported**: 2026-12-03, by the line-by-line audit of module/user_management.
+- **Cause**: `user_management_organization.go` `OrganizationEditByUidHandler` turned `parent_uid` into `parent_id`
+  without checking where the new parent sits, and `OrganizationEdit` passed `parent_id` on as it came. An
+  organization could be made its own parent or the child of one of its descendants, a loop in the tree that
+  every walk up the parents then follows. `RoleEditByUid` already refused this for roles.
+- **Fixed**: 2026-12-03. Both edits walk up from the new parent and answer 400 `CIRCULAR_REFERENCE` when they
+  reach the organization edited; a stored chain that already loops is an error naming where. Test:
+  `TestOrganizationEditRefusesAParentThatMakesACycle`.
+
+## BUG-015: the organization read, edit and delete endpoints served any organization to any caller
+
+- **Reported**: 2026-12-03, by the line-by-line audit of module/user_management.
+- **Cause**: `OrganizationSearchPaging` lists only the caller's organization and its direct children (every
+  organization for a member of the root organization, id 1), but `OrganizationRead`, `OrganizationReadByUid`,
+  `OrganizationReadByName`, `OrganizationEdit`, `OrganizationEditByUidHandler` and `OrganizationDelete` took any
+  id, uid or code. A member of one organization, with the privilege for these endpoints, could read, rename,
+  re-parent or delete any other organization, and move its own children under one outside its scope.
+- **Fixed**: 2026-12-03. Each of them checks the organization named, and a new parent, against the same scope
+  as the search; one outside it is answered 404, as if absent, so ids, uids and codes cannot be probed.
+  Test: `TestOrganizationEndpointsAreScopedToTheCallersOrganization`.
+
 ## BUG-013: SelfLoginCaptchaV3 panicked when the request carried no pre-key data
 
 - **Reported**: 2026-12-03, by the line-by-line audit of module/self.

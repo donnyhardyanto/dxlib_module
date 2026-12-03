@@ -21,16 +21,16 @@ import (
 	"github.com/google/uuid"
 )
 
-// newRehashTestStore makes a schema with user_password and its view, registers the database under a name of its
-// own in databases.Manager and returns a DxmUserManagement whose UserPassword points at it.
-func newRehashTestStore(t *testing.T) (*DxmUserManagement, *databases.DXDatabase, string) {
+// newPGTestDatabase connects to the test PostgreSQL, registers it under a name of its own in databases.Manager and
+// makes an empty schema for the test, dropped when it ends. It returns the name, the database and the schema.
+func newPGTestDatabase(t *testing.T, prefix string) (string, *databases.DXDatabase, string) {
 	t.Helper()
 	addr := os.Getenv("DXLIB_MODULE_TEST_POSTGRES")
 	if addr == "" {
 		t.Skip("DXLIB_MODULE_TEST_POSTGRES is not set; run tools/test-postgres.sh")
 	}
 	tag := strings.ReplaceAll(uuid.NewString()[:8], "-", "")
-	nameId := "user-management-rehash-test-" + tag
+	nameId := "user-management-" + prefix + "-test-" + tag
 	d := databases.Manager.NewDatabase(nameId, false, false)
 	d.DatabaseType = base.DXDatabaseTypePostgreSQL
 	d.Address = addr
@@ -48,10 +48,22 @@ func newRehashTestStore(t *testing.T) (*DxmUserManagement, *databases.DXDatabase
 	if err := d.Connect(); err != nil {
 		t.Fatal(err)
 	}
-
 	schema := "um_" + tag
+	if _, err := d.Connection.Exec("CREATE SCHEMA " + schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Connection.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE")
+	})
+	return nameId, d, schema
+}
+
+// newRehashTestStore makes a schema with user_password and its view and returns a DxmUserManagement whose
+// UserPassword points at it.
+func newRehashTestStore(t *testing.T) (*DxmUserManagement, *databases.DXDatabase, string) {
+	t.Helper()
+	nameId, d, schema := newPGTestDatabase(t, "rehash")
 	ddl := []string{
-		"CREATE SCHEMA " + schema,
 		`CREATE TABLE ` + schema + `.user_password (
 			id bigserial PRIMARY KEY,
 			uid text NOT NULL DEFAULT gen_random_uuid()::text,
@@ -69,9 +81,6 @@ func newRehashTestStore(t *testing.T) (*DxmUserManagement, *databases.DXDatabase
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	t.Cleanup(func() {
-		_, _ = d.Connection.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE")
-	})
 
 	um := &DxmUserManagement{}
 	um.DatabaseNameId = nameId

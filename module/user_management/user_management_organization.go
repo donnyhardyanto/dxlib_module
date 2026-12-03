@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/csv"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -295,8 +296,8 @@ func (um *DxmUserManagement) OrganizationSearchPaging(aepr *api.DXAPIEndPointReq
 	}
 
 	qb := t.NewTableSelectQueryBuilder()
-	// Organization scope: if not root org (id=1), only show own org and children
-	if userOrganizationId != 1 {
+	// Organization scope: if not root org, only show own org and children
+	if userOrganizationId != rootOrganizationId {
 		qb.OrEq("id", userOrganizationId, "parent_id", userOrganizationId)
 	}
 
@@ -474,19 +475,196 @@ func (um *DxmUserManagement) OrganizationCreateByUid(aepr *api.DXAPIEndPointRequ
 	return err
 }
 
+// rootOrganizationId is the organization whose members reach every organization. A member of any other
+// organization reaches only that organization and its direct children: the rows OrganizationSearchPaging lists.
+const rootOrganizationId int64 = 1
+
+// callerOrganizationId is the organization of the session making the request, as the login middleware puts it in
+// LocalData.
+func callerOrganizationId(aepr *api.DXAPIEndPointRequest) (int64, error) {
+	id, ok := aepr.LocalData["organization_id"].(int64)
+	if !ok {
+		return 0, errors.New("USER_HAS_NO_ORGANIZATION_ID_OR_NOT_INT64")
+	}
+	return id, nil
+}
+
+// organizationRowInScope says whether a caller of callerOrganizationId may read, edit or delete the organization
+// row: the root organization reaches every row, any other organization itself and its direct children.
+func organizationRowInScope(callerOrganizationId int64, row utils.JSON) bool {
+	if callerOrganizationId == rootOrganizationId {
+		return true
+	}
+	if id, err := utils.GetInt64FromKV(row, "id"); err == nil && id == callerOrganizationId {
+		return true
+	}
+	if parentId, err := utils.GetInt64FromKV(row, "parent_id"); err == nil && parentId == callerOrganizationId {
+		return true
+	}
+	return false
+}
+
+// organizationInScopeOr404 answers 404 RECORD_NOT_FOUND, the answer for a row that does not exist, when row is
+// nil or outside the caller's scope, and returns that error; nil means the request may go on. An organization
+// outside the scope is answered as absent so its id, uid or code cannot be probed.
+func (um *DxmUserManagement) organizationInScopeOr404(aepr *api.DXAPIEndPointRequest, row utils.JSON, key any) error {
+	callerId, err := callerOrganizationId(aepr)
+	if err != nil {
+		return err
+	}
+	if row == nil || !organizationRowInScope(callerId, row) {
+		return aepr.WriteResponseAndNewErrorf(http.StatusNotFound, "", "RECORD_NOT_FOUND:%v", key)
+	}
+	return nil
+}
+
+// organizationByIdInScopeOr404 reads the organization the request's id parameter names and checks it is in the
+// caller's scope (organizationInScopeOr404).
+func (um *DxmUserManagement) organizationByIdInScopeOr404(aepr *api.DXAPIEndPointRequest) (int64, error) {
+	_, id, err := aepr.GetParameterValueAsInt64(um.Organization.FieldNameForRowId)
+	if err != nil {
+		return 0, err
+	}
+	_, row, err := um.Organization.GetByIdNotDeletedAuto(aepr.Context, &aepr.Log, id)
+	if err != nil {
+		return 0, err
+	}
+	return id, um.organizationInScopeOr404(aepr, row, id)
+}
+
+// organizationParentMakesCycle says whether making newParentId the parent of organizationId would put
+// organizationId among its own ancestors: it walks up from newParentId through parent_id. A chain that loops
+// without reaching organizationId is stored data already broken, and is an error naming the organization where
+// the loop was found.
+func (um *DxmUserManagement) organizationParentMakesCycle(ctx context.Context, l *dxlibLog.DXLog, organizationId, newParentId int64) (bool, error) {
+	seen := map[int64]bool{}
+	current := newParentId
+	for {
+		if current == organizationId {
+			return true, nil
+		}
+		if seen[current] {
+			return false, errors.Errorf("ORGANIZATION_PARENT_CHAIN_LOOPS_AT:%d", current)
+		}
+		seen[current] = true
+		_, row, err := um.Organization.GetById(ctx, l, current, "id", "parent_id")
+		if err != nil {
+			return false, err
+		}
+		if row == nil || row["parent_id"] == nil {
+			return false, nil
+		}
+		current, err = utils.GetInt64FromKV(row, "parent_id")
+		if err != nil {
+			return false, err
+		}
+	}
+}
+
+// organizationParentAllowedOr4xx checks a new parent for organizationId: it must exist, not be deleted, be in the
+// caller's scope (else 404 PARENT_ORGANIZATION_NOT_FOUND, as when absent) and not make a cycle (400
+// CIRCULAR_REFERENCE). It returns the error it answered; nil means the parent may be set.
+func (um *DxmUserManagement) organizationParentAllowedOr4xx(aepr *api.DXAPIEndPointRequest, organizationId int64, parentRow utils.JSON, key any) error {
+	callerId, err := callerOrganizationId(aepr)
+	if err != nil {
+		return err
+	}
+	if parentRow == nil || !organizationRowInScope(callerId, parentRow) {
+		return aepr.WriteResponseAndNewErrorf(http.StatusNotFound, "PARENT_ORGANIZATION_NOT_FOUND", "Parent organization %v not found", key)
+	}
+	parentId, err := utils.GetInt64FromKV(parentRow, "id")
+	if err != nil {
+		return err
+	}
+	cycle, err := um.organizationParentMakesCycle(aepr.Context, &aepr.Log, organizationId, parentId)
+	if err != nil {
+		return err
+	}
+	if cycle {
+		return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest,
+			"CIRCULAR_REFERENCE", "Cannot set parent: would create circular reference")
+	}
+	return nil
+}
+
+// int64FromJSONNumber reads an id sent in a JSON body, which arrives as float64, json.Number or int64.
+func int64FromJSONNumber(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case float64:
+		if n != float64(int64(n)) {
+			return 0, false
+		}
+		return int64(n), true
+	case json.Number:
+		i, err := n.Int64()
+		return i, err == nil
+	}
+	return 0, false
+}
+
 func (um *DxmUserManagement) OrganizationRead(aepr *api.DXAPIEndPointRequest) (err error) {
+	if _, err = um.organizationByIdInScopeOr404(aepr); err != nil {
+		return err
+	}
 	return um.Organization.RequestRead(aepr)
 }
 
 func (um *DxmUserManagement) OrganizationReadByUid(aepr *api.DXAPIEndPointRequest) (err error) {
+	_, uid, err := aepr.GetParameterValueAsString(um.Organization.FieldNameForRowUid)
+	if err != nil {
+		return err
+	}
+	_, row, err := um.Organization.GetByUidNotDeletedAuto(aepr.Context, &aepr.Log, uid)
+	if err != nil {
+		return err
+	}
+	if err = um.organizationInScopeOr404(aepr, row, uid); err != nil {
+		return err
+	}
 	return um.Organization.RequestReadByUid(aepr)
 }
 
 func (um *DxmUserManagement) OrganizationReadByName(aepr *api.DXAPIEndPointRequest) (err error) {
+	_, nameId, err := aepr.GetParameterValueAsString(um.Organization.FieldNameForRowNameId)
+	if err != nil {
+		return err
+	}
+	_, row, err := um.Organization.GetByNameIdNotDeletedAuto(aepr.Context, &aepr.Log, nameId)
+	if err != nil {
+		return err
+	}
+	if err = um.organizationInScopeOr404(aepr, row, nameId); err != nil {
+		return err
+	}
 	return um.Organization.RequestReadByNameId(aepr)
 }
 
 func (um *DxmUserManagement) OrganizationEdit(aepr *api.DXAPIEndPointRequest) (err error) {
+	id, err := um.organizationByIdInScopeOr404(aepr)
+	if err != nil {
+		return err
+	}
+	_, newData, err := aepr.GetParameterValueAsJSON("new")
+	if err != nil {
+		return err
+	}
+	if v, ok := newData["parent_id"]; ok && v != nil {
+		parentId, ok := int64FromJSONNumber(v)
+		if !ok {
+			return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "", "PARENT_ID_IS_NOT_AN_INTEGER:%v", v)
+		}
+		_, parentRow, err := um.Organization.GetByIdNotDeletedAuto(aepr.Context, &aepr.Log, parentId)
+		if err != nil {
+			return err
+		}
+		if err = um.organizationParentAllowedOr4xx(aepr, id, parentRow, parentId); err != nil {
+			return err
+		}
+	}
 	err = um.Organization.RequestEdit(aepr)
 	if err != nil {
 		return err
@@ -496,6 +674,9 @@ func (um *DxmUserManagement) OrganizationEdit(aepr *api.DXAPIEndPointRequest) (e
 }
 
 func (um *DxmUserManagement) OrganizationDelete(aepr *api.DXAPIEndPointRequest) (err error) {
+	if _, err = um.organizationByIdInScopeOr404(aepr); err != nil {
+		return err
+	}
 	err = um.Organization.RequestSoftDelete(aepr)
 	if err != nil {
 		return err
@@ -530,6 +711,23 @@ func (um *DxmUserManagement) OrganizationEditByUidHandler(aepr *api.DXAPIEndPoin
 	delete(newData, "status")
 	delete(newData, "is_deleted")
 
+	// The organization edited must be in the caller's scope, answered as absent otherwise.
+	_, uid, err := aepr.GetParameterValueAsString(um.Organization.FieldNameForRowUid)
+	if err != nil {
+		return err
+	}
+	_, row, err := um.Organization.GetByUidNotDeletedAuto(aepr.Context, &aepr.Log, uid)
+	if err != nil {
+		return err
+	}
+	if err = um.organizationInScopeOr404(aepr, row, uid); err != nil {
+		return err
+	}
+	organizationId, err := utils.GetInt64FromKV(row, "id")
+	if err != nil {
+		return err
+	}
+
 	// Convert parent_uid to parent_id
 	if parentUid, exists := newData["parent_uid"]; exists {
 		uid, ok := parentUid.(string)
@@ -537,14 +735,15 @@ func (um *DxmUserManagement) OrganizationEditByUidHandler(aepr *api.DXAPIEndPoin
 			return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "PARENT_UID_REQUIRED", "parent_uid cannot be empty; only the root organization can have no parent")
 		}
 
-		// Get parent organization by UID and convert to ID
-		_, parentOrg, err := um.Organization.GetByUid(aepr.Context, &aepr.Log, uid)
+		// Get parent organization by UID and convert to ID: it must be in the caller's scope and must not make
+		// the organization its own ancestor.
+		_, parentOrg, err := um.Organization.GetByUidNotDeletedAuto(aepr.Context, &aepr.Log, uid)
 		if err != nil {
 			aepr.WriteResponseAndLogAsError(http.StatusInternalServerError, "FAILED_TO_GET_PARENT_ORGANIZATION", err)
 			return err
 		}
-		if parentOrg == nil {
-			return aepr.WriteResponseAndNewErrorf(http.StatusNotFound, "PARENT_ORGANIZATION_NOT_FOUND", "Parent organization with uid %s not found", uid)
+		if err = um.organizationParentAllowedOr4xx(aepr, organizationId, parentOrg, uid); err != nil {
+			return err
 		}
 
 		parentId, err := utils.GetInt64FromKV(parentOrg, "id")
