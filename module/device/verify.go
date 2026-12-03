@@ -34,8 +34,9 @@ type Prompt struct {
 	ExpiresAt time.Time
 }
 
-// ErrAttemptsExhausted: the step was answered wrongly too often and has ended; a new Start is needed.
-var ErrAttemptsExhausted = errors.New("device: the verification was answered wrongly too often; start it again")
+// ErrAttemptsExhausted: the step was answered wrongly too often and has ended. For OneTimeCode the device is then
+// locked out: no new code is sent until its TTL has passed since the last wrong answer.
+var ErrAttemptsExhausted = errors.New("device: the verification was answered wrongly too often; no new code is sent until the lock-out ends (the code TTL after the last wrong answer)")
 
 // CodeSender delivers a one-time code to the user through the service's own channel (an email to the address on
 // the account, a message to an enrolled device). It returns the Prompt message for the app, never the code.
@@ -173,7 +174,7 @@ func (o *OneTimeCode) Check(ctx context.Context, d Device, answer string) error 
 	case int64(0):
 		return errors.New("the code is wrong")
 	case int64(-1):
-		return errors.New("there is no code for this device, or it expired; start the step again")
+		return errors.New("there is no code for this device: none was sent, it expired, or the attempts ran out; start the step again (refused while the device is locked out, until the code TTL after its last wrong answer has passed)")
 	case int64(-2):
 		return ErrAttemptsExhausted
 	}
