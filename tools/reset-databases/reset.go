@@ -144,7 +144,10 @@ func defineConfiguration(config *Config) error {
 		}
 	}
 
-	configStorage := *configuration.Manager.Configurations["storage"].Data
+	configStorage, err := storageConfigurations()
+	if err != nil {
+		return err
+	}
 
 	// Disable auto-connect for all project databases
 	for _, dbConfig := range config.Databases {
@@ -163,8 +166,10 @@ func defineConfiguration(config *Config) error {
 	// Setup admin database configuration if deleteAndCreateDb is enabled
 	if deleteAndCreateDb && len(config.Databases) > 0 {
 		// Detect database type from the first database configuration
-		firstDBConfig := configStorage[config.Databases[0].NameId].(utils.JSON)
-		configDatabaseTypeStr := firstDBConfig["database_type"].(string)
+		configDatabaseTypeStr, err := databaseTypeOf(configStorage, config.Databases[0].NameId)
+		if err != nil {
+			return err
+		}
 		configDatabaseType := base.StringToDXDatabaseType(configDatabaseTypeStr)
 
 		if configDatabaseType == base.UnknownDatabaseType {
@@ -205,8 +210,8 @@ func defineConfiguration(config *Config) error {
 		// Create admin database configuration dynamically based on detected database type
 		configuration.Manager.NewIfNotExistConfiguration("storage", "storage.json", "json", false, false, map[string]any{
 			adminDBNameId: map[string]any{
-				"nameid":              adminDBNameId,
-				"database_type":       configDatabaseTypeStr,
+				"nameid":        adminDBNameId,
+				"database_type": configDatabaseTypeStr,
 				// Admin DB connection is INFRA: Vault -> env (e.g. DB_POSTGRES_ADDRESS from
 				// run.env/key.env) -> default. Lets the maintenance DB address live with the
 				// deploy instead of Vault. Requires dxlib >= the Get*OrEnvOrDefault release.
@@ -224,10 +229,8 @@ func defineConfiguration(config *Config) error {
 
 	// Disable Redis connections if requested
 	if config.DisableRedisConnections {
-		configRedis := *configuration.Manager.Configurations["redis"].Data
-		for k := range configRedis {
-			configRedis[k].(utils.JSON)["must_connected"] = false
-			configRedis[k].(utils.JSON)["is_connect_at_start"] = false
+		if err := disableRedisConnections(); err != nil {
+			return err
 		}
 	}
 
@@ -437,5 +440,45 @@ func executeSeed(config *Config) error {
 	}
 
 	log.Log.Warn("Executing seed... DONE")
+	return nil
+}
+
+// storageConfigurations returns the "storage" configuration, which the project's OnDefineConfiguration defines.
+func storageConfigurations() (utils.JSON, error) {
+	c, ok := configuration.Manager.Configurations["storage"]
+	if !ok || c == nil || c.Data == nil {
+		return nil, errors.New(`reset: no "storage" configuration is defined; the project's OnDefineConfiguration must define it with an entry per database`)
+	}
+	return *c.Data, nil
+}
+
+// databaseTypeOf returns the database_type of the storage entry nameId.
+func databaseTypeOf(storage utils.JSON, nameId string) (string, error) {
+	entry, ok := storage[nameId].(utils.JSON)
+	if !ok {
+		return "", fmt.Errorf("reset: the storage configuration has no entry %q (it holds %T there); Config.Databases names it", nameId, storage[nameId])
+	}
+	t, ok := entry["database_type"].(string)
+	if !ok {
+		return "", fmt.Errorf("reset: storage entry %q: database_type is %T (%v), want a string such as postgresql", nameId, entry["database_type"], entry["database_type"])
+	}
+	return t, nil
+}
+
+// disableRedisConnections turns off connecting at start for every entry of the "redis" configuration; with no such
+// configuration there is nothing to turn off.
+func disableRedisConnections() error {
+	c, ok := configuration.Manager.Configurations["redis"]
+	if !ok || c == nil || c.Data == nil {
+		return nil
+	}
+	for k, v := range *c.Data {
+		entry, ok := v.(utils.JSON)
+		if !ok {
+			return fmt.Errorf("reset: redis configuration entry %q is %T, want an object", k, v)
+		}
+		entry["must_connected"] = false
+		entry["is_connect_at_start"] = false
+	}
 	return nil
 }

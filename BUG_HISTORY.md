@@ -2,6 +2,20 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-024: the reset tool without Config.Framework panicked on a missing or malformed setting
+
+- **Reported**: 2026-12-03, by the line-by-line audit of tools/reset-databases.
+- **Cause**: the settings phase of `Run` and `RunNoVault` (`defineConfiguration`, `defineConfigurationNoVault`)
+  read `configuration.Manager.Configurations["storage"].Data` with no check, took the first database's storage
+  entry and its `database_type` by type assertion, and (in `Run`) the `redis` configuration and each of its
+  entries the same way. A project whose `OnDefineConfiguration` did not define `storage`, named a database that
+  has no storage entry, gave a `database_type` that is not a string, or set `DisableRedisConnections` with no
+  `redis` configuration, got a Go panic ("invalid memory address", "interface conversion") that named no setting.
+  The framework (`Config.Framework`) does not take this path.
+- **Fixed**: 2026-12-03. Each is an error naming the configuration, the entry and what was found; with no `redis`
+  configuration, `DisableRedisConnections` has nothing to turn off. Test: `TestDefineConfigurationNamesAMissingSetting`
+  (eight cases, `Run` and `RunNoVault`; all panicked before the fix).
+
 ## BUG-023: an error message over 16000 bytes, or one carrying a NUL byte, could fail its error_log insert
 
 - **Reported**: 2026-12-03, by the line-by-line audit of module/audit_log.

@@ -88,7 +88,10 @@ func defineConfigurationNoVault(config *Config) error {
 		}
 	}
 
-	configStorage := *configuration.Manager.Configurations["storage"].Data
+	configStorage, err := storageConfigurations()
+	if err != nil {
+		return err
+	}
 
 	for _, dbConfig := range config.Databases {
 		if storageConfig, ok := configStorage[dbConfig.NameId].(utils.JSON); ok {
@@ -103,8 +106,10 @@ func defineConfigurationNoVault(config *Config) error {
 	}
 
 	if deleteAndCreateDb && len(config.Databases) > 0 {
-		firstDBConfig := configStorage[config.Databases[0].NameId].(utils.JSON)
-		configDatabaseTypeStr := firstDBConfig["database_type"].(string)
+		configDatabaseTypeStr, err := databaseTypeOf(configStorage, config.Databases[0].NameId)
+		if err != nil {
+			return err
+		}
 		configDatabaseType := base.StringToDXDatabaseType(configDatabaseTypeStr)
 
 		if configDatabaseType == base.UnknownDatabaseType {
@@ -160,12 +165,8 @@ func defineConfigurationNoVault(config *Config) error {
 	}
 
 	if config.DisableRedisConnections {
-		if redisCfg, ok := configuration.Manager.Configurations["redis"]; ok && redisCfg != nil && redisCfg.Data != nil {
-			configRedis := *redisCfg.Data
-			for k := range configRedis {
-				configRedis[k].(utils.JSON)["must_connected"] = false
-				configRedis[k].(utils.JSON)["is_connect_at_start"] = false
-			}
+		if err := disableRedisConnections(); err != nil {
+			return err
 		}
 	}
 
