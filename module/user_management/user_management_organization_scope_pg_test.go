@@ -241,6 +241,40 @@ func TestOrganizationEditAcceptsTheRowsOwnParentSentBack(t *testing.T) {
 	}
 }
 
+// Edit by uid refuses a deleted organization as a new parent with 404, as if absent, whatever the database
+// returns for is_deleted: the deleted filter is the table's own, in SQL. The row's own parent, deleted since, sent
+// back unchanged, passes.
+func TestOrganizationEditByUidRefusesADeletedParent(t *testing.T) {
+	um, d, schema := newOrganizationScopeStore(t)
+	if _, err := d.Connection.Exec(`INSERT INTO ` + schema + `.organization (id, uid, code, name, parent_id, is_deleted) VALUES
+		(7, 'uid-gone', 'gone', 'Gone', 2, true),
+		(8, 'uid-orphan', 'orphan', 'Orphan', 7, false)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name   string
+		params map[string]any
+		want   int
+	}{
+		{"new parent deleted", map[string]any{"uid": "uid-a-child", "new": utils.JSON{"parent_uid": "uid-gone"}}, 404},
+		{"own deleted parent sent back", map[string]any{"uid": "uid-orphan", "new": utils.JSON{"name": "Orphan1", "parent_uid": "uid-gone"}}, 200},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			aepr, rec := organizationRequest(1, c.params)
+			err := um.OrganizationEditByUidHandler(aepr)
+			if (err == nil) != (c.want == 200) || rec.Code != c.want {
+				t.Fatalf("status %d (err %v), want %d: %s", rec.Code, err, c.want, rec.Body.String())
+			}
+		})
+	}
+	if got := organizationColumn(t, d, schema, 3, "parent_id"); got != int64(2) {
+		t.Errorf("child moved under a deleted organization: parent %v", got)
+	}
+	if got := organizationColumn(t, d, schema, 8, "name"); got != "Orphan1" {
+		t.Errorf("edit sending its own deleted parent back not applied: name %v", got)
+	}
+}
+
 // forgedBuiltInFields are values a request might send in new for columns the library sets itself.
 func forgedBuiltInFields() utils.JSON {
 	return utils.JSON{

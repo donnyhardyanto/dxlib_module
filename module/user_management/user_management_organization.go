@@ -864,22 +864,30 @@ func (um *DxmUserManagement) OrganizationEditByUidHandler(aepr *api.DXAPIEndPoin
 		// Get parent organization by UID and convert to ID. The row's own parent sent back passes as it is;
 		// any other must exist, not be deleted, be in the caller's scope and not make the organization its own
 		// ancestor.
-		_, parentOrg, err := um.Organization.GetByUid(aepr.Context, &aepr.Log, uid)
+		// The deleted filter is the table's own, in SQL, for every dialect. Only when that finds nothing is the
+		// uid looked up with deleted rows, to let the row's own parent through when it was deleted since.
+		_, parentOrg, err := um.Organization.GetByUidNotDeletedAuto(aepr.Context, &aepr.Log, uid)
 		if err != nil {
 			aepr.WriteResponseAndLogAsError(http.StatusInternalServerError, "FAILED_TO_GET_PARENT_ORGANIZATION", err)
 			return err
 		}
-		var parentId int64
-		if parentOrg != nil {
-			if parentId, err = utils.GetInt64FromKV(parentOrg, "id"); err != nil {
-				aepr.WriteResponseAndLogAsError(http.StatusInternalServerError, "FAILED_TO_GET_PARENT_ID", err)
+		sameParent := false
+		lookedUp := parentOrg
+		if lookedUp == nil {
+			if _, lookedUp, err = um.Organization.GetByUid(aepr.Context, &aepr.Log, uid); err != nil {
+				aepr.WriteResponseAndLogAsError(http.StatusInternalServerError, "FAILED_TO_GET_PARENT_ORGANIZATION", err)
 				return err
 			}
 		}
-		if parentOrg == nil || !organizationSameParent(row, &parentId) {
-			if isDeleted, _ := parentOrg["is_deleted"].(bool); isDeleted {
-				parentOrg = nil
+		var parentId int64
+		if lookedUp != nil {
+			if parentId, err = utils.GetInt64FromKV(lookedUp, "id"); err != nil {
+				aepr.WriteResponseAndLogAsError(http.StatusInternalServerError, "FAILED_TO_GET_PARENT_ID", err)
+				return err
 			}
+			sameParent = organizationSameParent(row, &parentId)
+		}
+		if !sameParent {
 			if err = um.organizationParentAllowedOr4xx(aepr, organizationId, parentOrg, uid); err != nil {
 				return err
 			}
