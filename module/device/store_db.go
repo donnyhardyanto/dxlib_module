@@ -133,6 +133,10 @@ func (s *DBStore) rows(ctx context.Context, dtx *databases.DXDatabaseTx, where u
 	return out, nil
 }
 
+// enrolLockSeed is the seed of hashtextextended for the per-user enrolment lock: a fixed number, so this lock's
+// keys are told apart from other advisory locks that hash the same text with another seed.
+const enrolLockSeed = 2757
+
 // Add stores a new device. A transaction-level advisory lock on the user (PostgreSQL's pg_advisory_xact_lock, keyed
 // by the user uuid) is held from the count to the insert, so two enrolments of one user cannot both pass the limit,
 // also when the user holds no device yet (when there is no row to lock).
@@ -142,7 +146,7 @@ func (s *DBStore) Add(ctx context.Context, d Device, maxPerUser int) error {
 		return fmt.Errorf("device: encoding the attestation detail: %w", err)
 	}
 	return s.tx(ctx, "add", func(dtx *databases.DXDatabaseTx) (error, error) {
-		if _, err := dtx.Tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 2757))", "device-enrol:"+d.UserUUID); err != nil {
+		if _, err := dtx.Tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, $2))", "device-enrol:"+d.UserUUID, enrolLockSeed); err != nil {
 			return nil, fmt.Errorf("locking the enrolments of user %s: %w", d.UserUUID, err)
 		}
 		mine, err := s.rows(ctx, dtx, utils.JSON{colUserUUID: d.UserUUID}, false)

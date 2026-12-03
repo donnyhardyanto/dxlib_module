@@ -14,8 +14,8 @@ specific to this repo.
   fixed, with `Fixes BUG-NNN` in the fixing commit.
 - Pushing follows the repo's Push switch (`agentq policy <repo>`, read right before): on = push without
   asking once committed (and approved where Review is on), off = ask; never force-push.
-- System-intrusion-warning facility (`~/.claude/CLAUDE.md`): not for this repository (owner, 2026-12-03, item
-  2757). The session and device alarm hooks (`auth_audit.Alarm`) are what it has; do not ask again.
+- System-intrusion-warning facility (`~/.claude/CLAUDE.md`): not for this repository (owner, 2026-12-03). The
+  session and device alarm hooks (`auth_audit.Alarm`) are what it has; do not ask again.
 - No Docker. There are no images or compose files; if containers are ever needed, use Podman (`podman`,
   `podman compose`).
 
