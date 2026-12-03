@@ -20,7 +20,7 @@ import (
 const tabHeader = "X-Session-Token"
 
 func tabConfig() Config {
-	return Config{TabTokenHeader: tabHeader, BlockClientAddress: true, BlockUserAccount: true}
+	return Config{TabTokenHeader: tabHeader, BlockClientAddress: true}
 }
 
 func loginFrom(t *testing.T, s *ValkeyStore, user, addr, ua string) (string, *Session) {
@@ -244,15 +244,23 @@ func TestValkeyBlockExpiresAndUnblock(t *testing.T) {
 	}
 }
 
-func TestValkeyBlocksCanBeTurnedOffEachOnItsOwn(t *testing.T) {
+// With TabTokenHeader set and nothing else, a mismatch blocks the account and not the address;
+// DisableUserAccountBlock turns the account block off, BlockClientAddress turns the address block on.
+func TestValkeyBlockDefaultsAndSwitches(t *testing.T) {
 	for _, c := range []struct {
-		name       string
-		addr, user bool
-	}{{"none", false, false}, {"address only", true, false}, {"account only", false, true}} {
+		name                string
+		setAddr, disableAcc bool
+		addr, user          bool
+	}{
+		{"default: account only", false, false, false, true},
+		{"account block disabled: none", false, true, false, false},
+		{"address on, account disabled: address only", true, true, true, false},
+		{"address on: both", true, false, true, true},
+	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := newValkeyEnv(t)
 			alarm := &auth_audit.MemoryAlarm{}
-			s := e.store(t, Config{TabTokenHeader: tabHeader, BlockClientAddress: c.addr, BlockUserAccount: c.user, Alarm: alarm}, &auth_audit.Memory{}, nil)
+			s := e.store(t, Config{TabTokenHeader: tabHeader, BlockClientAddress: c.setAddr, DisableUserAccountBlock: c.disableAcc, Alarm: alarm}, &auth_audit.Memory{}, nil)
 			ctx := context.Background()
 			user := uuid.NewString()
 			cookie, sess := loginFrom(t, s, user, "198.51.100.7", "test-browser/1")
@@ -269,6 +277,12 @@ func TestValkeyBlocksCanBeTurnedOffEachOnItsOwn(t *testing.T) {
 			}
 			if errors.Is(otherAddr, ErrBlocked) != c.user {
 				t.Fatalf("other address: %v", otherAddr)
+			}
+			// Another account from the same address is blocked only by the address block.
+			cookie2, sess2 := loginFrom(t, s, uuid.NewString(), "192.0.2.10", "test-browser/1")
+			_, otherUser := s.Check(ctx, RequestInfo{CookieToken: cookie2, TabToken: sess2.TabToken, ClientAddress: "198.51.100.7", UserAgent: "test-browser/1"})
+			if errors.Is(otherUser, ErrBlocked) != c.addr {
+				t.Fatalf("another account from the same address: %v", otherUser)
 			}
 		})
 	}
@@ -513,8 +527,11 @@ func TestConfigTabFieldsAreChecked(t *testing.T) {
 	base := Config{KeyPrefix: "app:session:"}
 	c, err := base.withDefaults()
 	if err != nil || c.TabTokenHeader != "" || c.MaxTabsPerSession != DefaultMaxTabs || c.BlockDuration != DefaultBlockDuration ||
-		c.BlockClientAddress || c.BlockUserAccount || c.EndOnClientAddressChange || c.EndOnUserAgentChange {
+		c.BlockClientAddress || c.DisableUserAccountBlock || c.blockUserAccount() || c.EndOnClientAddressChange || c.EndOnUserAgentChange {
 		t.Fatalf("defaults %+v, %v", c, err)
+	}
+	if c, err := (Config{KeyPrefix: "a:", TabTokenHeader: tabHeader}).withDefaults(); err != nil || !c.blockUserAccount() || c.BlockClientAddress {
+		t.Fatalf("with tab tokens on, the account block must be on and the address block off by default: %+v, %v", c, err)
 	}
 	thirty := base
 	thirty.IdleTTL, thirty.AbsoluteTTL = 30*time.Minute, 12*time.Hour
@@ -525,7 +542,7 @@ func TestConfigTabFieldsAreChecked(t *testing.T) {
 		{KeyPrefix: "a:", TabTokenHeader: "X Session"},
 		{KeyPrefix: "a:", TabTokenHeader: "Cookie"},
 		{KeyPrefix: "a:", TabTokenHeader: "x-token\r\nSet-Cookie"},
-		{KeyPrefix: "a:", BlockUserAccount: true},
+		{KeyPrefix: "a:", BlockClientAddress: true},
 		{KeyPrefix: "a:", TabTokenHeader: tabHeader, MaxTabsPerSession: -1},
 		{KeyPrefix: "a:", TabTokenHeader: tabHeader, BlockDuration: -time.Second},
 	} {

@@ -326,7 +326,7 @@ func (s *ValkeyStore) checkOrResume(ctx context.Context, r RequestInfo, resume b
 	res, err := s.run(ctx, op, scriptCheck, []string{sessKey, tabKey, addrKey},
 		s.cfg.KeyPrefix, id, ms(s.cfg.IdleTTL), mode, tabHash, flag(tabsOn),
 		hashOptional(r.ClientAddress), hashOptional(r.UserAgent), flag(s.cfg.EndOnClientAddressChange), flag(s.cfg.EndOnUserAgentChange),
-		flag(s.cfg.BlockUserAccount), strconv.Itoa(s.cfg.MaxTabsPerSession))
+		flag(s.cfg.blockUserAccount()), strconv.Itoa(s.cfg.MaxTabsPerSession))
 	if err != nil {
 		return nil, fmt.Errorf("session: %s failed: %w", op, err)
 	}
@@ -403,7 +403,7 @@ func (s *ValkeyStore) mismatch(ctx context.Context, r RequestInfo, kind, user, c
 		keys = append(keys, s.blockAddressKey(r.ClientAddress))
 		blocked = append(blocked, "client address")
 	}
-	if s.cfg.BlockUserAccount && user != "" {
+	if s.cfg.blockUserAccount() && user != "" {
 		keys = append(keys, s.blockUserKey(user))
 		blocked = append(blocked, "user account")
 	}
@@ -481,14 +481,14 @@ func joinWords(w []string) string {
 
 // refuseBlockedLogin refuses a login from a blocked client address or for a blocked account.
 func (s *ValkeyStore) refuseBlockedLogin(ctx context.Context, userUUID, clientAddress string) error {
-	if !s.cfg.BlockClientAddress && !s.cfg.BlockUserAccount {
+	if !s.cfg.BlockClientAddress && !s.cfg.blockUserAccount() {
 		return nil
 	}
 	keys := []string{s.noKey(), s.noKey()}
 	if s.cfg.BlockClientAddress && clientAddress != "" {
 		keys[0] = s.blockAddressKey(clientAddress)
 	}
-	if s.cfg.BlockUserAccount {
+	if s.cfg.blockUserAccount() {
 		keys[1] = s.blockUserKey(userUUID)
 	}
 	res, err := s.run(ctx, "session block check", scriptBlocked, keys)

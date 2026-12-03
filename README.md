@@ -30,7 +30,8 @@ takes dxlib v1.136.0, whose own WebSocket copy (crypto/rand mask keys) drops gor
 GO-2026-6278 from the module graph.
 
 v2.3.0 adds, over v2.2.0: per-tab header tokens, a block on a token mismatch and the client binding in
-`module/session` (every rule off in a zero `Config`; `Store` is unchanged, `Check`, `Resume` and `Unblock` are on
+`module/session` (every rule off in a zero `Config`; once `TabTokenHeader` is set, a mismatch blocks the user
+account by default, and the client address only with `BlockClientAddress`; `Store` is unchanged, `Check`, `Resume` and `Unblock` are on
 `ValkeyStore` and the new `TabStore`), the general `auth_audit.Warning` and `Alarm`, and mobile device enrolment
 (`module/device`). It makes `github.com/fxamacker/cbor/v2` (already in the module graph through go-webauthn) a
 direct dependency, for App Attest.
@@ -153,7 +154,7 @@ certificate, a missing server name or plain TCP all fail at the trial connection
 ### Per-tab header token, mismatch block and client binding (v2.3.0)
 
 Every rule below is off in a zero `Config`, so a service that sets none of the new fields keeps today's behaviour,
-keys and ACL. They need no new Valkey command: the ACL above stays as it is.
+keys and ACL. Setting `TabTokenHeader` turns on the tab tokens and, with them, the account block on a mismatch. They need no new Valkey command: the ACL above stays as it is.
 
 - **Tab tokens** (`Config.TabTokenHeader`, for example `X-Session-Token`): `Create` returns, besides the cookie, a
   random 256-bit token for the tab that logged in (`Session.TabToken`), and `Resume` issues one more from the cookie
@@ -169,9 +170,12 @@ keys and ACL. They need no new Valkey command: the ACL above stays as it is.
   `Config.Alarm` as an `auth_audit.Warning`): a live session's cookie with no tab token
   (`tab_token_missing`), with one this store never issued (`tab_token_unknown`) or with another user's live
   session's token (`tab_token_other_session`), and the reverse, a live session's tab token without its cookie
-  (`session_cookie_missing`). With `BlockClientAddress` and/or `BlockUserAccount` on, the client address and the
-  account involved are blocked for `BlockDuration` (default 15 minutes): `Check`, `Resume` and `Create` refuse
-  them with `ErrBlocked` until it runs out or `Unblock` lifts it. Blocks live in Valkey
+  (`session_cookie_missing`). The account involved is then blocked for `BlockDuration` (default 15 minutes):
+  `Check`, `Resume` and `Create` refuse it with `ErrBlocked` until it runs out or `Unblock` lifts it.
+  `DisableUserAccountBlock` turns the account block off (a mismatch is then refused and reported only).
+  `BlockClientAddress` (off by default) blocks the client address too, for the same time. Turn it on only where
+  clients do not share addresses: one address is often shared by many people (an office behind one NAT, a mobile
+  carrier's gateway), and one stale or forged request there would lock all of them out for 15 minutes. Blocks live in Valkey
   (`<KeyPrefix>ba:<SHA-256 of the address>`, `<KeyPrefix>bu:<user uuid>`).
 - **Not a mismatch** (`ErrStaleTab`, nothing blocked or reported; the page reloads and resumes): a tab token of a
   session that ended (logout, expiry, a binding rule) or that was retired, one of another live session of the same

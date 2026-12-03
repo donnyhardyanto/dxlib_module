@@ -195,11 +195,14 @@ type Config struct {
 	// MaxTabsPerSession caps the tab tokens a session keeps; past it the least recently used one is retired (its
 	// tab is answered ErrStaleTab and reloads). Default 64.
 	MaxTabsPerSession int
-	// BlockClientAddress and BlockUserAccount block, for BlockDuration, the client address and the user account
-	// of a request refused for a tab token mismatch: Check, Resume and Create refuse them with ErrBlocked until
-	// it runs out. Both off by default (a mismatch is then refused and reported only).
+	// With TabTokenHeader set, a request refused for a tab token mismatch blocks its user account for
+	// BlockDuration: Check, Resume and Create refuse the account with ErrBlocked until it runs out or Unblock
+	// lifts it. DisableUserAccountBlock turns that off (a mismatch is then refused and reported only).
+	DisableUserAccountBlock bool
+	// BlockClientAddress also blocks the request's client address for BlockDuration. Off by default, since one
+	// address can be shared by many people (an office behind one NAT), and one stale or forged request there
+	// would lock all of them out. Turn it on only where clients do not share addresses. Needs TabTokenHeader.
 	BlockClientAddress bool
-	BlockUserAccount   bool
 	// BlockDuration is how long a block lasts. Default 15 minutes.
 	BlockDuration time.Duration
 	// EndOnClientAddressChange and EndOnUserAgentChange end a session when a request reaches Check or Resume from
@@ -275,11 +278,15 @@ func (c Config) withDefaults() (Config, error) {
 	if c.BlockDuration < time.Millisecond {
 		return c, fmt.Errorf("session: Config.BlockDuration (%s) must be at least 1ms", c.BlockDuration)
 	}
-	if (c.BlockClientAddress || c.BlockUserAccount) && c.TabTokenHeader == "" {
-		return c, errors.New("session: Config.BlockClientAddress and BlockUserAccount block on a tab token mismatch, so they need Config.TabTokenHeader")
+	if c.BlockClientAddress && c.TabTokenHeader == "" {
+		return c, errors.New("session: Config.BlockClientAddress blocks on a tab token mismatch, so it needs Config.TabTokenHeader")
 	}
 	return c, nil
 }
+
+// blockUserAccount reports whether a tab token mismatch blocks the user account: on with tab tokens, unless
+// DisableUserAccountBlock is set.
+func (c Config) blockUserAccount() bool { return c.TabTokenHeader != "" && !c.DisableUserAccountBlock }
 
 // Cookie returns the cookie that carries a session token until the session's absolute expiry.
 func (c Config) Cookie(token string, absoluteExpiry time.Time) *http.Cookie {
