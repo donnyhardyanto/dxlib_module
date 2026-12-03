@@ -43,7 +43,7 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
   (passkey), `TestConfigRefusesBadValues` and `TestNewS3StoreRefusesANegativeTimeout` (user_photo); each accepted
   the value before the fix.
 
-## BUG-019: the FCM drain panicked when a retry-delay setting was 0 or negative
+## BUG-019: the FCM drain panicked when a retry-delay setting was 0 or negative, or very large
 
 - **Reported**: 2026-12-03, by the line-by-line audit of module/push_notification.
 - **Cause**: `calculateMessageNextRetryTime` and `calculateTopicMessageNextRetryTime` drew their ±10% jitter with
@@ -51,8 +51,15 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
   `FCMTopicMessageMaxRetryDelayInSeconds` set to 0 or less the delay is capped to 0 or below, the range is 0 and
   `rand.Int` panics (`crypto/rand: argument to Int is <= 0`). The drain calls it after every failed send, in the
   per-application goroutine `Execute` starts with no recover, so the first failed send stopped the process.
+  The other end failed too (found in review): with a cap of `math.MaxInt64` seconds (the usual "no cap") and a
+  retry count of 31 or more, the delay passed the largest `time.Duration`. At retry 34 twice the jitter range
+  overflowed int64 to a negative number and `rand.Int` panicked the same way; from retry 31 the conversion to a
+  duration overflowed, so the retry landed at a meaningless time with no back-off (x86_64), or panicked (arm64,
+  where the conversion saturates). The drain reaches it once a max retry attempt count is 35 or more.
 - **Fixed**: 2026-12-03. Both go through `nextRetryTime`: a delay of 0 or less retries on the next pass, a range
-  of 0 adds no jitter. Test: `TestNextRetryTimeTakesAnyDelaySetting` (panics on the code before the fix).
+  of 0 adds no jitter, and the delay stops at `maxRetryDelay` (about 146 years, half the largest duration) with
+  its +10% jitter included. Test: `TestNextRetryTimeTakesAnyDelaySetting` (panics on the code before the fix with
+  a cap of 0 or less; with a cap of `math.MaxInt64` seconds and retry 30 it gave a time past the largest delay).
 
 ## BUG-018: creating an organization takes any parent, outside the caller's scope too
 

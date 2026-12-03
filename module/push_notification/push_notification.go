@@ -1536,6 +1536,12 @@ func (f *FirebaseCloudMessaging) calculateTopicMessageNextRetryTime(retryCount i
 	return nextRetryTime(retryCount, FCMTopicMessageMaxRetryDelayInSeconds)
 }
 
+// maxRetryDelay is the longest back-off nextRetryTime gives, jitter included,
+// whatever cap a service sets (math.MaxInt64 seconds is the usual "no cap"): half
+// of the largest time.Duration, about 146 years, so the delay, its jitter range
+// and their sum stay inside int64 (BUG-019).
+const maxRetryDelay = time.Duration(math.MaxInt64 / 2)
+
 // nextRetryTime is an exponential back-off from 5 seconds, doubled per failed
 // attempt, capped at maxDelaySeconds, with ±10% jitter from crypto/rand. A cap
 // of 0 or less retries on the next pass. No setting may make it panic: the
@@ -1547,6 +1553,10 @@ func nextRetryTime(retryCount int64, maxDelaySeconds int64) time.Time {
 	delay := baseDelay * math.Pow(2, float64(retryCount))
 	if delay > maxDelay {
 		delay = maxDelay
+	}
+	// Leave room for +10% jitter under maxRetryDelay; this also takes +Inf.
+	if ceiling := float64(maxRetryDelay) / 1.1; delay > ceiling {
+		delay = ceiling
 	}
 	if delay <= 0 || math.IsNaN(delay) {
 		return time.Now()
