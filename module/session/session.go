@@ -184,7 +184,7 @@ type Config struct {
 	// AbsoluteTTL ends a session this long after login, used or not. Default 12 hours.
 	AbsoluteTTL time.Duration
 	// OperationTimeout bounds propagation and its fail-closed delete, which run even when the caller's request
-	// context has ended (the database change is already committed). Default 5 seconds.
+	// context has ended (the database change is already committed). Default 5 seconds; negative is refused.
 	OperationTimeout time.Duration
 
 	// TabTokenHeader turns on the per-tab header token when set: the name of the request header that carries it,
@@ -250,6 +250,9 @@ func (c Config) withDefaults() (Config, error) {
 	}
 	if c.OperationTimeout == 0 {
 		c.OperationTimeout = DefaultOperationTimeout
+	}
+	if c.OperationTimeout < 0 {
+		return c, fmt.Errorf("session: Config.OperationTimeout %s must not be negative", c.OperationTimeout)
 	}
 	if c.IdleTTL < time.Millisecond || c.AbsoluteTTL < time.Millisecond {
 		return c, fmt.Errorf("session: IdleTTL (%s) and AbsoluteTTL (%s) must be at least 1ms", c.IdleTTL, c.AbsoluteTTL)

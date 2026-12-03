@@ -220,6 +220,7 @@ func TestConfigRefusesBadValues(t *testing.T) {
 		"path without uuid":    {PhotoPath: "/users/photo"},
 		"path with query":      {PhotoPath: "/users/{uuid}/photo?x=1"},
 		"negative max age":     {CacheMaxAge: -time.Second},
+		"negative timeout":     {OperationTimeout: -time.Second},
 	} {
 		if _, err := c.withDefaults(); err == nil {
 			t.Fatalf("%s: accepted", name)

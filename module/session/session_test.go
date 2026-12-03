@@ -90,6 +90,7 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		{KeyPrefix: "app:", CookieName: "session"},
 		{KeyPrefix: "app:", CookieName: "__Secure-session"},
 		{KeyPrefix: "app:", IdleTTL: time.Hour, AbsoluteTTL: time.Minute},
+		{KeyPrefix: "app:", OperationTimeout: -time.Second},
 	} {
 		if _, err := bad.withDefaults(); err == nil {
 			t.Errorf("config %+v accepted", bad)

@@ -2,6 +2,20 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-020: a negative timeout setting made the steps it bounds fail at once
+
+- **Reported**: 2026-12-03, by the line-by-line audit of module/session, module/passkey and module/user_photo.
+- **Cause**: `withDefaults` of `session.Config`, `passkey.Config` and `user_photo.Config` replaced only a zero
+  `OperationTimeout`, and `NewS3Store` only a zero `S3Config.Timeout`. A negative value was kept, and
+  `context.WithTimeout` with it returns a context that has already expired. So session propagation and its
+  fail-closed delete (`RevokeAll`, `PropagateProfile`), the passkey removal after a failed audit in
+  `FinishRegistration`, and user_photo's clean-up after a failed write all ran on a dead context: the fail-closed
+  step did not happen. On S3 every request failed, while the `http.Client` took the negative value as no timeout.
+- **Fixed**: 2026-12-03. A negative value is refused when the store, relying party, manager or S3 store is made,
+  with an error naming the setting. Tests: `TestConfigDefaultsAndValidation` (session), `TestConfigIsChecked`
+  (passkey), `TestConfigRefusesBadValues` and `TestNewS3StoreRefusesANegativeTimeout` (user_photo); each accepted
+  the value before the fix.
+
 ## BUG-019: the FCM drain panicked when a retry-delay setting was 0 or negative
 
 - **Reported**: 2026-12-03, by the line-by-line audit of module/push_notification.

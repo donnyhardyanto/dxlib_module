@@ -67,7 +67,7 @@ type Config struct {
 	// carries the version, so a change is fetched at once. Default 24 hours.
 	CacheMaxAge time.Duration
 	// OperationTimeout bounds the steps that must finish after the caller's context has ended: deleting an object
-	// after a failed database write, the audit record. Default 10 seconds.
+	// after a failed database write, the audit record. Default 10 seconds; negative is refused.
 	OperationTimeout time.Duration
 }
 
@@ -115,6 +115,9 @@ func (c Config) withDefaults() (Config, error) {
 	}
 	if c.OperationTimeout == 0 {
 		c.OperationTimeout = DefaultOperationTimeout
+	}
+	if c.OperationTimeout < 0 {
+		return c, fmt.Errorf("user_photo: Config.OperationTimeout %s must not be negative", c.OperationTimeout)
 	}
 	return c, nil
 }

@@ -137,7 +137,7 @@ type Config struct {
 	// MaxPerUser bounds the passkeys of one user. Default 20.
 	MaxPerUser int
 	// OperationTimeout bounds the clean-up steps that run after the caller's context has ended (deleting a
-	// passkey whose audit record could not be written). Default 5 seconds.
+	// passkey whose audit record could not be written). Default 5 seconds; negative is refused.
 	OperationTimeout time.Duration
 }
 
@@ -175,6 +175,9 @@ func (c Config) withDefaults() (Config, error) {
 	}
 	if c.OperationTimeout == 0 {
 		c.OperationTimeout = DefaultOperationTimeout
+	}
+	if c.OperationTimeout < 0 {
+		return c, fmt.Errorf("passkey: Config.OperationTimeout %s must not be negative", c.OperationTimeout)
 	}
 	return c, nil
 }

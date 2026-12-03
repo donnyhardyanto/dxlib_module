@@ -618,6 +618,7 @@ func TestConfigIsChecked(t *testing.T) {
 		{RPDisplayName: "x", RPOrigins: []string{testOrigin}, KeyPrefix: "p:"},
 		{RPID: testRPID, RPDisplayName: "x", RPOrigins: []string{testOrigin}, KeyPrefix: "bad prefix"},
 		{RPID: testRPID, RPDisplayName: "x", RPOrigins: []string{testOrigin}, KeyPrefix: "p:", MaxPerUser: -1},
+		{RPID: testRPID, RPDisplayName: "x", RPOrigins: []string{testOrigin}, KeyPrefix: "p:", OperationTimeout: -time.Second},
 	} {
 		if _, err := New(c, nopConn{}, NewMemoryStore(), &fakeSessions{}, newFakeAccounts(), &auth_audit.Memory{}); err == nil {
 			t.Errorf("config %d accepted", i)

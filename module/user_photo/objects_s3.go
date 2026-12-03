@@ -33,7 +33,7 @@ type S3Config struct {
 	CredentialName string
 	// Transport carries the requests, for TLS settings; default http.DefaultTransport.
 	Transport http.RoundTripper
-	// Timeout bounds one request. Default 30 seconds.
+	// Timeout bounds one request. Default 30 seconds; negative is refused.
 	Timeout time.Duration
 }
 
@@ -67,6 +67,9 @@ func NewS3Store(cfg S3Config, provider credentials.Provider) (*S3Store, error) {
 	}
 	if cfg.Timeout == 0 {
 		cfg.Timeout = 30 * time.Second
+	}
+	if cfg.Timeout < 0 {
+		return nil, fmt.Errorf("user_photo: S3Config.Timeout %s must not be negative", cfg.Timeout)
 	}
 	if cfg.Transport == nil {
 		cfg.Transport = http.DefaultTransport
