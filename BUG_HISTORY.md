@@ -2,6 +2,20 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-023: an error message over 16000 bytes, or one carrying a NUL byte, could fail its error_log insert
+
+- **Reported**: 2026-12-03, by the line-by-line audit of module/audit_log.
+- **Cause**: `DxmAudit.DoError` cut a message of 16000 bytes or more at byte 16000, which can split a multi-byte
+  UTF-8 character, and then added `...`, so the stored message was 16003 bytes, past the 16000 the table declares.
+  It also put the cause's `Error()` text in front of the message as it was: dxlib's `LogText` writes NUL and other
+  control bytes out in the text it hands on, but not in that prefix, and neither touches invalid UTF-8. PostgreSQL
+  refuses a text value with a NUL byte or invalid UTF-8, so the error_log row was lost and only the insert
+  failure reached the console.
+- **Fixed**: 2026-12-03. The message (cause included), the stack, the location and the URL go through
+  `log.SanitizeForPostgreSQL` and `strings.ToValidUTF8`; the message is cut on a character boundary so that it
+  is 16000 bytes at most with its `...`. Test: `TestErrorLogMessageIsStorableText` (a character at the cut, a NUL
+  in the cause, invalid UTF-8, 16003 bytes: all failed before the fix).
+
 ## BUG-022: a migration holding END (PostgreSQL's COMMIT) passed the loader's transaction check
 
 - **Reported**: 2026-12-03, by the line-by-line audit of tools/reset-databases.

@@ -2,8 +2,10 @@ package audit_log
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/donnyhardyanto/dxlib/app"
 	"github.com/donnyhardyanto/dxlib/log"
@@ -45,19 +47,11 @@ func (al *DxmAudit) Init(databaseNameId string) {
 }
 
 func (al *DxmAudit) DoError(callerLog *log.DXLog, errPrev error, logLevel log.DXLogLevel, location string, text string, stack string) (err error) {
-	if errPrev != nil {
-		text = errPrev.Error() + "\n" + text
-	}
 	if logLevel > log.DXLogLevelWarn {
 		return
 	}
-	l := len(text)
-	st := ""
-	if l >= 16000 {
-		st = text[:16000] + "..."
-	} else {
-		st = text
-	}
+	st := errorLogMessage(errPrev, text)
+	stack = storableText(stack)
 	logLevelAsString := log.DXLogLevelAsString[logLevel]
 
 	// Temporarily disable OnError to prevent infinite recursion when logging insert errors.
@@ -83,8 +77,8 @@ func (al *DxmAudit) DoError(callerLog *log.DXLog, errPrev error, logLevel log.DX
 		"at":        time.Now(),
 		"prefix":    app.App.NameId + " " + app.App.Version,
 		"log_level": logLevelAsString,
-		"location":  location,
-		"url":       requestURL,
+		"location":  storableText(location),
+		"url":       storableText(requestURL),
 		"message":   st,
 		"stack":     stack,
 	}, []string{"id", "uid"})
@@ -116,4 +110,30 @@ var doErrorMutex sync.Mutex
 
 func init() {
 	ModuleAuditLog = DxmAudit{}
+}
+
+// errorLogMessageMaxBytes is the most bytes of message DoError stores, the cut mark included.
+const errorLogMessageMaxBytes = 16000
+
+// errorLogMessage is the message DoError stores: the cause before the text, as text PostgreSQL takes (no NUL or
+// other control byte, valid UTF-8), cut on a character boundary to errorLogMessageMaxBytes with "..." at the end.
+func errorLogMessage(errPrev error, text string) string {
+	if errPrev != nil {
+		text = errPrev.Error() + "\n" + text
+	}
+	text = storableText(text)
+	if len(text) <= errorLogMessageMaxBytes {
+		return text
+	}
+	cut := errorLogMessageMaxBytes - len("...")
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut] + "..."
+}
+
+// storableText makes s text a PostgreSQL text column takes: control bytes written out as dxlib's log does, and
+// invalid UTF-8 replaced by U+FFFD.
+func storableText(s string) string {
+	return strings.ToValidUTF8(log.SanitizeForPostgreSQL(s), "\uFFFD")
 }
