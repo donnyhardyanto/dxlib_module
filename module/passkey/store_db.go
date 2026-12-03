@@ -107,9 +107,18 @@ func (s *DBStore) rows(ctx context.Context, dtx *databases.DXDatabaseTx, where u
 	return out, nil
 }
 
-// Add stores a new passkey.
+// addLockSeed is the seed of hashtextextended for the per-user add lock: a fixed number, so this lock's keys are
+// told apart from other advisory locks that hash the same text with another seed.
+const addLockSeed = 2794
+
+// Add stores a new passkey. A transaction-level advisory lock on the user (PostgreSQL's pg_advisory_xact_lock, keyed
+// by the user uuid) is held from the count to the insert, so two adds of one user cannot both pass maxPerUser, also
+// when the user holds no passkey yet (when there is no row to lock).
 func (s *DBStore) Add(ctx context.Context, p Passkey, maxPerUser int) error {
 	return s.tx(ctx, "add", func(dtx *databases.DXDatabaseTx) (error, error) {
+		if _, err := dtx.Tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, $2))", "passkey-add:"+p.UserUUID, addLockSeed); err != nil {
+			return nil, fmt.Errorf("locking the passkey adds of user %s: %w", p.UserUUID, err)
+		}
 		same, err := s.rows(ctx, dtx, utils.JSON{colID: p.ID}, false)
 		if err != nil {
 			return nil, err

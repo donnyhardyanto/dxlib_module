@@ -2,6 +2,22 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-004: passkey DBStore.Add can store more passkeys than maxPerUser under concurrent adds
+
+- **Reported**: 2026-12-03, found while writing the device registry's limit check (`module/device`). Present since
+  the passkey module came in (985b23a, 2026-11-15; v2.0.0 and later).
+- **Cause**: `module/passkey/store_db.go` `Add` counts the user's passkeys with `SELECT ... FOR UPDATE` and inserts
+  when the count is under the limit. `FOR UPDATE` locks only the rows that exist when it runs. For a user with no
+  passkeys there is no row to lock, so two concurrent adds both count 0 and both insert. With rows present, the
+  second add waits for the first to commit, then re-reads only the rows it had locked, not the row the first
+  inserted, so both pass at a count of `maxPerUser - 1` as well. Each add then holds one more than the limit
+  allows. `MemoryStore` takes a mutex and is not affected.
+- **Fixed**: 2026-12-03. `Add` takes a transaction-level advisory lock on the user before counting, as
+  `module/device` `DBStore.Add` does (`pg_advisory_xact_lock(hashtextextended('passkey-add:' || user uuid,
+  2794))`), so adds of one user run one after another whether or not the user has rows. Test:
+  `TestPostgresConcurrentAddsKeepToTheLimit` (12 concurrent adds, a limit of 3, for a user with none and one with
+  2, six rounds); before the fix it stored 11 passkeys in the first round.
+
 ## BUG-020: a negative timeout setting made the steps it bounds fail at once
 
 - **Reported**: 2026-12-03, by the line-by-line audit of module/session, module/passkey and module/user_photo.

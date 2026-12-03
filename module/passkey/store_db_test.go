@@ -12,6 +12,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -316,6 +317,50 @@ func TestNewDBStoreChecksTheTableName(t *testing.T) {
 	for _, good := range []string{"passkeys", "auth.passkeys", "_p.p_1"} {
 		if _, err := NewDBStore(&databases.DXDatabase{}, good); err != nil {
 			t.Errorf("NewDBStore refused %q: %v", good, err)
+		}
+	}
+}
+
+// Concurrent adds of one user never store more than the limit, for a user with no passkey yet (no row to lock)
+// and for one a passkey short of it (BUG-004).
+func TestPostgresConcurrentAddsKeepToTheLimit(t *testing.T) {
+	s, _ := newPGStore(t)
+	ctx := context.Background()
+	const limit, adders, rounds = 3, 12, 6
+	for round := 0; round < rounds; round++ {
+		for _, held := range []int{0, limit - 1} {
+			user := uuid.NewString()
+			for i := 0; i < held; i++ {
+				if err := s.Add(ctx, samplePasskey(user, fmt.Sprintf("held %d", i)), limit); err != nil {
+					t.Fatal(err)
+				}
+			}
+			start := make(chan struct{})
+			errs := make(chan error, adders)
+			var wg sync.WaitGroup
+			for i := 0; i < adders; i++ {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					<-start
+					errs <- s.Add(ctx, samplePasskey(user, fmt.Sprintf("new %d", i)), limit)
+				}(i)
+			}
+			close(start)
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				if err != nil && !errors.Is(err, ErrTooMany) {
+					t.Fatalf("round %d, %d held: %v", round, held, err)
+				}
+			}
+			list, err := s.ByUser(ctx, user)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(list) != limit {
+				t.Fatalf("round %d, %d held before %d concurrent adds: %d passkeys stored, want the limit %d", round, held, adders, len(list), limit)
+			}
 		}
 	}
 }
