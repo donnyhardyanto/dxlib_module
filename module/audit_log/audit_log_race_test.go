@@ -14,23 +14,28 @@ import (
 )
 
 // DoError as log.OnError, its insert failing (the database is not registered): errors logged at once from many
-// goroutines all reach the handler chain, DoError does not re-enter itself through the insert failure it logs,
-// and nothing writes log.OnError meanwhile (go test -race).
+// goroutines all reach the handler chain, each DoError either reports its failure through the chain or returns
+// AUDIT_LOG_ERROR_LOG_CONNECTING when another goroutine is connecting, DoError does not re-enter itself through
+// the failure it logs, and nothing writes log.OnError meanwhile (go test -race).
 func TestDoErrorLeavesTheGlobalHandlerAlone(t *testing.T) {
 	savedHandler, savedDefault := log.OnError, slog.Default()
 	t.Cleanup(func() { log.OnError = savedHandler; slog.SetDefault(savedDefault) })
 	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	ModuleAuditLog.Init("audit-log-test-no-such-database")
 
-	var logged, insertFailures atomic.Int64
+	var logged, insertFailures, connecting atomic.Int64
 	log.OnError = func(l *log.DXLog, errPrev error, severity log.DXLogLevel, location, text, stack string) error {
+		err := ModuleAuditLog.DoError(l, errPrev, severity, location, text, stack)
 		switch {
 		case strings.Contains(text, "request failed"):
 			logged.Add(1)
+			if err != nil && strings.HasPrefix(err.Error(), "AUDIT_LOG_ERROR_LOG_CONNECTING:") {
+				connecting.Add(1)
+			}
 		case strings.Contains(text, "AUDIT_LOG_INSERT_ERROR_LOG_FAILED"):
 			insertFailures.Add(1)
 		}
-		return ModuleAuditLog.DoError(l, errPrev, severity, location, text, stack)
+		return err
 	}
 
 	const goroutines, each = 8, 25
@@ -46,12 +51,13 @@ func TestDoErrorLeavesTheGlobalHandlerAlone(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Each error reaches the chain, and so does its failed insert (through the chain, not into DoError again).
+	// Each error reaches the chain. Each DoError either tried the database and reported the failure through the
+	// chain (not into DoError again), or found another goroutine connecting and said so.
 	if got := logged.Load(); got != goroutines*each {
 		t.Errorf("%d of %d errors reached the handler chain", got, goroutines*each)
 	}
-	if got := insertFailures.Load(); got != goroutines*each {
-		t.Errorf("%d insert failures reached the chain, want %d", got, goroutines*each)
+	if got, c := insertFailures.Load(), connecting.Load(); got+c != goroutines*each {
+		t.Errorf("%d failures reached the chain and %d returned AUDIT_LOG_ERROR_LOG_CONNECTING, want %d in all", got, c, goroutines*each)
 	}
 	if log.OnError == nil {
 		t.Fatal("log.OnError was left nil")
@@ -68,10 +74,14 @@ func TestDoErrorDoesNotWaitOnAnotherGoroutinesHandlers(t *testing.T) {
 	ModuleAuditLog.Init("audit-log-test-no-such-database")
 
 	blocked, release := make(chan struct{}), make(chan struct{})
-	var blockOnce sync.Once
+	// Only the first report blocks (a sync.Once would make later callers wait on it too)
+	var blockedOnce atomic.Bool
 	log.OnError = func(l *log.DXLog, errPrev error, severity log.DXLogLevel, location, text, stack string) error {
 		if strings.Contains(text, "AUDIT_LOG_INSERT_ERROR_LOG_FAILED") {
-			blockOnce.Do(func() { close(blocked); <-release })
+			if blockedOnce.CompareAndSwap(false, true) {
+				close(blocked)
+				<-release
+			}
 		}
 		return ModuleAuditLog.DoError(l, errPrev, severity, location, text, stack)
 	}
