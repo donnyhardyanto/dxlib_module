@@ -31,6 +31,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/api/option"
 )
 
 const (
@@ -86,6 +87,14 @@ type DxmPushNotification struct {
 
 type FCMTopicMessageFunc func(dtx *databases.DXDatabaseTx, l *log.DXLog, fcmTopicMessageId int64, fcmApplicationId int64, fcmApplicationNameId string) (err error)
 
+// FCMServiceAccountResolver returns the service account JSON of one
+// push_notification.fcm_application row and its credential version: any text
+// that changes when the service account does (a secret store's version
+// number, a hash of the JSON). The host service sets it to keep service
+// accounts in its own secret store. Errors must not hold the service
+// account's content.
+type FCMServiceAccountResolver func(ctx context.Context, fcmApplication utils.JSON) (serviceAccountData utils.JSON, credentialVersion string, err error)
+
 type FirebaseCloudMessaging struct {
 	FCMApplication  *tables.DXRawTable
 	FCMUserToken    *tables.DXRawTable
@@ -93,6 +102,21 @@ type FirebaseCloudMessaging struct {
 	FCMTopicMessage *tables.DXRawTable
 	DatabaseNameId  string
 	Database        *databases.DXDatabase
+
+	// ServiceAccountResolver, when set, is asked for each application's
+	// service account on every drain pass in place of
+	// GetFCMApplicationServiceAccountData (the RAW, FILE, ENV and VAULT
+	// sources). When the version it returns differs from the one the cached
+	// Firebase client was built from, the client is replaced, so a rotated
+	// service account is used from that pass on without a restart. When it
+	// fails, the application's messages are held (not sent, not counted as an
+	// attempt) until a later pass resolves it.
+	ServiceAccountResolver FCMServiceAccountResolver
+
+	// ClientOptions are added to each Firebase client the drain builds, for
+	// example option.WithEndpoint(url) to send to a server other than FCM's.
+	// Nil keeps the clients as before.
+	ClientOptions []option.ClientOption
 }
 
 type EmailMessaging struct {
@@ -774,6 +798,46 @@ func GetFCMApplicationServiceAccountData(fcmApplication utils.JSON) (dataAsJSON 
 	return dataAsJSON, nil
 }
 
+// storeApplicationClient makes sure manager holds a Firebase client for the
+// application's current service account. With a ServiceAccountResolver the
+// client is replaced when the resolved credential version changes; without
+// one the service account comes from GetFCMApplicationServiceAccountData and
+// the first client built is kept for the life of the process. An error means
+// the application's messages are held this pass; it names the application,
+// the step and the cause.
+func (f *FirebaseCloudMessaging) storeApplicationClient(ctx context.Context, manager *fcm.FirebaseAppManager, fcmApplication utils.JSON, applicationId int64, applicationNameId string) error {
+	if f.ServiceAccountResolver != nil {
+		serviceAccountData, credentialVersion, err := f.ServiceAccountResolver(ctx, fcmApplication)
+		if err != nil {
+			return errors.Wrapf(err, "FCM drain: the service account resolver failed for FCM application %s (id %d); its messages are held, not sent and not counted as an attempt, until a later pass resolves it", applicationNameId, applicationId)
+		}
+		if serviceAccountData == nil {
+			return errors.Errorf("FCM drain: the service account resolver returned no service account for FCM application %s (id %d) (credential version %q); its messages are held until a later pass resolves it", applicationNameId, applicationId, credentialVersion)
+		}
+		if credentialVersion == "" {
+			return errors.Errorf("FCM drain: the service account resolver returned an empty credential version for FCM application %s (id %d); a version is required so a rotated service account replaces the cached client; its messages are held until a later pass resolves it", applicationNameId, applicationId)
+		}
+		if _, err := manager.StoreApplicationVersion(ctx, applicationId, credentialVersion, serviceAccountData, f.ClientOptions...); err != nil {
+			return errors.Wrapf(err, "FCM drain: creating the Firebase client of FCM application %s (id %d) from credential version %q failed; its messages are held this pass", applicationNameId, applicationId, credentialVersion)
+		}
+		return nil
+	}
+
+	dataAsJSON, err := GetFCMApplicationServiceAccountData(fcmApplication)
+	if err != nil {
+		return errors.Wrapf(err, "FCM drain: reading the service account of FCM application %s (id %d, source %v) failed; its messages are not sent until it is fixed", applicationNameId, applicationId, fcmApplication["service_account_source"])
+	}
+	if len(f.ClientOptions) > 0 {
+		_, err = manager.StoreApplicationVersion(ctx, applicationId, "", dataAsJSON, f.ClientOptions...)
+	} else {
+		_, err = manager.StoreApplication(ctx, applicationId, dataAsJSON)
+	}
+	if err != nil {
+		return errors.Wrapf(err, "FCM drain: creating the Firebase client of FCM application %s (id %d) from its service account failed; its messages are not sent this pass", applicationNameId, applicationId)
+	}
+	return nil
+}
+
 func (f *FirebaseCloudMessaging) Execute() (err error) {
 	ctx, span := otel.Tracer("push_notification").Start(context.Background(), "FCM.Execute")
 	defer span.End()
@@ -797,14 +861,8 @@ func (f *FirebaseCloudMessaging) Execute() (err error) {
 			log.Log.Warnf("FCM drain: FCM application id %d has nameid of type %T, want string; its messages are skipped this pass", fcmApplicationId, fcmApplication["nameid"])
 			continue
 		}
-		dataAsJSON, err := GetFCMApplicationServiceAccountData(fcmApplication)
-		if err != nil {
-			log.Log.Errorf(err, "FCM drain: reading the service account of FCM application %s (id %d, source %v) failed; its messages are not sent until it is fixed: %+v", fcmApplicationNameId, fcmApplicationId, fcmApplication["service_account_source"], err)
-			continue
-		}
-		_, err = fcm.Manager.StoreApplication(ctx, fcmApplicationId, dataAsJSON)
-		if err != nil {
-			log.Log.Warnf("FCM drain: creating the Firebase client of FCM application %s (id %d) from its service account failed; its messages are not sent this pass: %v", fcmApplicationNameId, fcmApplicationId, err)
+		if err := f.storeApplicationClient(ctx, fcm.Manager, fcmApplication, fcmApplicationId, fcmApplicationNameId); err != nil {
+			log.Log.Errorf(err, "%+v", err)
 			continue
 		}
 		wg.Add(1)

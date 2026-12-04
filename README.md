@@ -98,6 +98,14 @@ line off standard output while printing: write the table to a file and print tha
   are no longer read.
 - `module/push_notification` names the tracer of its FCM spans `push_notification.TracerName`, by default the
   package's import path. A service whose dashboards read another tracer name sets it at start-up.
+- `module/push_notification` reads each FCM application's service account from its row (`RAW`, `FILE`, `ENV`,
+  `VAULT`) unless the service sets `FCM.ServiceAccountResolver`. The resolver gets the
+  `push_notification.fcm_application` row and returns the service account JSON and a credential version (a secret
+  store's version, a hash: any text that changes with the credential), on every drain pass. A new version
+  replaces the cached Firebase client, so a rotated service account is used without a restart. A resolver error,
+  no service account or an empty version holds that application's messages (not sent, not counted as an attempt)
+  and logs the application and the cause. `FCM.ClientOptions` are added to every Firebase client the drain builds,
+  for example `option.WithEndpoint(url)` to send to a test server.
 - `tools/reset-databases` reads `VAULT_PATH` with the default `kv/data/dev`.
 
 ## Sessions in Valkey (`module/session`, `module/credentials`, `module/auth_audit`)
