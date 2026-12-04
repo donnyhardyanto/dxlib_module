@@ -43,6 +43,7 @@ goes out with the next tag. Bug numbers point to [BUG_HISTORY.md](BUG_HISTORY.md
 
 | Version | Before | Now | Who is affected | What to do |
 | --- | --- | --- | --- | --- |
+| Unreleased | The eleven announcement picture handlers of `module/general` (`AnnouncementPictureUpdate`, `...UpdateFileContentBase64[ByUid]`, `...DownloadSource[ByUid]`, `...DownloadSmall/Medium/Big[ByUid]`) read and replaced the picture of a soft-deleted announcement, and answered an absent one with `ROW_SHOULD_EXIST_BUT_NOT_FOUND` (BUG-030). | A deleted or absent announcement is answered 404 `RECORD_NOT_FOUND:<id or uid>`, as the announcement read answers it; nothing is read from or written to object storage. The stored files stay. | Services whose pages show or replace the pictures of deleted announcements (an archive view, a restore screen). | Restore the announcement first, or serve such pictures from an endpoint of the service's own. |
 | Unreleased | The built-in field filter of the user, organization, profile (BUG-017) and webapp (BUG-028) edits matched exact lower-case names, so `IS_DELETED`, `UID`, `Created_At` and the like in `new` were written (BUG-031). `module/webapp` imported `user_management` and linked its dependencies (Firebase Admin SDK, gRPC). | Those names are dropped in any letter case. The filter is the new leaf package `module/rowfields` (`IsBuiltIn`, `Drop`); `user_management.IsBuiltInRowField` and `DropBuiltInRowFields` stay as wrappers. `module/webapp` no longer imports `user_management`. | Services whose clients send upper- or mixed-case field names in `new`; services that link `module/webapp` without `user_management` get a smaller binary. | Nothing; send field names in lower case. |
 | Unreleased | `webapp` `AppEdit` and `PageEdit` (since BUG-028) answered 500, a recovered panic naming no parameter, to an edit without `new`, and looked up row 0 (not found) for an edit without the row id. | 400 `REQUEST_FIELD_VALUE_IS_NOT_EXIST:new` or `:id` when either is missing or null. | Clients of those edits, only on a request that was failing already. | Nothing. |
 | Unreleased | On MariaDB, `form_number_management.Generate` never restarted a `RESET_PER_MONTH` counter: the first number of a month went on from the last month's sequence (BUG-029). | The first number of each month is 1, as on PostgreSQL. | Services that generate `RESET_PER_MONTH` form numbers on MariaDB. | Nothing; numbers already issued stay as they are. A month already started keeps counting from where it is until the next month. |
@@ -552,7 +553,7 @@ include the package's `DBStore` tests and a test against the real session store.
 
 `tools/test-mariadb.sh` runs the form number counter of `module/form_number_management` against
 `mariadb:11.4.5`; without `DXLIB_MODULE_TEST_MARIADB`, `go test ./...` skips it. `tools/test-postgres.sh` also
-runs the edit tests of `module/webapp`.
+runs the edit tests of `module/webapp` and the announcement picture tests of `module/general`.
 
 ## Mobile devices (`module/device`, v2.3.0)
 

@@ -32,6 +32,19 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
   both with upper- and mixed-case keys, which failed before the fix (the UPDATE set `UID`, `IS_DELETED` and
   `Created_At`); `rowfields` `TestIsBuiltInIgnoresCase` and `TestDrop`.
 
+## BUG-030: the picture of a soft-deleted announcement could still be read and replaced
+
+- **Reported**: 2026-12-03, by the IDOR check of module/general; the owner chose on 2026-12-04 that a deleted
+  announcement's picture answers 404.
+- **Cause**: the announcement picture handlers looked the announcement up with dxlib's `ShouldGetById` and
+  `ShouldGetByUid`, which do not filter `is_deleted`, while the announcement list and read skip deleted rows. A
+  caller with a deleted announcement's id or uid could download its picture or overwrite it. An absent
+  announcement was answered with dxlib's `ROW_SHOULD_EXIST_BUT_NOT_FOUND` error, not 404.
+- **Fixed**: 2026-12-04. The seven lookups go through `announcementById` and `announcementByUid`
+  (`GetByIdNotDeleted`, `GetByUidNotDeleted`), which answer a deleted or absent announcement 404
+  `RECORD_NOT_FOUND`. Test: `TestAnnouncementPictureOfADeletedAnnouncementIsNotFound` (PostgreSQL, all eleven
+  handlers; before the fix the deleted row got past the lookup and the absent one was not a 404).
+
 ## BUG-029: on MariaDB a RESET_PER_MONTH form number counter never started again in a new month
 
 - **Reported**: 2026-12-03, by the line-by-line audit of module/form_number_management.
