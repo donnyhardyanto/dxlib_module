@@ -148,6 +148,28 @@ func TestImageUpdateUnknownProcessedStorageStoresNothing(t *testing.T) {
 	}
 }
 
+// A processed width of 0 or less is a set-up error, answered 500
+// PROCESSED_IMAGE_WIDTH_NOT_POSITIVE before anything is written.
+func TestImageUpdateZeroWidthStoresNothing(t *testing.T) {
+	for _, width := range []int{0, -8} {
+		fake := newFakeStorage(t, "source", "thumb")
+		ios := testImageStorage(map[string]ProcessedImageObjectStorage{
+			"thumb": {ObjectStorageNameId: "thumb", Width: width},
+		})
+		aepr, rec := newUploadRequest(pngBytes(t, 32, 32))
+		err := ios.Update(aepr, "photo.png", "")
+		if err == nil || !strings.Contains(err.Error(), "PROCESSED_IMAGE_WIDTH_NOT_POSITIVE") {
+			t.Fatalf("width %d: got %v, want PROCESSED_IMAGE_WIDTH_NOT_POSITIVE", width, err)
+		}
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("width %d: status %d, want 500", width, rec.Code)
+		}
+		if puts := fake.putKeys(); len(puts) != 0 {
+			t.Fatalf("width %d: a refused upload wrote %v", width, puts)
+		}
+	}
+}
+
 // A very wide image scaled to a narrow width must still give a processed image
 // at least one pixel high, instead of failing after the source was written.
 func TestImageUpdateWideImageKeepsOnePixelHeight(t *testing.T) {

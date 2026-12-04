@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -76,15 +77,28 @@ func TestMariaDBResetPerMonthStartsAgainInANewMonth(t *testing.T) {
 		VALUES ('monthly', 'RESET_PER_MONTH', '%s-%s-%04d', 'M', 2000, 1, 41)`); err != nil {
 		t.Fatal(err)
 	}
-	yymm := time.Now().UTC().Format("0601")
-	for i, want := range []string{"M-" + yymm + "-0001", "M-" + yymm + "-0002"} {
+	// Generate reads the clock itself, so the month is read from each number: a run that crosses a month end
+	// between the calls gets 0001 twice, each in its own month.
+	prevMonth := ""
+	for call := 1; call <= 2; call++ {
+		before := time.Now().UTC().Format("0601")
 		got, err := fnm.Generate(context.Background(), "monthly", "UTC")
 		if err != nil {
-			t.Fatalf("call %d: %v", i+1, err)
+			t.Fatalf("call %d: %v", call, err)
 		}
-		if got != want {
-			t.Fatalf("call %d: %q, want %q", i+1, got, want)
+		after := time.Now().UTC().Format("0601")
+		parts := strings.Split(got, "-")
+		if len(parts) != 3 || parts[0] != "M" || (parts[1] != before && parts[1] != after) {
+			t.Fatalf("call %d: %q, want M-%s-nnnn", call, got, after)
 		}
+		want := "0001"
+		if parts[1] == prevMonth {
+			want = "0002"
+		}
+		if parts[2] != want {
+			t.Fatalf("call %d: %q, want sequence %s in month %s", call, got, want, parts[1])
+		}
+		prevMonth = parts[1]
 	}
 }
 
