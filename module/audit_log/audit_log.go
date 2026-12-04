@@ -3,10 +3,12 @@ package audit_log
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -65,16 +67,18 @@ func (al *DxmAudit) DoError(callerLog *log.DXLog, errPrev error, logLevel log.DX
 		return nil
 	}
 	defer doErrorActive.Delete(g)
-	// One insert at a time: dxlib's table and database set themselves up on first use without a lock of their own.
-	doErrorMutex.Lock()
-	defer doErrorMutex.Unlock()
+
+	if err = errorLogSetUp(); err != nil {
+		return err
+	}
 
 	requestURL := ""
 	if callerLog != nil {
 		requestURL = callerLog.RequestURL
 	}
 
-	// Bounded, because every other erroring goroutine waits on doErrorMutex meanwhile
+	// No lock is held from here on: the insert and the failure logged after it run the log.OnError chain (a
+	// reconnect warning, a Telegram post), and another goroutine's DoError never waits on that.
 	insertCtx, cancelInsert := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelInsert()
 	_, returningValues, err := ModuleAuditLog.ErrorLog.Insert(insertCtx, &log.Log, utils.JSON{
@@ -113,7 +117,34 @@ var ModuleAuditLog DxmAudit
 // doErrorActive holds the goroutines inside DoError.
 var doErrorActive sync.Map
 
-var doErrorMutex sync.Mutex
+// errorLogSetup guards the error_log table's first use: dxlib looks its database up and connects to it on first use
+// without a lock of its own. errorLogReady is set once that has succeeded.
+var (
+	errorLogSetup sync.Mutex
+	errorLogReady atomic.Bool
+)
+
+// errorLogSetUp looks the error_log database up and connects to it, once. Connect logs at Info level only, so no
+// warning handler (a Telegram post) runs while errorLogSetup is held. A goroutine that finds another connecting
+// does not wait: its error is not stored in error_log, and it still reaches the other handlers of log.OnError.
+func errorLogSetUp() error {
+	if errorLogReady.Load() {
+		return nil
+	}
+	if !errorLogSetup.TryLock() {
+		return fmt.Errorf("AUDIT_LOG_ERROR_LOG_CONNECTING: another goroutine is connecting to the error_log database %q; this error is not stored there", ModuleAuditLog.ErrorLog.DatabaseNameId)
+	}
+	err := ModuleAuditLog.ErrorLog.EnsureDatabase()
+	if err == nil {
+		errorLogReady.Store(true)
+	}
+	errorLogSetup.Unlock()
+	if err != nil {
+		// Logged after the unlock: it runs the other handlers of log.OnError; DoError returns at once for it
+		log.Log.Errorf(err, "AUDIT_LOG_INSERT_ERROR_LOG_FAILED: cannot connect to the error_log database %q", ModuleAuditLog.ErrorLog.DatabaseNameId)
+	}
+	return err
+}
 
 // goroutineID returns the id of the calling goroutine, read from the first line of its stack ("goroutine 42 [").
 func goroutineID() uint64 {

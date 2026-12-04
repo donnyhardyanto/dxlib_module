@@ -66,10 +66,20 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
   file. In the test, 8 goroutines logging 25 errors each reached the handler chain 9 to 25 times out of 200.
 - **Fixed**: 2026-12-03. `log.OnError` is never written. A call of `DoError` made from inside `DoError` on the same
   goroutine (the insert's own logging, and the insert failure it logs) returns at once; the goroutines inside it
-  are kept in a `sync.Map` by goroutine id. Inserts still run one at a time, as dxlib's table and database set
-  themselves up on first use without a lock. The insert failure now reaches the other handlers of the chain
+  are kept in a `sync.Map` by goroutine id. The insert failure now reaches the other handlers of the chain
   (Telegram, log file); before, it reached only the console. Test: `TestDoErrorLeavesTheGlobalHandlerAlone`
   (`go test -race`: data race on `log.OnError` and 9 to 25 of 200 errors handled before the fix).
+- **Fixed further**: 2026-12-04, in review. The first fix ran every insert under one process-wide mutex, and that
+  mutex was still held while the insert's own reconnect warnings and the insert failure ran the handler chain:
+  with error_log unreachable and `log.SetTelegramBot` set, every goroutine that logged a warning waited behind
+  another goroutine's Telegram posts (`http.DefaultClient`, no timeout). Now only the first lookup and connection
+  of the error_log database is guarded (dxlib does it without a lock of its own; `Connect` logs at Info level
+  only, which no Telegram handler sends), and the insert and its failure run with no lock held. A goroutine that
+  finds another one connecting does not wait: its error is not stored in error_log and `DoError` returns
+  `AUDIT_LOG_ERROR_LOG_CONNECTING` (the error still reaches the other handlers). Once connected, a lost
+  connection is re-established by dxlib's `Insert` itself, without a lock: dxlib's reconnect race, reported
+  separately. Test: `TestDoErrorDoesNotWaitOnAnotherGoroutinesHandlers` (the second `DoError` waited 5 s on the
+  first goroutine's blocked handler before this change).
 
 ## BUG-024: the reset tool without Config.Framework panicked on a missing or malformed setting
 
