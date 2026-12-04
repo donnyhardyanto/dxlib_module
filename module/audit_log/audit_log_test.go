@@ -9,7 +9,8 @@ import (
 
 // The stored message must be text PostgreSQL takes: valid UTF-8, no NUL byte, within the column's 16000 bytes.
 func TestErrorLogMessageIsStorableText(t *testing.T) {
-	long := strings.Repeat("a", 15999) + "é" + strings.Repeat("b", 100)
+	// The cut falls at byte 15997 (16000 less the 3 bytes of "..."), inside the é at bytes 15996-15997.
+	long := strings.Repeat("a", 15996) + "é" + strings.Repeat("b", 100)
 	for name, c := range map[string]struct {
 		errPrev error
 		text    string
@@ -33,7 +34,7 @@ func TestErrorLogMessageIsStorableText(t *testing.T) {
 	if got := errorLogMessage(errors.New("cause"), "text"); got != "cause\ntext" {
 		t.Errorf("short message changed: %q", got)
 	}
-	if got := errorLogMessage(nil, long); !strings.HasSuffix(got, "...") || !strings.HasPrefix(got, strings.Repeat("a", 100)) {
-		t.Errorf("a cut message does not end in ...: %q", got[len(got)-8:])
+	if got, want := errorLogMessage(nil, long), strings.Repeat("a", 15996)+"..."; got != want {
+		t.Errorf("a cut message is %d bytes ending %q, want the 15996 bytes before the é and ...", len(got), got[max(0, len(got)-8):])
 	}
 }
