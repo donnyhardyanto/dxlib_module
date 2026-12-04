@@ -135,6 +135,12 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
   are split as psql splits them: a semicolon inside such a body does not end the statement. Test:
   `TestTransactionControlReadsPastQuotes` (`SELECT 1; END;`, `END TRANSACTION;`, `end work`, and an extra `END`
   after a `BEGIN ATOMIC` body were all passed before the fix).
+- **Fixed further**: 2026-12-04, from the review. A reserved word used as a column name after `AS` or a dot
+  (`SELECT 1 AS case; COMMIT;`, `SELECT t.case FROM t; COMMIT;`) opened a CASE that never closed, so every later
+  statement went unchecked. Such a word now opens and closes nothing, and a `CASE` or `BEGIN ATOMIC` still open at
+  the end of the file is refused by name, since the statements after it could not be checked. Tests:
+  `TestTransactionControlReadsPastQuotes` (the `AS case`, `t.case` and never-closed cases failed before),
+  `TestLoadRefusesAnUnclosedBody`, and `TestLoadExampleMigrations` (the example tool's migrations load).
 
 ## BUG-021: the lockout status of a locked account reported 0 failed attempts
 

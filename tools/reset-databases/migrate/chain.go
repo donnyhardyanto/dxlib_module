@@ -72,7 +72,9 @@ func Load(fsys fs.FS) ([]Migration, error) {
 		if strings.TrimSpace(string(data)) == "" {
 			return nil, fmt.Errorf("migrate: %s is empty", e.Name())
 		}
-		if word := transactionControl(string(data)); word != "" {
+		if word := transactionControl(string(data)); word == unclosedBody {
+			return nil, fmt.Errorf("migrate: %s holds %s, so the statements after it cannot be checked for a transaction start or end; close it", e.Name(), word)
+		} else if word != "" {
 			return nil, fmt.Errorf("migrate: %s holds %s; each migration runs inside the tool's transaction and must not end or start one", e.Name(), word)
 		}
 		if byID[m[1]] == nil {
@@ -110,13 +112,15 @@ func Load(fsys fs.FS) ([]Migration, error) {
 //
 // A statement ends at a semicolon outside a CASE expression or a SQL-standard routine body (BEGIN ATOMIC ... END),
 // as psql splits them: the semicolons inside such a body do not end the CREATE statement, and its closing END is
-// not the END that commits.
+// not the END that commits. A word after AS or a dot is a column name, never a CASE or an END. A CASE or BEGIN
+// ATOMIC still open at the end of the input returns unclosedBody, since nothing after it was checked.
 func transactionControl(s string) string {
 	var words []string
-	// n counts the words of the statement, depth the CASE expressions and BEGIN ATOMIC bodies open in it.
-	n, depth, beginSeen := 0, 0, false
+	// n counts the words of the statement, depth the CASE expressions and BEGIN ATOMIC bodies open in it, prev is
+	// the word before.
+	n, depth, beginSeen, prev := 0, 0, false, ""
 	check := func() string {
-		defer func() { words, n, depth, beginSeen = nil, 0, 0, false }()
+		defer func() { words, n, depth, beginSeen, prev = nil, 0, 0, false, "" }()
 		if len(words) == 0 {
 			return ""
 		}
@@ -145,13 +149,13 @@ func transactionControl(s string) string {
 		case strings.HasPrefix(rest, "--"):
 			i += until(rest, "\n", 2)
 		case strings.HasPrefix(rest, "/*"):
-			depth, j := 1, 2
-			for j < len(rest) && depth > 0 {
+			commentDepth, j := 1, 2
+			for j < len(rest) && commentDepth > 0 {
 				switch {
 				case strings.HasPrefix(rest[j:], "/*"):
-					depth, j = depth+1, j+2
+					commentDepth, j = commentDepth+1, j+2
 				case strings.HasPrefix(rest[j:], "*/"):
-					depth, j = depth-1, j+2
+					commentDepth, j = commentDepth-1, j+2
 				default:
 					j++
 				}
@@ -187,7 +191,9 @@ func transactionControl(s string) string {
 				words = append(words, w)
 			}
 			n++
+			label := prev == "AS" || afterDot(s, i)
 			switch {
+			case label:
 			case beginSeen && w == "ATOMIC":
 				depth++
 			case w == "CASE" && n > 1:
@@ -196,13 +202,25 @@ func transactionControl(s string) string {
 				depth--
 			}
 			// A BEGIN that is not the statement's first word opens a body only as BEGIN ATOMIC.
-			beginSeen = w == "BEGIN" && n > 1
+			beginSeen = w == "BEGIN" && n > 1 && !label
+			prev = w
 			i += j
 		default:
 			i++
 		}
 	}
+	if depth > 0 {
+		return unclosedBody
+	}
 	return check()
+}
+
+// afterDot says whether the word at s[i] follows a dot, spaces aside: a qualified name such as t.case.
+func afterDot(s string, i int) bool {
+	for i > 0 && (s[i-1] == ' ' || s[i-1] == '\t' || s[i-1] == '\n' || s[i-1] == '\r') {
+		i--
+	}
+	return i > 0 && s[i-1] == '.'
 }
 
 // unclosedBody is what transactionControl returns for a CASE or BEGIN ATOMIC that is never closed: every
