@@ -6,7 +6,7 @@ import (
 	"github.com/donnyhardyanto/dxlib/api"
 	dxlibModule "github.com/donnyhardyanto/dxlib/module"
 	"github.com/donnyhardyanto/dxlib/tables"
-	"github.com/donnyhardyanto/dxlib_module/v2/module/user_management"
+	"github.com/donnyhardyanto/dxlib_module/v2/module/rowfields"
 )
 
 type DxmWebapp struct {
@@ -66,6 +66,19 @@ func requiredInt64(aepr *api.DXAPIEndPointRequest, k string) (int64, error) {
 	return v, nil
 }
 
+// requiredJSON reads an object parameter the handler cannot do without; a missing or null one is answered 400
+// naming it, never written as a nil map (BUG-027).
+func requiredJSON(aepr *api.DXAPIEndPointRequest, k string) (map[string]any, error) {
+	isExist, v, err := aepr.GetParameterValueAsJSON(k)
+	if err != nil {
+		return nil, err
+	}
+	if !isExist || v == nil {
+		return nil, aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "", "REQUEST_FIELD_VALUE_IS_NOT_EXIST:%s", k)
+	}
+	return v, nil
+}
+
 func (w *DxmWebapp) AppCreate(aepr *api.DXAPIEndPointRequest) (err error) {
 	nameId, err := requiredString(aepr, "nameid")
 	if err != nil {
@@ -86,11 +99,11 @@ func (w *DxmWebapp) AppRead(aepr *api.DXAPIEndPointRequest) (err error) {
 // is_deleted, created_*, last_modified_*, deleted_*), whatever the endpoint
 // declares for new (BUG-028). The table's RequestEdit writes new as it comes.
 func editWithoutBuiltInFields(aepr *api.DXAPIEndPointRequest, t *tables.DXTable, handlerName string) error {
-	_, id, err := aepr.GetParameterValueAsInt64(t.FieldNameForRowId)
+	id, err := requiredInt64(aepr, t.FieldNameForRowId)
 	if err != nil {
 		return err
 	}
-	_, newKeyValues, err := aepr.GetParameterValueAsJSON("new")
+	newKeyValues, err := requiredJSON(aepr, "new")
 	if err != nil {
 		return err
 	}
@@ -99,7 +112,7 @@ func editWithoutBuiltInFields(aepr *api.DXAPIEndPointRequest, t *tables.DXTable,
 			delete(newKeyValues, k)
 		}
 	}
-	if dropped := user_management.DropBuiltInRowFields(newKeyValues); len(dropped) > 0 {
+	if dropped := rowfields.Drop(newKeyValues); len(dropped) > 0 {
 		aepr.Log.Warnf("%s: ignored the built-in fields %v sent in new", handlerName, dropped)
 	}
 	return t.DoUpdate(aepr, id, newKeyValues)

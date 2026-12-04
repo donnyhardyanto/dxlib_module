@@ -16,6 +16,22 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
   match the code, the fresh-setup commands set `<PREFIX>_RESET_DELETE_AND_CREATE_DB=true`, and the DDL-only task
   says it is not supported. Documentation only; no test.
 
+## BUG-031: the built-in field filter let IS_DELETED, UID and other upper- or mixed-case names through
+
+- **Reported**: 2026-12-04, by the review of BUG-028.
+- **Cause**: `user_management.IsBuiltInRowField`, which `DropBuiltInRowFields` and so the user, organization,
+  profile (BUG-017) and webapp (BUG-028) edits use, compared the exact lower-case names. dxlib accepts any
+  `[a-zA-Z_][a-zA-Z0-9_]*` key in `new` and writes it unquoted on PostgreSQL, which folds it to lower case;
+  MariaDB and SQL Server ignore the case of column names. So `new = {"IS_DELETED": true, "UID": "x",
+  "Created_At": ...}` passed the filter and soft-deleted, re-keyed or re-dated the row.
+- **Fixed**: 2026-12-04. The names are compared in lower case. The filter moves to a new leaf package,
+  `module/rowfields` (`IsBuiltIn`, `Drop`), which imports only the standard library; `user_management` keeps
+  `IsBuiltInRowField` and `DropBuiltInRowFields` as wrappers, and `module/webapp` imports `rowfields`, so it no
+  longer links `user_management`'s dependencies (`go list -deps ./module/webapp`: 963 packages before, 599 after).
+  Tests: `user_management` `TestDropBuiltInRowFields` and `webapp` `TestEditIgnoresBuiltInFields` (PostgreSQL),
+  both with upper- and mixed-case keys, which failed before the fix (the UPDATE set `UID`, `IS_DELETED` and
+  `Created_At`); `rowfields` `TestIsBuiltInIgnoresCase` and `TestDrop`.
+
 ## BUG-029: on MariaDB a RESET_PER_MONTH form number counter never started again in a new month
 
 - **Reported**: 2026-12-03, by the line-by-line audit of module/form_number_management.
@@ -36,7 +52,8 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
   whole row back, set `uid`, `is_deleted`, `created_at`, `created_by_*` and `last_modified_by_*` as sent: a row could
   be soft-deleted, re-keyed or re-attributed through an edit. The same shape as BUG-017 in the user, organization
   and profile edits.
-- **Fixed**: 2026-12-03. Both edits drop those fields (`user_management.DropBuiltInRowFields`) before the write and
+- **Fixed**: 2026-12-03. Both edits drop those fields (`user_management.DropBuiltInRowFields`, since BUG-031
+  `rowfields.Drop`, in any letter case) before the write and
   log the names dropped as a warning. Test: `TestEditIgnoresBuiltInFields` (PostgreSQL, `tools/test-postgres.sh`,
   which now runs `module/webapp`; before the fix the UPDATE set `uid`, `is_deleted` and the `created_*` and
   `last_modified_by_*` columns from the request).
@@ -53,6 +70,10 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
   `REQUEST_FIELD_VALUE_IS_NOT_EXIST:<name>`, one of the wrong type 400 naming it. Tests:
   `module/webapp` and `module/external_system` `TestCreateWithoutParametersIsABadRequest` (both panicked before
   the fix).
+- **Fixed further**: 2026-12-04, from the review. The webapp edit helper added for BUG-028 read `new` and the row
+  id the same unchecked way: an edit without `new` reached `DXTable.DoUpdate` as a nil map, which panicked when
+  dxlib wrote the audit fields into it. Both are now required and answered 400 `REQUEST_FIELD_VALUE_IS_NOT_EXIST:
+  <name>` when missing or null. Test: `TestEditWithoutNewIsABadRequest` (failed before).
 
 ## BUG-026: an image update that failed after its checks had already overwritten the stored source
 
