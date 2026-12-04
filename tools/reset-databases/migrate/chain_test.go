@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -97,10 +98,40 @@ func TestTransactionControlReadsPastQuotes(t *testing.T) {
 		"select 1;\nend work;": "END",
 		"CREATE FUNCTION h() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END; END;": "END",
 		"SELECT CASE WHEN true THEN 1 END; COMMIT;":                                     "COMMIT",
+		// A reserved word after AS or a dot is a column name, not a CASE or an END.
+		"SELECT 1 AS case; COMMIT;":                          "COMMIT",
+		"SELECT t.case FROM t; COMMIT;":                      "COMMIT",
+		"SELECT CASE WHEN true THEN 1 END AS end; END;":      "END",
+		"SELECT t.end, CASE WHEN true THEN 1 END; ROLLBACK;": "ROLLBACK",
+		// A CASE or BEGIN ATOMIC never closed leaves the rest unchecked: refused by name.
+		"SELECT CASE WHEN true THEN 1; COMMIT;":                               unclosedBody,
+		"CREATE FUNCTION h() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1;": unclosedBody,
 	} {
 		if w := transactionControl(s); w != want {
 			t.Errorf("%q: found %q, want %q", s, w, want)
 		}
+	}
+}
+
+// TestLoadExampleMigrations loads the example tool's migrations, so the scanner is checked on the SQL a new
+// project starts from.
+func TestLoadExampleMigrations(t *testing.T) {
+	chain, err := Load(os.DirFS("../internal/example/migrations"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chain) == 0 {
+		t.Fatal("no example migration loaded")
+	}
+}
+
+func TestLoadRefusesAnUnclosedBody(t *testing.T) {
+	_, err := Load(fstest.MapFS{
+		"0001_x.up.sql":   file("SELECT CASE WHEN true THEN 1; COMMIT;"),
+		"0001_x.down.sql": file("-- loses-data: no\nSELECT 1;"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "never closed") {
+		t.Fatalf("got %v, want a refusal naming the CASE or BEGIN ATOMIC never closed", err)
 	}
 }
 

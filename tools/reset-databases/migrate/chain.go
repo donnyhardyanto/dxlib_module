@@ -205,6 +205,10 @@ func transactionControl(s string) string {
 	return check()
 }
 
+// unclosedBody is what transactionControl returns for a CASE or BEGIN ATOMIC that is never closed: every
+// statement after it would go unchecked.
+const unclosedBody = "a CASE or BEGIN ATOMIC that is never closed"
+
 var dollarTag = regexp.MustCompile(`^\$([A-Za-z_][A-Za-z0-9_]*)?\$`)
 
 func isWord(c byte) bool {
