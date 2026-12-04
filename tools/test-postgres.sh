@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Runs the tests that need a real PostgreSQL (the DBStores of module/passkey, module/password, the password, organization and user rows of module/user_management, the profile edit of module/self, the edits of module/webapp, module/user_photo and module/device, module/auth_audit/pgsink, and the reset framework in tools/reset-databases) against a throwaway PostgreSQL container.
 #
 #   tools/test-postgres.sh [go test flags...]      e.g. tools/test-postgres.sh -v -run Postgres
