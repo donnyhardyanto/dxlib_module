@@ -42,7 +42,7 @@ This tool manages the following databases:
 make app={{.ProjectName}} build-tool
 
 # Run with database DROP and auto-confirmation
-{{.EnvVarPrefix}}_IS_DEV=true {{.EnvVarPrefix}}_RESET_BYPASS_CONFIRMATION=1 ./{{.ProjectName}}
+{{.EnvVarPrefix}}_IS_DEV=true {{.EnvVarPrefix}}_RESET_DELETE_AND_CREATE_DB=true {{.EnvVarPrefix}}_RESET_BYPASS_CONFIRMATION=1 ./{{.ProjectName}}
 
 # Run with confirmation prompts
 {{.EnvVarPrefix}}_IS_DEV=true {{.EnvVarPrefix}}_RESET_BYPASS_CONFIRMATION=0 ./{{.ProjectName}}
@@ -95,7 +95,7 @@ go build -o {{.ProjectName}}
 
 ### Scenario 1: Fresh Development Setup
 ```bash
-{{.EnvVarPrefix}}_IS_DEV=true {{.EnvVarPrefix}}_RESET_BYPASS_CONFIRMATION=1 ./{{.ProjectName}}
+{{.EnvVarPrefix}}_IS_DEV=true {{.EnvVarPrefix}}_RESET_DELETE_AND_CREATE_DB=true {{.EnvVarPrefix}}_RESET_BYPASS_CONFIRMATION=1 ./{{.ProjectName}}
 ```
 - Drops all databases
 - Creates fresh databases

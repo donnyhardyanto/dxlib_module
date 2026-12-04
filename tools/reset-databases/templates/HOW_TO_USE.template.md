@@ -101,9 +101,12 @@ This tool operates in two distinct modes based on the `{{.EnvVarPrefix}}_IS_DEV`
 **Command:**
 ```bash
 {{.EnvVarPrefix}}_IS_DEV=true \
+{{.EnvVarPrefix}}_RESET_DELETE_AND_CREATE_DB=true \
 {{.EnvVarPrefix}}_RESET_BYPASS_CONFIRMATION=1 \
 ./{{.ProjectName}}
 ```
+
+Without `{{.EnvVarPrefix}}_RESET_DELETE_AND_CREATE_DB=true` (it is off by default) the databases are not dropped.
 
 **What happens:**
 1. Drops all databases ({{range $index, $db := .Databases}}{{if $index}}, {{end}}{{$db.NameId}}{{end}})
@@ -194,25 +197,13 @@ Input the input confirmation key 2 to confirm:
 
 ### Task 5: Generate DDL Files Only
 
-**Goal:** Export DDL for documentation without running reset
+Not supported. The DDL files below are written during a run, and the same run executes the DDL scripts and the
+seed against the databases; there is no option that only writes the files.
 
-**Command:**
-```bash
-{{.EnvVarPrefix}}_IS_DEV=true \
-{{.EnvVarPrefix}}_RESET_DELETE_AND_CREATE_DB=false \
-{{.EnvVarPrefix}}_RESET_BYPASS_CONFIRMATION=1 \
-./{{.ProjectName}}
-```
-
-**Output files:**
+**Output files of a run:**
 {{range .Databases}}
 - `{{.DDLOutputFileName}}`
 {{end}}
-
-**When to use:**
-- Documentation
-- Schema review
-- Version control commits
 
 ## Safety Features
 
@@ -387,61 +378,10 @@ export VAULT_PATH=$CI_VAULT_PATH
 echo "✅ Database reset complete"
 ```
 
-### Container (Podman)
+### Never deployed
 
-Containers are built and run with Podman, not Docker.
-
-```dockerfile
-# Containerfile.reset
-FROM golang:1.27.3-alpine AS builder
-WORKDIR /app
-COPY . .
-RUN go build -o {{.ProjectName}} ./src/cmd/{{.ProjectName}}
-
-FROM alpine:latest
-COPY --from=builder /app/{{.ProjectName}} /usr/local/bin/
-ENTRYPOINT ["{{.ProjectName}}"]
-```
-
-```bash
-# Build and run with Podman
-podman build -f Containerfile.reset -t {{.ProjectName}}:latest .
-podman run --rm \
-  -e {{.EnvVarPrefix}}_IS_DEV=true \
-  -e VAULT_ADDRESS=http://vault:8200 \
-  -e VAULT_TOKEN=your-token \
-  -e VAULT_PATH=kv/data/your-path \
-  {{.ProjectName}}:latest
-```
-
-### Kubernetes Job
-
-```yaml
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: {{.ProjectName}}
-spec:
-  template:
-    spec:
-      containers:
-      - name: reset
-        image: {{.ProjectName}}:latest
-        env:
-        - name: {{.EnvVarPrefix}}_IS_DEV
-          value: "false"  # Production mode
-        - name: VAULT_ADDRESS
-          valueFrom:
-            secretKeyRef:
-              name: vault-config
-              key: address
-        - name: VAULT_TOKEN
-          valueFrom:
-            secretKeyRef:
-              name: vault-config
-              key: token
-      restartPolicy: Never
-```
+The tool is for people and test runners only. Never put it in a compose file, a Podman or Kubernetes manifest,
+a container image, an OS package or a scheduled job: it can drop and recreate every database it is given.
 
 ### Environment-Specific Configuration
 
@@ -467,8 +407,8 @@ export {{.EnvVarPrefix}}_IS_DEV=false
 | Variable | Type | Dev Default | Prod Default | Description |
 |----------|------|-------------|--------------|-------------|
 | `{{.EnvVarPrefix}}_IS_DEV` | boolean | `false` | `false` | Enable development mode |
-| `{{.EnvVarPrefix}}_RESET_DELETE_AND_CREATE_DB` | boolean | `true` | `false` (blocked) | Drop and recreate databases |
-| `{{.EnvVarPrefix}}_RESET_BYPASS_CONFIRMATION` | int | `1` | `0` (blocked) | Skip confirmation prompts |
+| `{{.EnvVarPrefix}}_RESET_DELETE_AND_CREATE_DB` | boolean | `false` | `false` (blocked) | Drop and recreate databases |
+| `{{.EnvVarPrefix}}_RESET_BYPASS_CONFIRMATION` | boolean | `false` | `false` (blocked) | Skip confirmation prompts |
 
 ### Vault Variables
 

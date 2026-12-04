@@ -2,6 +2,20 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-032: the reset tool's HOW_TO_USE template told projects to deploy it and gave wrong defaults
+
+- **Reported**: 2026-12-04, by the line-by-line audit of tools/reset-databases (review round 2).
+- **Cause**: `templates/HOW_TO_USE.template.md`, from which a project generates its tool's guide, showed a
+  Containerfile, a `podman run` and a Kubernetes Job that runs the tool, against the package's rule that the tool
+  is never deployed. Its variable table gave `true` and `1` as the development defaults of
+  `<PREFIX>_RESET_DELETE_AND_CREATE_DB` and `<PREFIX>_RESET_BYPASS_CONFIRMATION`, where the code (`reset.go`,
+  `run_no_vault.go`) defaults both to false. Its "fresh setup" command, and the same command in
+  `templates/README.template.md`, left out `<PREFIX>_RESET_DELETE_AND_CREATE_DB=true`, so it did not drop the
+  databases it said it dropped, and its "Generate DDL Files Only" task ran a whole reset.
+- **Fixed**: 2026-12-04. The container and Kubernetes sections are replaced by the never-deployed rule, the defaults
+  match the code, the fresh-setup commands set `<PREFIX>_RESET_DELETE_AND_CREATE_DB=true`, and the DDL-only task
+  says it is not supported. Documentation only; no test.
+
 ## BUG-029: on MariaDB a RESET_PER_MONTH form number counter never started again in a new month
 
 - **Reported**: 2026-12-03, by the line-by-line audit of module/form_number_management.
