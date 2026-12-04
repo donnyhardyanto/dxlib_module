@@ -23,7 +23,8 @@ import (
 )
 
 // AppEdit and PageEdit write the fields a request sends in new, never the columns the library sets itself: a
-// request that sends is_deleted, uid, created_* or last_modified_by_* leaves them as they were (BUG-028).
+// request that sends is_deleted, uid, created_* or last_modified_by_* leaves them as they were (BUG-028), in
+// any case of the name: PostgreSQL folds the unquoted IS_DELETED that dxlib writes to is_deleted (BUG-031).
 func TestEditIgnoresBuiltInFields(t *testing.T) {
 	addr := os.Getenv("DXLIB_MODULE_TEST_POSTGRES")
 	if addr == "" {
@@ -97,30 +98,40 @@ func TestEditIgnoresBuiltInFields(t *testing.T) {
 			aepr.ParameterValues["id"] = &api.DXAPIEndPointRequestParameterValue{Owner: aepr, Value: int64(7)}
 			aepr.ParameterValues["new"] = &api.DXAPIEndPointRequestParameterValue{Owner: aepr, Value: utils.JSON{
 				"nameid":                       "renamed",
-				"uid":                          "forged-uid",
-				"is_deleted":                   true,
-				"created_at":                   "2000-01-01T00:00:00Z",
+				"UID":                          "forged-uid",
+				"IS_DELETED":                   true,
+				"Created_At":                   "2000-01-01T00:00:00Z",
 				"created_by_user_nameid":       "forged-creator",
 				"last_modified_by_user_id":     "forged-id",
-				"last_modified_by_user_nameid": "forged-modifier",
+				"Last_Modified_By_User_Nameid": "forged-modifier",
 			}}
 			if err := c.handler(aepr); err != nil {
 				t.Fatalf("edit failed: %v (status %d) %s", err, rec.Code, rec.Body.String())
 			}
-			var nameid, uid, createdBy string
+			var nameid, uid, createdBy, createdAt string
 			var isDeleted bool
-			var lastModifiedBy *string
-			if err := d.Connection.QueryRow(`SELECT nameid, uid, is_deleted, created_by_user_nameid, last_modified_by_user_nameid FROM `+schema+`.`+c.table+` WHERE id = 7`).
-				Scan(&nameid, &uid, &isDeleted, &createdBy, &lastModifiedBy); err != nil {
+			var lastModifiedBy, lastModifiedById *string
+			if err := d.Connection.QueryRow(`SELECT nameid, uid, is_deleted, created_by_user_nameid, last_modified_by_user_nameid,
+				to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD'), last_modified_by_user_id FROM `+schema+`.`+c.table+` WHERE id = 7`).
+				Scan(&nameid, &uid, &isDeleted, &createdBy, &lastModifiedBy, &createdAt, &lastModifiedById); err != nil {
 				t.Fatal(err)
 			}
 			if nameid != "renamed" {
 				t.Errorf("nameid %q, the allowed field was not written", nameid)
 			}
-			if uid != "uid-7" || isDeleted || createdBy != "creator" || (lastModifiedBy != nil && *lastModifiedBy == "forged-modifier") {
-				t.Errorf("built-in fields written from the request: uid %q, is_deleted %v, created_by %q, last_modified_by %v",
-					uid, isDeleted, createdBy, lastModifiedBy)
+			forged := func(p *string, v string) bool { return p != nil && *p == v }
+			if uid != "uid-7" || isDeleted || createdBy != "creator" || createdAt != "2026-01-01" ||
+				forged(lastModifiedBy, "forged-modifier") || forged(lastModifiedById, "forged-id") {
+				t.Errorf("built-in fields written from the request: uid %q, is_deleted %v, created_by %q, created_at %s, last_modified_by %v, last_modified_by_user_id %v",
+					uid, isDeleted, createdBy, createdAt, deref(lastModifiedBy), deref(lastModifiedById))
 			}
 		})
 	}
+}
+
+func deref(p *string) string {
+	if p == nil {
+		return "NULL"
+	}
+	return *p
 }
