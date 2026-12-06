@@ -16,8 +16,6 @@ import (
 	"github.com/donnyhardyanto/dxlib/api"
 	"github.com/donnyhardyanto/dxlib/log"
 	"github.com/donnyhardyanto/dxlib/object_storage"
-	"github.com/minio/minio-go/v7"
-	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
 // fakeS3 answers the calls UploadStream makes (bucket exists, put object) and
@@ -54,9 +52,8 @@ func newFakeStorage(t *testing.T, nameIds ...string) *fakeS3 {
 	fake := &fakeS3{}
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
-	client, err := minio.New(strings.TrimPrefix(srv.URL, "http://"), &minio.Options{
-		Creds:  credentials.NewStaticV4("key", "secret", ""),
-		Region: "us-east-1",
+	client, err := object_storage.NewS3Client(strings.TrimPrefix(srv.URL, "http://"), object_storage.S3ClientOptions{
+		AccessKey: "key", SecretKey: "secret", Region: "us-east-1",
 	})
 	if err != nil {
 		t.Fatal(err)

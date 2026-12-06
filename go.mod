@@ -5,7 +5,7 @@ go 1.27.3
 require (
 	firebase.google.com/go/v4 v4.23.0
 	github.com/HugoSmits86/nativewebp v1.3.0
-	github.com/donnyhardyanto/dxlib v1.136.1-0.20261204151607-cb41dda0911d
+	github.com/donnyhardyanto/dxlib v1.138.0
 	github.com/fxamacker/cbor/v2 v2.10.0
 	github.com/go-redis/redis/v8 v8.11.5
 	github.com/go-webauthn/webauthn v0.18.2
