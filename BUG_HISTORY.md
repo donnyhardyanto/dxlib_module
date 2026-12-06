@@ -4,7 +4,7 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
 
 ## BUG-014: the endpoint rate limit keyed on a client-sent X-Forwarded-For, so a client could step around it
 
-- **Reported**: 2026-12-03, by the line-by-line audit of module/self; the owner chose the fix on 2026-12-06.
+- **Reported**: 2026-12-03, by the line-by-line audit of module/self.
 - **Cause**: `module/self/self.go` `MiddlewareRequestRateLimitCheck` used the whole `X-Forwarded-For` header as the
   rate-limit key whenever the request had one, and `aepr.Request.RemoteAddr` only otherwise. The header comes from
   the client (on E2EE endpoints from the decrypted payload's header), so a client that sent a new value on every
