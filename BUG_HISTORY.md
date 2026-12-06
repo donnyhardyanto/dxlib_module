@@ -2,6 +2,30 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-014: the endpoint rate limit keyed on a client-sent X-Forwarded-For, so a client could step around it
+
+- **Reported**: 2026-12-03, by the line-by-line audit of module/self; the owner chose the fix on 2026-12-06.
+- **Cause**: `module/self/self.go` `MiddlewareRequestRateLimitCheck` used the whole `X-Forwarded-For` header as the
+  rate-limit key whenever the request had one, and `aepr.Request.RemoteAddr` only otherwise. The header comes from
+  the client (on E2EE endpoints from the decrypted payload's header), so a client that sent a new value on every
+  request got a new bucket every time and the limit of each rate-limited endpoint (login, pre-login, captcha)
+  never applied: password guessing was not slowed by it. Behind a proxy that appends to the header, the key was the
+  whole list, which the client's own first entry still changed. Without the header the key was `RemoteAddr` with
+  its port, so a new TCP connection also got a new bucket.
+- **Fixed**: 2026-12-06. The key is chosen by one function, `rateLimitClientKey` (`module/self/rate_limit_key.go`):
+  the TCP peer's address without its port. `X-Forwarded-For` is read from the transport header only (never from the
+  payload's header), and only when the TCP peer is in the new setting `system.rate_limit.trusted_proxies` (IP
+  addresses and CIDR ranges; empty by default); the key is then the right-most address of the header that is not a
+  trusted proxy. When the header is present but not used (empty list, untrusted peer, every entry trusted, an entry
+  that is not an address), a warning naming the setting and what to do is logged, at most once per peer address
+  and hour. An invalid entry in the setting refuses the request with 500 `RATE_LIMIT_TRUSTED_PROXIES_INVALID`
+  naming the entry. A deployment behind a reverse proxy must set the list, or all its users share one bucket.
+  Tests: `TestRateLimitIgnoresForwardedForFromAnUntrustedPeer` and
+  `TestRateLimitBehindATrustedProxyIgnoresAForgedFirstEntry` (Valkey, `tools/test-valkey.sh`), which failed before
+  the fix (request 4 of a limit of 3 passed); `TestRateLimitClientKey` (the table), `TestParseRateLimitTrustedProxies`,
+  `TestRateLimitTrustedProxiesFromConfiguration`, `TestRateLimitInvalidTrustedProxiesRefusesTheRequest`,
+  `TestRateLimitWarningThrottle`, `TestRateLimitWarningCutsAndQuotesTheHeader`.
+
 ## BUG-032: the reset tool's HOW_TO_USE template told projects to deploy it and gave wrong defaults
 
 - **Reported**: 2026-12-04, by the line-by-line audit of tools/reset-databases (review round 2).

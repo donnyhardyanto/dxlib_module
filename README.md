@@ -43,6 +43,7 @@ goes out with the next tag. Bug numbers point to [BUG_HISTORY.md](BUG_HISTORY.md
 
 | Version | Before | Now | Who is affected | What to do |
 | --- | --- | --- | --- | --- |
+| Unreleased | `self.DxmSelf.MiddlewareRequestRateLimitCheck` keyed the endpoint rate limit (login, pre-login, captcha) on the whole `X-Forwarded-For` header when the request had one, from the transport or from the encrypted payload's header, so a client got a new bucket by sending a new value; without the header it keyed on `RemoteAddr` with its port, so each new connection got a new bucket (BUG-014). | The key is the TCP peer's address without its port. `X-Forwarded-For` is read only from the transport header and only when the TCP peer is in the new setting `system.rate_limit.trusted_proxies` (empty by default); the key is then the right-most address that is not a trusted proxy. A header that is not used gives a warning naming the setting, at most once per peer address and hour. An invalid entry in the setting refuses rate-limited requests with 500 `RATE_LIMIT_TRUSTED_PROXIES_INVALID`. Counters and blocks stored under the old keys (`ip:port` or a header value) are not read after the upgrade. | Every service that registers endpoints with a rate-limit group. A deployment behind a reverse proxy or load balancer MUST set the list, or all its users share one bucket, the proxy's address, and are refused together once it is full. | Behind a proxy: set `system.rate_limit.trusted_proxies` to the proxy's addresses before deploying, and make sure the proxy appends the client's address to `X-Forwarded-For`. Without a proxy: nothing. See "Endpoint rate limit and trusted proxies". |
 | Unreleased | The last tag, v2.1.0, required dxlib v1.135.0. `main` then took v1.136.0 and a dxlib pseudo-version between v1.136.0 and v1.137.0 (cb41dda); neither pin was tagged. | It requires dxlib v1.138.0, so a consumer of the next tag gets the changes of dxlib v1.136.0, v1.137.0 and v1.138.0 at once. v1.136.0: `websocket/client` and `api` use dxlib's `websocket/gorillaws`, not `github.com/gorilla/websocket`. v1.137.0: `db.Count` takes a bound HAVING (`nil`, not `""`); `ModelDBTable.Delete` takes the engine (`Delete(db, dbType, where)`); `db.SQLExpression` is keyed (`{Expression: ..., Arguments: ...}`) and cannot be compared with `==`; every update refuses an empty WHERE (`UPDATE without WHERE clause is not allowed`); `db.Update` on SQL Server returns the values after the update (`OUTPUT INSERTED`); rows written by an endpoint open to anyone hold `-1`/`ANONYMOUS`, not `0`/`SYSTEM`; an endpoint that declares a built-in security field (`is_deleted`, `created_at`, `last_modified_at`, `created_by_*`, `last_modified_by_*`) as a parameter outside `filter_key_values` and `order_by` stops the service at startup (`BUILT_IN_SECURITY_FIELD_DECLARED_AS_PARAMETER`); Oracle salted hash columns and Oracle `CreateDatabase` users need a data step. v1.138.0, with breaking changes of its own: `object_storage.DXObjectStorage.Client` is dxlib's `*object_storage.S3Client` (no minio-go), and the `MINIO_*` error strings, the `Minio` type value and `"minio"` are `OBJECT_STORAGE_*`, `S3` and `"s3"`; `SQLBuildWhereInClauseStrings` and `SQLBuildWhereInClauseInt64` are removed; the `databases/models` session configuration helpers return errors and take a held connection; `StateDiagramInterface` matches `*StateDiagram` (`SetState` and `Action(actionNameId, actorNameId)` return `error`, and `ActionTo` is new); encrypted columns and MariaDB view names of `databases/models` change. This module's own code and the `ImageObjectStorage` upload paths need no change. `module/user_photo` and `tools/reset-databases/files` keep their own minio-go client. | Services that also call dxlib directly: WebSocket code that passes gorilla/websocket types, direct callers of `db.Count`, `ModelDBTable.Delete`, `db.SQLExpression` and `db.Update`, code that updates a whole table on purpose, endpoints that declare a built-in security field as a parameter, reports that count `0`/`SYSTEM` as anonymous writes, Oracle users of salted hash columns or `CreateDatabase`, object storage clients, dashboards and alerts on `MINIO_*` errors or on the old object storage trace names, the removed IN-clause helpers, `databases/models`. | Follow dxlib's MIGRATION.md from the pin the service had (v2.1.0 consumers: v1.135.0) to v1.138.0, one section at a time: v1.136.0, v1.137.0 (with its Oracle data steps, and README "Next release after v1.136.0" for the other behaviour changes) and v1.138.0 (with its data steps for encrypted columns and MariaDB views). Remove any built-in security field declared as an endpoint parameter before deploying. |
 | Unreleased | The eleven announcement picture handlers of `module/general` (`AnnouncementPictureUpdate`, `...UpdateFileContentBase64[ByUid]`, `...DownloadSource[ByUid]`, `...DownloadSmall/Medium/Big[ByUid]`) read and replaced the picture of a soft-deleted announcement, and answered an absent one with `ROW_SHOULD_EXIST_BUT_NOT_FOUND` (BUG-030). | A deleted or absent announcement is answered 404 `RECORD_NOT_FOUND:<id or uid>`, as the announcement read answers it; nothing is read from or written to object storage. The stored files stay. | Services whose pages show or replace the pictures of deleted announcements (an archive view, a restore screen). | Restore the announcement first, or serve such pictures from an endpoint of the service's own. |
 | Unreleased | The built-in field filter of the user, organization, profile (BUG-017) and webapp (BUG-028) edits matched exact lower-case names, so `IS_DELETED`, `UID`, `Created_At` and the like in `new` were written (BUG-031). `module/webapp` imported `user_management` and linked its dependencies (Firebase Admin SDK, gRPC). | Those names are dropped in any letter case. The filter is the new leaf package `module/rowfields` (`IsBuiltIn`, `Drop`); `user_management.IsBuiltInRowField` and `DropBuiltInRowFields` stay as wrappers. `module/webapp` no longer imports `user_management`. | Services whose clients send upper- or mixed-case field names in `new`; services that link `module/webapp` without `user_management` get a smaller binary. | Nothing; send field names in lower case. |
@@ -108,6 +109,38 @@ line off standard output while printing: write the table to a file and print tha
   and logs the application and the cause. `FCM.ClientOptions` are added to every Firebase client the drain builds,
   for example `option.WithEndpoint(url)` to send to a test server.
 - `tools/reset-databases` reads `VAULT_PATH` with the default `kv/data/dev`.
+
+## Endpoint rate limit and trusted proxies (`module/self`)
+
+`DxmSelf.MiddlewareRequestRateLimitCheck` limits each endpoint that has a rate-limit group per client address,
+through dxlib's `endpoint_rate_limiter`. The client address is chosen by `rateLimitClientKey` in
+`module/self/rate_limit_key.go`:
+
+- It is the TCP peer's address (`http.Request.RemoteAddr`) without its port. IPv4-mapped IPv6 is written as IPv4,
+  and an IPv6 zone is dropped.
+- `X-Forwarded-For` is read only from the transport header (every line of it), never from the header inside an
+  end-to-end encrypted payload, and only when the TCP peer is a trusted proxy. The key is then the right-most
+  address of the header that is not a trusted proxy, so entries a client wrote in front of the proxy's are ignored.
+- With an empty list, from a peer that is not trusted, or when every entry is trusted or an entry is not an IP
+  address, the key is the TCP peer, and a warning (`RATE_LIMIT_FORWARDED_FOR_*`) names the setting and what to do.
+  It is logged at most once per peer address and hour, and carries at most 200 characters of the header, quoted.
+
+The setting is `trusted_proxies` in the `rate_limit` object of the `system` configuration (the one that holds
+`sessions`), `system.rate_limit.trusted_proxies` (`self.RateLimitTrustedProxiesSetting`). It is a list of IP
+addresses and CIDR ranges; one string with entries split by commas or spaces is accepted too:
+
+    "rate_limit": {
+      "trusted_proxies": ["10.0.0.5", "10.1.0.0/16", "fd00::/8"]
+    }
+
+- **The default is an empty list**: the header is never read.
+- **A deployment behind a reverse proxy or load balancer MUST set it** to the addresses the proxy connects from, or
+  every user shares one bucket, the proxy's address. List only proxies that append the client's address to
+  `X-Forwarded-For` (most do by default), and every proxy in the chain.
+- An entry that is neither an address nor a range refuses each rate-limited request with 500
+  `RATE_LIMIT_TRUSTED_PROXIES_INVALID`, naming the entry in the log, rather than dropping it.
+  `self.ParseRateLimitTrustedProxies` checks a list at start-up.
+- The setting is read on each request, so a change to the configuration data takes effect at once.
 
 ## Sessions in Valkey (`module/session`, `module/credentials`, `module/auth_audit`)
 

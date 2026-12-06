@@ -2202,13 +2202,18 @@ func (s *DxmSelf) MiddlewareRequestRateLimitCheck(aepr *api.DXAPIEndPointRequest
 	if rateLimitGroupNameId == "" {
 		return nil
 	}
-	identifier := aepr.Request.RemoteAddr
-	// You might want to use X-Forwarded-For header if behind a proxy
-	forwardedFor := utils.GetStringFromMapStringStringDefault(aepr.EffectiveRequestHeader, "X-Forwarded-For", "")
-
-	if forwardedFor != "" {
-		identifier = forwardedFor
+	// The key is the client's address (rate_limit_key.go). X-Forwarded-For is read from the transport header only,
+	// never from aepr.EffectiveRequestHeader: on an end-to-end encrypted endpoint that is the client's own payload
+	// header, which no proxy writes (BUG-014).
+	trustedProxies, err := rateLimitTrustedProxiesFromConfiguration()
+	if err != nil {
+		return aepr.WriteResponseAndNewErrorf(http.StatusInternalServerError, "", "RATE_LIMIT_TRUSTED_PROXIES_INVALID:%s", err.Error())
 	}
+	key := rateLimitClientKey(aepr.Request.RemoteAddr, aepr.Request.Header.Values("X-Forwarded-For"), trustedProxies)
+	if key.Warning != "" && rateLimitWarnings.allow(key.Peer) {
+		aepr.Log.Warn(key.Warning)
+	}
+	identifier := key.Key
 
 	limiter := endpoint_rate_limiter.Manager.EndpointRateLimiter
 
