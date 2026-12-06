@@ -2,6 +2,31 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-003: TestValkeyRefusedCredentialReconnectsOnce failed now and then with "redis: client is closed"
+
+- **Reported**: 2026-11-16, while adding the OpenBao provider. Seen in 2 of 5 runs of the whole credentials
+  package after the OpenBao and PostgreSQL tests: `redis_connection_test.go:131: call after the rotation: ping on
+  Valkey x at 127.0.0.1:26379/0: redis: client is closed`.
+- **Cause**: the test's own `CloseGrace` of 10 ms, not the library. After `CLIENT KILL`, eight calls take the old
+  client; the first one refused with `WRONGPASS` reconnects, and the old client is closed `CloseGrace` later. A
+  call that took the old client and is still running then gets `redis: client is closed`, which is not an
+  authentication error, so `RedisConnection.do` does not move it to the new client. A timeline of the order (kill,
+  reconnect, close, each call's first try with its duration) showed two such calls: one still waiting for or
+  dialing a connection (it failed after 7.3 ms, below go-redis's shortest retry back-off of 8 ms), and one in
+  go-redis's retry back-off after the killed connection's EOF (it failed after 25 ms). On the Mac, where Valkey runs
+  in a Podman machine and the dials of the old client's calls follow one another, a call on the old client ended
+  about 6 ms before the close at 10 ms; the extra load of the OpenBao and PostgreSQL containers used up that margin.
+  On the Linux runner the dials are faster and it never failed (0 of 80 runs, with and without `-race`); on the Mac
+  0 of 30 runs at 10 ms. With the grace cut to 1 ms it failed 10 of 10 runs, with and without `-race`, with the
+  reported text.
+- **Why not the library**: with go-redis v8.11.5's defaults (3 retries, back-off of 8 ms doubling, capped at
+  512 ms) a call's back-offs add up to at most about 136 ms, plus its dials; the default `CloseGrace` of 30 s is far
+  above that. Only a single call that runs longer than `CloseGrace` (such as a long blocking command) is closed
+  under it, which is how `CloseGrace` is documented to work.
+- **Fixed**: 2026-12-06. The test's grace is 1 s, with the reason beside it. The whole credentials package passes
+  50 runs in a row on the Mac, with and without `-race`. `tools/test-credentials.sh` and an OpenBao test no longer
+  name BUG-003 as an open reason.
+
 ## BUG-014: the endpoint rate limit keyed on a client-sent X-Forwarded-For, so a client could step around it
 
 - **Reported**: 2026-12-03, by the line-by-line audit of module/self.

@@ -6,7 +6,7 @@
 #   tools/test-credentials.sh [go test flags...]      e.g. tools/test-credentials.sh -v -run OpenBao
 #
 # By default it runs the OpenBao and PostgreSQL tests (a -run of your own replaces that); the package's other Valkey
-# tests run under tools/test-valkey.sh (BUG-003).
+# tests run under tools/test-valkey.sh, which also starts the TLS listener the TLS tests need.
 #
 # PODMAN overrides the container command (default: podman). The pod is removed afterwards. The OpenBao dev server
 # keeps everything in memory; the tests mount their own KV and database engines.

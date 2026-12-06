@@ -766,7 +766,7 @@ func TestOpenBaoKVRotationKeepsValkeyData(t *testing.T) {
 	p := newProvider(t, b, b.token(tokenSelfRules+`path "`+mount+`/data/valkey" { capabilities = ["read"] }`, ""),
 		map[string]OpenBaoSource{"valkey": KV(mount, "valkey")}, OpenBaoOptions{})
 	c := NewRedisConnection("sessions", addr, 0, "valkey", p)
-	t.Cleanup(func() { _ = c.Close() }) // the default CloseGrace: a 10 ms grace is BUG-003's likely cause
+	t.Cleanup(func() { _ = c.Close() }) // the default CloseGrace: one shorter than a call on the old client closes it under that call (BUG-003)
 
 	key := user + ":session"
 	if _, err := c.Command(ctx, "store", "SET", key, "open"); err != nil {

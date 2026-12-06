@@ -105,7 +105,10 @@ func TestValkeyRefusedCredentialReconnectsOnce(t *testing.T) {
 	addr, admin, user, pw := valkeyUser(t)
 	provider := NewFixed(map[string]Credential{"v": {Username: user, Password: pw, Version: "1"}})
 	c := NewRedisConnection("x", addr, 0, "v", provider)
-	c.CloseGrace, c.RetryMin = 10*time.Millisecond, 100*time.Millisecond
+	// The grace must outlast every call that took the old client before the reconnect: a call still dialing, or in
+	// go-redis's retry back-off after the killed connection's EOF (at most about 136 ms in all), fails with "redis:
+	// client is closed" once the old client is closed under it (BUG-003, seen with 10 ms on a loaded machine).
+	c.CloseGrace, c.RetryMin = time.Second, 100*time.Millisecond
 	t.Cleanup(func() { _ = c.Close() })
 	ctx := context.Background()
 	if _, err := c.Command(ctx, "ping", "PING"); err != nil {
