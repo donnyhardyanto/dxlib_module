@@ -396,7 +396,7 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
 ## BUG-009: a split report that could not be written went to the alarm channels and the audit, SQL included
 
 - **Reported**: 2026-12-03, by a review of the reset framework in `tools/reset-databases` (611352b) after
-  it was pushed; not in a tagged release (v2.2.0 is not tagged yet).
+  it was pushed; never in a tagged release (v2.2.0, the first with the framework, has the fix).
 - **Cause**: `engine.go` `refuseSplit` appended the whole report text to the refusal's detail when the file
   could not be written. The detail goes to `Framework.Alarm` and to the audit, so the migrations' SQL reached
   both.
@@ -406,7 +406,7 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
 ## BUG-008: a reset refused at the recheck still left new environment markers
 
 - **Reported**: 2026-12-03, by a review of the reset framework in `tools/reset-databases` (611352b) after
-  it was pushed; not in a tagged release (v2.2.0 is not tagged yet).
+  it was pushed; never in a tagged release (v2.2.0, the first with the framework, has the fix).
 - **Cause**: `execute.go` wrote every missing marker (database, object store, Valkey) in transactions of its
   own before the per-database reset transactions began. A reset refused afterwards (the target written to
   after the plan) or rolled back left the new markers behind.
@@ -418,7 +418,7 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
 ## BUG-007: a reset dropped the extensions installed in public without the plan saying so
 
 - **Reported**: 2026-12-03, by a review of the reset framework in `tools/reset-databases` (611352b) after
-  it was pushed; not in a tagged release (v2.2.0 is not tagged yet).
+  it was pushed; never in a tagged release (v2.2.0, the first with the framework, has the fix).
 - **Cause**: `internal/pg` `Clear` drops every user schema with `CASCADE`, `public` included, which drops the
   extensions installed there. The state the plan is made from left extension objects out, so neither the
   plan nor its fingerprint showed them.
@@ -430,7 +430,7 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
 ## BUG-006: the recheck under the locks could miss a commit made while the reset waited for them
 
 - **Reported**: 2026-12-03, by a review of the reset framework in `tools/reset-databases` (611352b) after
-  it was pushed; not in a tagged release (v2.2.0 is not tagged yet).
+  it was pushed; never in a tagged release (v2.2.0, the first with the framework, has the fix).
 - **Cause**: `execute.go` began each reset transaction as `REPEATABLE READ`. Its first statement, the catalog
   query in `pg.LockTables`, fixed the snapshot before `LOCK TABLE` waited for another session. A row that
   session committed during the wait was not seen by the recheck, which then matched the plan, and the reset
@@ -443,7 +443,7 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
 ## BUG-005: the reset framework connected in plaintext whatever the sslmode
 
 - **Reported**: 2026-12-03, by a review of the reset framework in `tools/reset-databases` (611352b) after
-  it was pushed; not in a tagged release (v2.2.0 is not tagged yet).
+  it was pushed; never in a tagged release (v2.2.0, the first with the framework, has the fix).
 - **Cause**: `framework_run.go` `openPostgres` parsed the connection options alone, so pgx planned TLS for its
   default host (a Unix socket, which has none), then set the TCP host afterwards and cleared the fallbacks.
   `sslmode=require`, `verify-full` and `prefer` all reached a remote database in plaintext.
