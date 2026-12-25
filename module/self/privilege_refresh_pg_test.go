@@ -1,0 +1,248 @@
+package self
+
+// These tests run against a real PostgreSQL, as tools/test-postgres.sh starts one:
+//
+//	DXLIB_MODULE_TEST_POSTGRES=127.0.0.1:15432 DXLIB_MODULE_TEST_POSTGRES_ADMIN_PASSWORD=... go test ./module/self
+//
+// Without the variables they are skipped. The session store is kept in memory.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/donnyhardyanto/dxlib/api"
+	"github.com/donnyhardyanto/dxlib/base"
+	"github.com/donnyhardyanto/dxlib/databases"
+	"github.com/donnyhardyanto/dxlib/redis"
+	"github.com/donnyhardyanto/dxlib/tables"
+	"github.com/donnyhardyanto/dxlib/utils"
+	"github.com/donnyhardyanto/dxlib_module/v2/module/user_management"
+	goredis "github.com/go-redis/redis/v8"
+	"github.com/google/uuid"
+)
+
+const (
+	refreshTestSessionKey = "refresh-test-session"
+	refreshTestUserId     = int64(7)
+	refreshTestVersionKey = "privilege_version:7"
+	refreshTestKept       = "REPORT.READ"
+	refreshTestRemoved    = "REPORT.DELETE"
+)
+
+// memoryStore answers the commands the sign-in check sends to the session store. Any other command panics on the
+// nil client inside.
+type memoryStore struct {
+	goredis.UniversalClient
+	values map[string]string
+}
+
+func (m *memoryStore) Get(_ context.Context, key string) *goredis.StringCmd {
+	v, ok := m.values[key]
+	if !ok {
+		return goredis.NewStringResult("", goredis.Nil)
+	}
+	return goredis.NewStringResult(v, nil)
+}
+
+func (m *memoryStore) GetEx(ctx context.Context, key string, _ time.Duration) *goredis.StringCmd {
+	return m.Get(ctx, key)
+}
+
+func (m *memoryStore) Set(_ context.Context, key string, value any, _ time.Duration) *goredis.StatusCmd {
+	if b, ok := value.([]byte); ok {
+		m.values[key] = string(b)
+	} else {
+		m.values[key] = fmt.Sprint(value)
+	}
+	return goredis.NewStatusResult("OK", nil)
+}
+
+func (m *memoryStore) SetNX(ctx context.Context, key string, value any, expiration time.Duration) *goredis.BoolCmd {
+	if _, ok := m.values[key]; ok {
+		return goredis.NewBoolResult(false, nil)
+	}
+	m.Set(ctx, key, value, expiration)
+	return goredis.NewBoolResult(true, nil)
+}
+
+func (m *memoryStore) session(t *testing.T) utils.JSON {
+	t.Helper()
+	var session utils.JSON
+	if err := json.Unmarshal([]byte(m.values[refreshTestSessionKey]), &session); err != nil {
+		t.Fatalf("stored session: %v", err)
+	}
+	return session
+}
+
+// newPrivilegeRefresh sets up a signed-in user whose session was made at privilege version 1 with the rights
+// refreshTestKept and refreshTestRemoved and the service's own field, and whose role has lost refreshTestRemoved
+// since (privilege version 2). language is an SQL literal.
+func newPrivilegeRefresh(t *testing.T, language string) (*DxmSelf, *memoryStore) {
+	t.Helper()
+	addr := os.Getenv("DXLIB_MODULE_TEST_POSTGRES")
+	if addr == "" {
+		t.Skip("DXLIB_MODULE_TEST_POSTGRES is not set; run tools/test-postgres.sh")
+	}
+	tag := strings.ReplaceAll(uuid.NewString()[:8], "-", "")
+	nameId := "self-privilege-refresh-test-" + tag
+	d := databases.Manager.NewDatabase(nameId, false, false)
+	d.DatabaseType = base.DXDatabaseTypePostgreSQL
+	d.Address = addr
+	d.UserName = "postgres"
+	d.UserPassword = os.Getenv("DXLIB_MODULE_TEST_POSTGRES_ADMIN_PASSWORD")
+	d.DatabaseName = "postgres"
+	d.ConnectionOptions = "sslmode=disable"
+	d.IsConfigured = true
+	cs, err := d.GetConnectionString()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.ConnectionString = cs
+	d.NonSensitiveConnectionString = "test"
+	if err := d.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	schema := "refresh_" + tag
+	t.Cleanup(func() { _, _ = d.Connection.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE") })
+	for _, q := range []string{
+		"CREATE SCHEMA " + schema,
+		"CREATE TABLE " + schema + ".user (id bigint, uid text, loginid text, fullname text, status text, language text, is_deleted boolean DEFAULT false)",
+		"CREATE TABLE " + schema + ".organization (id bigint, uid text, name text, status text, is_deleted boolean DEFAULT false)",
+		"CREATE TABLE " + schema + ".user_role_membership (id bigint, uid text, user_id bigint, role_id bigint, is_deleted boolean DEFAULT false)",
+		"CREATE TABLE " + schema + ".role_privilege (id bigint, uid text, role_id bigint, privilege_id bigint, privilege_nameid text, is_deleted boolean DEFAULT false)",
+		"CREATE TABLE " + schema + ".menu_item (id bigint, uid text, nameid text, item_index bigint, parent_id bigint, privilege_id bigint, is_deleted boolean DEFAULT false)",
+		"INSERT INTO " + schema + ".user VALUES (7, 'uid-7', 'someone', 'Some One', 'ACTIVE', " + language + ")",
+		"INSERT INTO " + schema + ".organization VALUES (3, 'uid-3', 'Some Organization', 'ACTIVE')",
+		"INSERT INTO " + schema + ".user_role_membership VALUES (1, 'uid-1', 7, 5)",
+		"INSERT INTO " + schema + ".role_privilege VALUES (1, 'uid-1', 5, 11, '" + refreshTestKept + "')",
+	} {
+		if _, err := d.Connection.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+
+	um := &user_management.ModuleUserManagement
+	savedStore := um.SessionRedis
+	t.Cleanup(func() { um.SessionRedis = savedStore })
+	for name, table := range map[string]**tables.DXTable{
+		"user": &um.User, "organization": &um.Organization, "user_role_membership": &um.UserRoleMembership,
+		"role_privilege": &um.RolePrivilege, "menu_item": &um.MenuItem,
+	} {
+		saved := *table
+		t.Cleanup(func() { *table = saved })
+		fullName := schema + "." + name
+		*table = tables.NewDXTableSimple(nameId, fullName, fullName, fullName, "id", "uid", "", "data", nil, nil, nil, nil, nil)
+	}
+
+	setSystemConfiguration(t, utils.JSON{"sessions": utils.JSON{"session_ttl_in_seconds": 600}})
+	store := &memoryStore{values: map[string]string{refreshTestVersionKey: "2"}}
+	um.SessionRedis = &redis.DXRedis{NameId: "session", Connection: store, Connected: true}
+	session, err := json.Marshal(utils.JSON{
+		"session_key":                   refreshTestSessionKey,
+		"user_id":                       refreshTestUserId,
+		"user":                          utils.JSON{"id": refreshTestUserId, "uid": "uid-7", "loginid": "someone", "fullname": "Some One"},
+		"organization":                  utils.JSON{"id": 3, "uid": "uid-3", "name": "Some Organization", "status": "ACTIVE"},
+		"user_organization_memberships": []any{},
+		"user_effective_privilege_ids":  utils.JSON{refreshTestKept: 11, refreshTestRemoved: 12},
+		"privilege_version":             1,
+		"service_field":                 "made at sign-in",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.values[refreshTestSessionKey] = string(session)
+
+	return &DxmSelf{
+		GlobalStoreRedis: &redis.DXRedis{NameId: "global", Connection: store, Connected: true},
+		OnCreateSessionObject: func(_ *api.DXAPIEndPointRequest, _ utils.JSON, _ utils.JSON, sessionObject utils.JSON) (utils.JSON, error) {
+			sessionObject["service_field"] = "made at the refresh"
+			return sessionObject, nil
+		},
+	}, store
+}
+
+// signedInRequest is a request with the test session to an endpoint that needs the given privileges.
+func signedInRequest(privileges ...string) (*api.DXAPIEndPointRequest, *httptest.ResponseRecorder) {
+	req := httptest.NewRequest(http.MethodPost, "/report", nil)
+	rec := httptest.NewRecorder()
+	var w http.ResponseWriter = rec
+	return &api.DXAPIEndPointRequest{
+		Context:                context.Background(),
+		Request:                req,
+		ResponseWriter:         &w,
+		EndPoint:               &api.DXAPIEndPoint{Uri: "/report", EndPointType: api.EndPointTypeHTTPJSON, Privileges: privileges},
+		ParameterValues:        map[string]*api.DXAPIEndPointRequestParameterValue{},
+		EffectiveRequestHeader: map[string]string{"Authorization": "Bearer " + refreshTestSessionKey},
+		LocalData:              utils.JSON{},
+	}, rec
+}
+
+func forEachLanguage(t *testing.T, test func(t *testing.T, language string)) {
+	for name, language := range map[string]string{"user with a language": "'en'", "user without a language": "NULL"} {
+		t.Run(name, func(t *testing.T) { test(t, language) })
+	}
+}
+
+// BUG-033: a right that was taken away is refused on the next request, with or without a language on the user row.
+func TestPrivilegeRefreshRefusesARemovedPrivilege(t *testing.T) {
+	forEachLanguage(t, func(t *testing.T, language string) {
+		s, _ := newPrivilegeRefresh(t, language)
+		for i := 1; i <= 2; i++ {
+			aepr, rec := signedInRequest(refreshTestRemoved)
+			if err := s.MiddlewareUserLoggedAndPrivilegeCheck(aepr); err == nil || rec.Code != http.StatusForbidden {
+				t.Errorf("request %d with the removed privilege: error %v, status %d, want 403", i, err, rec.Code)
+			}
+		}
+	})
+}
+
+// BUG-034: a refused request does not leave a session without the fields OnCreateSessionObject adds.
+func TestPrivilegeRefreshKeepsTheServiceFieldsAfterARefusal(t *testing.T) {
+	forEachLanguage(t, func(t *testing.T, language string) {
+		s, store := newPrivilegeRefresh(t, language)
+		aepr, _ := signedInRequest(refreshTestRemoved)
+		_ = s.MiddlewareUserLoggedAndPrivilegeCheck(aepr)
+		if got := store.session(t)["service_field"]; got == nil {
+			t.Error("the session stored after the refused request has no service_field")
+		}
+
+		aepr, rec := signedInRequest(refreshTestKept)
+		if err := s.MiddlewareUserLoggedAndPrivilegeCheck(aepr); err != nil {
+			t.Fatalf("request with the kept privilege: %v (status %d)", err, rec.Code)
+		}
+		checkRefreshedSession(t, "in the request", aepr.LocalData["session_object"].(utils.JSON))
+		checkRefreshedSession(t, "in the store", store.session(t))
+	})
+}
+
+// A refresh by an allowed request stores the new rights, the service's fields and the current version.
+func TestPrivilegeRefreshStoresTheNewSession(t *testing.T) {
+	forEachLanguage(t, func(t *testing.T, language string) {
+		s, store := newPrivilegeRefresh(t, language)
+		aepr, rec := signedInRequest(refreshTestKept)
+		if err := s.MiddlewareUserLoggedAndPrivilegeCheck(aepr); err != nil {
+			t.Fatalf("request with the kept privilege: %v (status %d)", err, rec.Code)
+		}
+		checkRefreshedSession(t, "in the store", store.session(t))
+	})
+}
+
+func checkRefreshedSession(t *testing.T, where string, session utils.JSON) {
+	t.Helper()
+	if got := session["service_field"]; got != "made at the refresh" {
+		t.Errorf("session %s: service_field %v, want the value of the refresh", where, got)
+	}
+	if got := fmt.Sprint(session["privilege_version"]); got != "2" {
+		t.Errorf("session %s: privilege_version %s, want 2", where, got)
+	}
+	if got := fmt.Sprint(session["user_effective_privilege_ids"]); got != "map["+refreshTestKept+":11]" {
+		t.Errorf("session %s: rights %s, want only %s", where, got, refreshTestKept)
+	}
+}
