@@ -1232,8 +1232,8 @@ func (s *DxmSelf) RegenerateSessionObject(aepr *api.DXAPIEndPointRequest, userId
 	}
 
 	// Extract user language preference (default to 'id' if not set)
-	userLanguage, err := utils.GetStringFromKV(user, "language")
-	if err != nil || userLanguage == "" {
+	userLanguage, languageErr := utils.GetStringFromKV(user, "language")
+	if languageErr != nil || userLanguage == "" {
 		userLanguage = "id" // Default to Indonesian
 	}
 
@@ -1263,7 +1263,7 @@ func (s *DxmSelf) RegenerateSessionObject(aepr *api.DXAPIEndPointRequest, userId
 		allowed = true
 	}
 	if !allowed {
-		return sessionObject, false, err
+		return sessionObject, false, nil
 	}
 
 	if s.OnCreateSessionObject != nil {
@@ -2135,20 +2135,26 @@ func (s *DxmSelf) MiddlewareUserLoggedAndPrivilegeCheck(aepr *api.DXAPIEndPointR
 			organization = freshOrganization
 		}
 
-		newSessionObject, _, regenerateErr := s.RegenerateSessionObject(aepr, userId, sessionKey, freshUser, organizationId, organizationUid, organization, userOrganizationMemberships)
+		newSessionObject, allowed, regenerateErr := s.RegenerateSessionObject(aepr, userId, sessionKey, freshUser, organizationId, organizationUid, organization, userOrganizationMemberships)
 		if regenerateErr == nil && newSessionObject != nil {
 			newSessionObject["privilege_version"] = currentPrivilegeVersion
-			configSystem := *configuration.Manager.Configurations["system"].Data
-			if configSystemSession, ok := configSystem["sessions"].(utils.JSON); ok {
-				if sessionKeyTTLAsInt, ok := configSystemSession["session_ttl_in_seconds"].(int); ok {
-					sessionKeyTTLAsDuration := time.Duration(sessionKeyTTLAsInt) * time.Second
-					_ = user_management.ModuleUserManagement.SessionRedis.Set(aepr.Context, sessionKey, newSessionObject, sessionKeyTTLAsDuration)
+			if allowed {
+				configSystem := *configuration.Manager.Configurations["system"].Data
+				if configSystemSession, ok := configSystem["sessions"].(utils.JSON); ok {
+					if sessionKeyTTLAsInt, ok := configSystemSession["session_ttl_in_seconds"].(int); ok {
+						sessionKeyTTLAsDuration := time.Duration(sessionKeyTTLAsInt) * time.Second
+						_ = user_management.ModuleUserManagement.SessionRedis.Set(aepr.Context, sessionKey, newSessionObject, sessionKeyTTLAsDuration)
+					}
 				}
+				aepr.Log.Infof("Privilege version stale for user %d (session=%d, current=%d), session refreshed", userId, sessionPrivilegeVersion, currentPrivilegeVersion)
+			} else {
+				// OnCreateSessionObject has not run, so this object lacks the service's fields: the checks below use its
+				// rights to refuse the request, and the stored session stays stale for the next request to refresh.
+				aepr.Log.Infof("Privilege version stale for user %d (session=%d, current=%d), the new rights do not allow %s, session not stored", userId, sessionPrivilegeVersion, currentPrivilegeVersion, aepr.EndPoint.Uri)
 			}
 			sessionObject = newSessionObject
 			aepr.LocalData["session_object"] = sessionObject
 			aepr.LocalData["user"] = freshUser
-			aepr.Log.Infof("Privilege version stale for user %d (session=%d, current=%d), session refreshed", userId, sessionPrivilegeVersion, currentPrivilegeVersion)
 		} else if regenerateErr != nil {
 			aepr.Log.Warnf("Failed to regenerate session for privilege refresh: %v", regenerateErr)
 		}

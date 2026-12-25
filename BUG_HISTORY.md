@@ -2,6 +2,31 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-034: a refused request stored a refreshed session without the service's own fields
+
+- **Reported**: 2026-12-25, by a reading of module/self.
+- **Cause**: `module/self/self.go` `MiddlewareUserLoggedAndPrivilegeCheck` ignored the `allowed` result of
+  `RegenerateSessionObject`. When the new rights did not allow the endpoint, that function returned before it called
+  `OnCreateSessionObject`, and the middleware stored the incomplete object under the current privilege version. The
+  request was refused, but the next ones used a session without the fields the service adds, until the next refresh
+  or sign-in.
+- **Fixed**: 2026-12-25. The middleware stores the refreshed session only when the request is allowed. A refused
+  request is still checked against the new rights; the stored session keeps its old version, so the next request
+  refreshes it again. Test: `TestPrivilegeRefreshKeepsTheServiceFieldsAfterARefusal`.
+
+## BUG-033: a removed right stayed in use for a user without a language
+
+- **Reported**: 2026-12-25, by a reading of module/self.
+- **Cause**: `module/self/self.go` `RegenerateSessionObject` kept the error of reading the user's `language`. When the
+  new rights did not allow the endpoint, it returned `allowed` false with that error, so
+  `MiddlewareUserLoggedAndPrivilegeCheck` took the refresh as failed, logged a warning and checked the old session
+  with the old rights. For a user row without a language (NULL, or no such column), the endpoint of the removed right
+  stayed open until a request to an endpoint the user may still call refreshed the session, or the session ended.
+- **Fixed**: 2026-12-25. A missing language is no error: the default `id` is used, and a refusal comes back without
+  an error. The sign-in handlers call the same function, so a sign-in endpoint that has `Privileges` now answers such
+  a user 403 `USER_ROLE_PRIVILEGE_FORBIDDEN`, not 401 `SESSION_KEY_EXPIRED`. Test:
+  `TestPrivilegeRefreshRefusesARemovedPrivilege`.
+
 ## BUG-003: TestValkeyRefusedCredentialReconnectsOnce failed now and then with "redis: client is closed"
 
 - **Reported**: 2026-11-16, while adding the OpenBao provider. Seen in 2 of 5 runs of the whole credentials
