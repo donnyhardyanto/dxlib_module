@@ -46,6 +46,9 @@ type memoryStore struct {
 	failing map[string]error
 	// beforeGet and afterGet, when set, run before the value of a key is read and after it.
 	beforeGet, afterGet func(key string)
+	// failWrites, when set, is the error of every Set and Del. lastWritten is the key of the last one.
+	failWrites  error
+	lastWritten string
 }
 
 func (m *memoryStore) Get(_ context.Context, key string) *goredis.StringCmd {
@@ -70,6 +73,10 @@ func (m *memoryStore) GetEx(ctx context.Context, key string, _ time.Duration) *g
 }
 
 func (m *memoryStore) Set(_ context.Context, key string, value any, _ time.Duration) *goredis.StatusCmd {
+	m.lastWritten = key
+	if m.failWrites != nil {
+		return goredis.NewStatusResult("", m.failWrites)
+	}
 	if b, ok := value.([]byte); ok {
 		m.values[key] = string(b)
 	} else {
@@ -87,6 +94,9 @@ func (m *memoryStore) SetNX(ctx context.Context, key string, value any, expirati
 }
 
 func (m *memoryStore) Del(_ context.Context, keys ...string) *goredis.IntCmd {
+	if m.failWrites != nil {
+		return goredis.NewIntResult(0, m.failWrites)
+	}
 	var deleted int64
 	for _, key := range keys {
 		if _, ok := m.values[key]; ok {
@@ -438,5 +448,35 @@ func checkRefreshedSession(t *testing.T, where string, session utils.JSON) {
 	}
 	if got := fmt.Sprint(session["user_effective_privilege_ids"]); got != "map["+refreshTestKept+":11]" {
 		t.Errorf("session %s: rights %s, want only %s", where, got, refreshTestKept)
+	}
+}
+
+// BUG-043: a session store that fails while the language is written to the session: the answer and the error do not hold
+// the session key.
+func TestLanguageUpdateKeepsTheSessionKeyOutOfItsErrors(t *testing.T) {
+	const faultSecret = "fault detail 4711"
+	for name, fail := range map[string]func(store *memoryStore){
+		"the session cannot be read":   func(store *memoryStore) { store.failing[refreshTestSessionKey] = errors.New(faultSecret) },
+		"the session cannot be stored": func(store *memoryStore) { store.failWrites = errors.New(faultSecret) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, store := newPrivilegeRefresh(t, "'en'")
+			execSQL(t, "ALTER TABLE %s.user ADD last_modified_at timestamptz, ADD last_modified_by_user_id text, ADD last_modified_by_user_nameid text")
+			fail(store)
+			aepr, rec := signInRequest(map[string]string{"language": "id"})
+			aepr.LocalData["user_id"] = refreshTestUserId
+			aepr.LocalData["session_key"] = refreshTestSessionKey
+			err := s.SelfUpdateLanguage(aepr)
+			if err == nil || !strings.Contains(err.Error(), faultSecret) {
+				t.Fatalf("error %v, want one that holds the cause", err)
+			}
+			if text := fmt.Sprintf("%v %+v", err, err); strings.Contains(text, refreshTestSessionKey) {
+				t.Errorf("the error holds the session key: %s", text)
+			}
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Errorf("status %d, want 503", rec.Code)
+			}
+			checkRefusalBody(t, rec.Body.String(), "SESSION_REFRESH_FAILED", faultSecret)
+		})
 	}
 }

@@ -6,9 +6,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/donnyhardyanto/dxlib/api"
@@ -52,17 +54,18 @@ func unpackTo(t *testing.T, elements ...string) {
 	}
 }
 
-// BUG-039: when the session cannot be made, every sign-in handler answers a server error without the server's inside,
-// and stores no session.
-func TestSignInAnswersAServerErrorWhenTheSessionCannotBeMade(t *testing.T) {
-	const faultSecret = "fault detail 4711"
+type signInHandler struct {
+	name string
+	// reason is the reason code of the answer when the session cannot be made.
+	reason string
+	call   func(t *testing.T, s *DxmSelf) (*httptest.ResponseRecorder, error)
+}
+
+// signInHandlers are the six handlers that make a session.
+func signInHandlers() []signInHandler {
 	encrypted := map[string]string{"i": "1", "d": "00"}
 	base64Of := base64.StdEncoding.EncodeToString
-	for _, handler := range []struct {
-		name   string
-		reason string
-		call   func(t *testing.T, s *DxmSelf) (*httptest.ResponseRecorder, error)
-	}{
+	return []signInHandler{
 		{"SelfLogin", "SESSION_CREATE_FAILED", func(t *testing.T, s *DxmSelf) (*httptest.ResponseRecorder, error) {
 			unpackTo(t, "someone", "password")
 			aepr, rec := signInRequest(encrypted)
@@ -97,7 +100,14 @@ func TestSignInAnswersAServerErrorWhenTheSessionCannotBeMade(t *testing.T) {
 			}
 			return rec, s.SelfLoginToken(aepr)
 		}},
-	} {
+	}
+}
+
+// BUG-039, BUG-042, BUG-043: when the session cannot be made or stored, every sign-in handler answers a server error without the server's inside,
+// and stores no session.
+func TestSignInAnswersAServerErrorWhenTheSessionCannotBeMade(t *testing.T) {
+	const faultSecret = "fault detail 4711"
+	for _, handler := range signInHandlers() {
 		for _, fault := range []struct {
 			name string
 			make func(t *testing.T, s *DxmSelf, store *memoryStore)
@@ -112,6 +122,14 @@ func TestSignInAnswersAServerErrorWhenTheSessionCannotBeMade(t *testing.T) {
 				s.OnCreateSessionObject = func(*api.DXAPIEndPointRequest, utils.JSON, utils.JSON, utils.JSON) (utils.JSON, error) {
 					return nil, errors.New(faultSecret)
 				}
+			}},
+			{"OnCreateSessionObject returns no session and no error", func(_ *testing.T, s *DxmSelf, _ *memoryStore) {
+				s.OnCreateSessionObject = func(*api.DXAPIEndPointRequest, utils.JSON, utils.JSON, utils.JSON) (utils.JSON, error) {
+					return nil, nil
+				}
+			}},
+			{"the session cannot be stored", func(_ *testing.T, _ *DxmSelf, store *memoryStore) {
+				store.failWrites = errors.New(faultSecret)
 			}},
 		} {
 			t.Run(handler.name+", "+fault.name, func(t *testing.T) {
@@ -129,6 +147,9 @@ func TestSignInAnswersAServerErrorWhenTheSessionCannotBeMade(t *testing.T) {
 					t.Errorf("status %d, want 503", rec.Code)
 				}
 				checkRefusalBody(t, rec.Body.String(), handler.reason, faultSecret)
+				if key := store.lastWritten; key != "" && (strings.Contains(rec.Body.String(), key) || strings.Contains(fmt.Sprintf("%+v", err), key)) {
+					t.Errorf("the answer or the error, which goes to the log, holds the session key: %s, %+v", rec.Body.String(), err)
+				}
 				if !maps.Equal(store.values, before) {
 					t.Errorf("the session store changed from %v to %v", before, store.values)
 				}
@@ -188,5 +209,96 @@ func TestSignInDuringAChangeOfRightsDoesNotKeepTheRemovedRight(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// BUG-044: a user or an organization that is suspended or deleted while a sign-in is under way gets no session that
+// looks current, whether the change comes just before the sign-in reads the version of the rights or just after it.
+func TestSignInDuringASuspensionMakesNoCurrentSession(t *testing.T) {
+	for _, handler := range signInHandlers() {
+		for _, change := range []struct {
+			name string
+			sql  string
+			// signIn is the status and reason of the sign-in when the change comes first. 200: a session is made.
+			signIn int
+			reason string
+			// request is the status of a request that writes with a session made by that sign-in.
+			request int
+		}{
+			{"the user is suspended", "UPDATE %s.user SET status = 'SUSPENDED'", http.StatusForbidden, "USER_SUSPENDED", http.StatusForbidden},
+			{"the organization is deleted", "UPDATE %s.organization SET is_deleted = true", http.StatusForbidden, "ORGANIZATION_DELETED", http.StatusForbidden},
+			{"the organization is suspended", "UPDATE %s.organization SET status = 'SUSPENDED'", http.StatusOK, "", http.StatusForbidden},
+		} {
+			for _, when := range []string{"before the version is read", "after the version is read"} {
+				t.Run(handler.name+", "+change.name+" "+when, func(t *testing.T) {
+					s, store := newPrivilegeRefresh(t, "'en'")
+					s.OnAuthenticateUser = authenticateTestUser
+					execSQL(t, "INSERT INTO %s.role_privilege VALUES (2, 'uid-2', 5, 13, 'REPORT.CREATE')")
+					savedPack := api.OnE2EEPrekeyPack
+					t.Cleanup(func() { api.OnE2EEPrekeyPack = savedPack })
+					api.OnE2EEPrekeyPack = func(*api.DXAPIEndPointRequest, string, []byte, []byte, ...*lv.LV) (string, error) {
+						return "00", nil
+					}
+					changed := false
+					apply := func(key string) {
+						if key != refreshTestVersionKey || changed {
+							return
+						}
+						changed = true
+						execSQL(t, change.sql)
+						store.values[refreshTestVersionKey] = "3"
+					}
+					if when == "before the version is read" {
+						store.beforeGet = apply
+					} else {
+						store.afterGet = apply
+					}
+
+					rec, _ := handler.call(t, s)
+					if !changed {
+						t.Fatal("the sign-in did not read the privilege version")
+					}
+					var body utils.JSON
+					_ = json.Unmarshal(rec.Body.Bytes(), &body)
+					if reason, _ := body["reason"].(string); rec.Code != change.signIn || reason != change.reason {
+						t.Errorf("sign-in: status %d, reason %q, want %d %q", rec.Code, reason, change.signIn, change.reason)
+					}
+					if rec.Code != http.StatusOK {
+						return
+					}
+
+					aepr, rec := signedInRequest("REPORT.CREATE")
+					aepr.EffectiveRequestHeader["Authorization"] = "Bearer " + store.lastWritten
+					_ = s.MiddlewareUserLoggedAndPrivilegeCheck(aepr)
+					if rec.Code != change.request {
+						t.Errorf("a request with the new session: status %d, want %d", rec.Code, change.request)
+					}
+				})
+			}
+		}
+	}
+}
+
+// BUG-044: the fields a service's OnAuthenticateUser adds to the user and the organization stay in the session.
+func TestSignInKeepsTheFieldsOfOnAuthenticateUser(t *testing.T) {
+	s, store := newPrivilegeRefresh(t, "'en'")
+	s.OnAuthenticateUser = func(aepr *api.DXAPIEndPointRequest, a string, b string, c string) (bool, utils.JSON, utils.JSON, error) {
+		ok, user, organization, err := authenticateTestUser(aepr, a, b, c)
+		user["from_hook"], organization["from_hook"] = "user", "organization"
+		return ok, user, organization, err
+	}
+	aepr, rec := signInRequest(map[string]string{"user_login_id": "someone", "user_login_password": "password"})
+	if err := s.SelfLoginV2(aepr); err != nil {
+		t.Fatalf("sign-in: %v, answer %s", err, rec.Body.String())
+	}
+	var session struct {
+		User         utils.JSON `json:"user"`
+		Organization utils.JSON `json:"organization"`
+	}
+	if err := json.Unmarshal([]byte(store.values[store.lastWritten]), &session); err != nil {
+		t.Fatal(err)
+	}
+	if session.User["from_hook"] != "user" || session.Organization["from_hook"] != "organization" {
+		t.Errorf("user %v, organization %v: a field of the hook is missing", session.User, session.Organization)
 	}
 }
