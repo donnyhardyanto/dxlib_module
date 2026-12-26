@@ -361,6 +361,23 @@ func TestPrivilegeRefreshEndsTheSessionOfAnAbsentRow(t *testing.T) {
 	}
 }
 
+// BUG-037: no session is made at a version that could not be read, at sign-in included. The sign-in handlers put the
+// text of the error in their answer, so it does not hold the cause.
+func TestRegenerateSessionObjectRefusesAnUnreadableVersion(t *testing.T) {
+	const faultSecret = "fault detail 4711"
+	s, store := newPrivilegeRefresh(t, "'en'")
+	store.failing[refreshTestVersionKey] = errors.New(faultSecret)
+	aepr, _ := signedInRequest(refreshTestKept)
+	session, allowed, err := s.RegenerateSessionObject(aepr, refreshTestUserId, refreshTestSessionKey,
+		utils.JSON{"id": refreshTestUserId}, 3, "uid-3", utils.JSON{"id": int64(3)}, []any{})
+	if err == nil || session != nil || allowed {
+		t.Fatalf("session %v, allowed %v, error %v, want only an error", session, allowed, err)
+	}
+	if strings.Contains(err.Error(), faultSecret) {
+		t.Errorf("the error holds the cause: %v", err)
+	}
+}
+
 // checkRefusalBody checks that the answer to a failed reload names the failure and what to do next, and nothing of
 // the server's inside.
 func checkRefusalBody(t *testing.T, text string, faultSecret string) {

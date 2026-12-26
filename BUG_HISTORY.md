@@ -2,6 +2,34 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-037: a privilege version that could not be read counted as version 1, so a removed right stayed in use
+
+- **Reported**: 2026-12-27, by a reading of module/user_management.
+- **Cause**: `module/user_management/user_management_privilege_version.go` `GetOrInitUserPrivilegeVersion` treated every
+  read error as a missing key, and answered 1 when the second read failed too. A session made at version 1 then looked
+  current to `module/self/self.go` `MiddlewareUserLoggedAndPrivilegeCheck`, so a right that was taken away stayed in use
+  while the session store did not answer that read.
+- **Fixed**: 2026-12-27. The new `ReadOrInitUserPrivilegeVersion` initializes the version only when the key is missing
+  and returns every other error. The middleware refuses the request with 503 `SESSION_REFRESH_FAILED` and keeps the
+  stored session. `RegenerateSessionObject` returns an error, so no session is made at an unknown version, at sign-in
+  included. `GetOrInitUserPrivilegeVersion` keeps its signature for other callers, is deprecated, and answers -1 when
+  the version cannot be read. Tests: `TestReadOrInitUserPrivilegeVersion`,
+  `TestRegenerateSessionObjectRefusesAnUnreadableVersion` and `TestPrivilegeRefreshRefusesWhileTheReloadFails`.
+- **Limit**: the session itself is read from the same store just before. When that read fails, the request is refused
+  with 401 `SESSION_EXPIRED`, as before; the stored session is not deleted.
+
+## BUG-036: a database error during a privilege refresh signed the user out
+
+- **Reported**: 2026-12-27, by a reading of module/self.
+- **Cause**: `module/self/self.go` `MiddlewareUserLoggedAndPrivilegeCheck` treated an error of `User.GetById` or
+  `Organization.GetById` as a row that does not exist: it answered 401 `SESSION_EXPIRED` or 403
+  `ORGANIZATION_NOT_FOUND` and deleted the stored session. After a database outage, each user whose rights had changed
+  and who had sent a request meanwhile had to sign in again.
+- **Fixed**: 2026-12-27. An error refuses the request with 503 `SESSION_REFRESH_FAILED` and keeps the stored session, so
+  the first request after the fault works. Only a row that is really absent ends the session, with the same answers as
+  before. Tests: `TestPrivilegeRefreshRefusesWhileTheReloadFails` and
+  `TestPrivilegeRefreshEndsTheSessionOfAnAbsentRow`.
+
 ## BUG-035: a failed privilege refresh kept the old session and the old rights
 
 - **Reported**: 2026-12-25, by a reading of module/self.
@@ -14,11 +42,7 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
   session stays at its old version, so the first request after the fault reloads it and the user stays signed in.
   While such a fault lasts, every request of a user whose rights changed is refused; other users are not affected.
   Test: `TestPrivilegeRefreshRefusesWhileTheReloadFails`.
-- **Limit**: the user stays signed in only when `RegenerateSessionObject` or `OnCreateSessionObject` is what fails. The
-  user and organization rows are read before them, and this fix does not change those reads. When the whole database
-  is down, the user row fails first: the request is refused with 401 `SESSION_EXPIRED`, the stored session is deleted,
-  and the user must sign in again after the fault. When only the organization row cannot be read, the same happens
-  with 403 `ORGANIZATION_NOT_FOUND`.
+- **Limit**: this fix did not change the reads of the user and organization rows, which come first; BUG-036 did.
 
 ## BUG-034: a refused request stored a refreshed session without the service's own fields
 

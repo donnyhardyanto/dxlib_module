@@ -5,39 +5,59 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/donnyhardyanto/dxlib/errors"
 	dxlibLog "github.com/donnyhardyanto/dxlib/log"
 	"github.com/donnyhardyanto/dxlib/utils"
+	goredis "github.com/go-redis/redis/v8"
 )
 
 func privilegeVersionKey(userId int64) string {
 	return fmt.Sprintf("privilege_version:%d", userId)
 }
 
-// GetOrInitUserPrivilegeVersion reads privilege_version:{userId} from SessionRedis.
+// ReadOrInitUserPrivilegeVersion reads privilege_version:{userId} from SessionRedis.
 // If the key does not exist, it initializes it to 1 and returns 1.
 // This prevents the 0==0 blind spot where both a stale session and a missing key default to 0,
 // causing the middleware to skip session regeneration after privilege changes.
-func (um *DxmUserManagement) GetOrInitUserPrivilegeVersion(ctx context.Context, userId int64) int64 {
+// When the version cannot be read or initialized it returns the error: the caller then does not know whether the
+// user's rights changed, and must not go on with the rights it holds.
+func (um *DxmUserManagement) ReadOrInitUserPrivilegeVersion(ctx context.Context, userId int64) (int64, error) {
 	if um.SessionRedis == nil || um.SessionRedis.Connection == nil {
 		// No session store wired: no version to compare, as IncrementUserPrivilegeVersion has nothing to bump
-		return 0
+		return 0, nil
 	}
 	key := privilegeVersionKey(userId)
 	val, err := um.SessionRedis.Connection.Get(ctx, key).Int64()
-	if err != nil {
-		// Key missing or error — initialize to 1 so any session with privilege_version=0 will mismatch and refresh
-		initErr := um.SessionRedis.Connection.SetNX(ctx, key, 1, 0).Err()
-		if initErr != nil {
-			slog.Warn("Failed to initialize privilege version for user", "user_id", userId, "error", initErr)
-		}
-		// Re-read in case another process set it between our Get and SetNX
-		val, err = um.SessionRedis.Connection.Get(ctx, key).Int64()
-		if err != nil {
-			return 1
-		}
-		return val
+	if err == nil {
+		return val, nil
 	}
-	return val
+	if !errors.Is(err, goredis.Nil) {
+		return 0, errors.Wrapf(err, "cannot read %s from Redis %s", key, um.SessionRedis.NameId)
+	}
+	// Key missing — initialize to 1 so any session with privilege_version=0 will mismatch and refresh
+	err = um.SessionRedis.Connection.SetNX(ctx, key, 1, 0).Err()
+	if err != nil {
+		return 0, errors.Wrapf(err, "cannot initialize %s in Redis %s", key, um.SessionRedis.NameId)
+	}
+	// Re-read in case another process set it between our Get and SetNX
+	val, err = um.SessionRedis.Connection.Get(ctx, key).Int64()
+	if err != nil {
+		return 0, errors.Wrapf(err, "cannot read %s from Redis %s after its initialization", key, um.SessionRedis.NameId)
+	}
+	return val, nil
+}
+
+// GetOrInitUserPrivilegeVersion is ReadOrInitUserPrivilegeVersion for a caller that takes no error: it logs the error
+// and answers -1, which is never a stored version, so that no session that holds one looks current.
+//
+// Deprecated: use ReadOrInitUserPrivilegeVersion and refuse the request on an error.
+func (um *DxmUserManagement) GetOrInitUserPrivilegeVersion(ctx context.Context, userId int64) int64 {
+	version, err := um.ReadOrInitUserPrivilegeVersion(ctx, userId)
+	if err != nil {
+		slog.Warn("Failed to read privilege version for user", "user_id", userId, "error", err)
+		return -1
+	}
+	return version
 }
 
 // IncrementUserPrivilegeVersion increments privilege_version:{userId} in SessionRedis. Best-effort: logs error, does not fail.

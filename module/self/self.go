@@ -1237,6 +1237,14 @@ func (s *DxmSelf) RegenerateSessionObject(aepr *api.DXAPIEndPointRequest, userId
 		userLanguage = "id" // Default to Indonesian
 	}
 
+	privilegeVersion, err := user_management.ModuleUserManagement.ReadOrInitUserPrivilegeVersion(aepr.Context, userId)
+	if err != nil {
+		// The sign-in handlers put the text of the returned error in their answer, so the cause, which can name the
+		// store's address, goes to the log here.
+		aepr.Log.Errorf(err, "PRIVILEGE_VERSION_READ_FAILED:user %d: %v", userId, err)
+		return nil, false, errors.New("PRIVILEGE_VERSION_READ_FAILED")
+	}
+
 	sessionObject = utils.JSON{
 		"session_key":                   sessionKey,
 		"user_id":                       userId,
@@ -1249,7 +1257,7 @@ func (s *DxmSelf) RegenerateSessionObject(aepr *api.DXAPIEndPointRequest, userId
 		"user_role_memberships":         userRoleMemberships,
 		"user_effective_privilege_ids":  userEffectivePrivilegeIds,
 		"menu_tree_root":                menuTreeRoot,
-		"privilege_version":             user_management.ModuleUserManagement.GetOrInitUserPrivilegeVersion(aepr.Context, userId),
+		"privilege_version":             privilegeVersion,
 	}
 
 	if len(aepr.EndPoint.Privileges) > 0 {
@@ -2058,22 +2066,25 @@ func (s *DxmSelf) CheckMaintenanceMode(aepr *api.DXAPIEndPointRequest, userEffec
 	return CheckUserPrivilegeForEndPoint(aepr, userEffectivePrivilegeIds)
 }
 
-// refuseFailedSessionRefresh answers 503 SESSION_REFRESH_FAILED when the session of a signed-in user could not be
-// reloaded after a change of rights: the old session may hold a right that was taken away, so the request does not go
-// on with it. The stored session stays as it is, at its old version, and the next request reloads it. cause goes to the
-// log only. It is nil when OnCreateSessionObject returned no session and no error. reachedHook is the allowed result of
-// RegenerateSessionObject, which comes with a failure only when OnCreateSessionObject is what failed.
-func refuseFailedSessionRefresh(aepr *api.DXAPIEndPointRequest, userId int64, reachedHook bool, cause error) error {
-	step := "RegenerateSessionObject"
-	if reachedHook {
-		step = "OnCreateSessionObject"
-	}
+// What the client is told when a session refresh fails: the version of the rights could not be read, or the rights
+// changed and the new ones could not be loaded.
+const (
+	refreshCauseVersionUnknown = "the server could not check whether the rights changed"
+	refreshCauseReloadFailed   = "the rights changed and the server could not load the new ones"
+)
+
+// refuseFailedSessionRefresh answers 503 SESSION_REFRESH_FAILED when the server could not check whether the rights of a
+// signed-in user changed, or could not reload the session after a change: the old session may hold a right that was
+// taken away, so the request does not go on with it. The stored session stays as it is, at its old version, and the
+// next request tries again. clientCause is one of the refreshCause texts. step, the call that failed, and cause go to
+// the log only; cause is nil when OnCreateSessionObject returned no session and no error.
+func refuseFailedSessionRefresh(aepr *api.DXAPIEndPointRequest, userId int64, clientCause string, step string, cause error) error {
 	if cause == nil {
 		cause = errors.New("it returned no session object and no error")
 	}
 	answer := api.NewAPIError(http.StatusServiceUnavailable, "SESSION_REFRESH_FAILED",
 		"reloading the session and the rights of the signed-in user",
-		errors.New("the rights changed and the server could not load the new ones"),
+		errors.New(clientCause),
 		"send the request again in a moment, you are still signed in; if it keeps failing, send the error_log_ref to the service's operator, who can find the full error in the log")
 	// The client is answered from answer, the first DXAPIError in the chain; the log line carries the whole chain.
 	err := fmt.Errorf("%w: user %d: %s: %w", answer, userId, step, cause)
@@ -2121,10 +2132,16 @@ func (s *DxmSelf) MiddlewareUserLoggedAndPrivilegeCheck(aepr *api.DXAPIEndPointR
 		}
 	}
 	userId, _ := aepr.LocalData["user_id"].(int64)
-	currentPrivilegeVersion := user_management.ModuleUserManagement.GetOrInitUserPrivilegeVersion(aepr.Context, userId)
+	currentPrivilegeVersion, versionErr := user_management.ModuleUserManagement.ReadOrInitUserPrivilegeVersion(aepr.Context, userId)
+	if versionErr != nil {
+		return refuseFailedSessionRefresh(aepr, userId, refreshCauseVersionUnknown, "ReadOrInitUserPrivilegeVersion", versionErr)
+	}
 	if sessionPrivilegeVersion != currentPrivilegeVersion {
 		_, freshUser, fetchErr := user_management.ModuleUserManagement.User.GetById(aepr.Context, &aepr.Log, userId)
-		if fetchErr != nil || freshUser == nil {
+		if fetchErr != nil {
+			return refuseFailedSessionRefresh(aepr, userId, refreshCauseReloadFailed, "User.GetById", fetchErr)
+		}
+		if freshUser == nil {
 			_ = user_management.ModuleUserManagement.SessionRedis.Delete(aepr.Context, sessionKey)
 			aepr.WriteResponseAsErrorMessageNotLogged(http.StatusUnauthorized, "SESSION_EXPIRED", "NOT_ERROR:USER_NOT_FOUND_ON_PRIVILEGE_REFRESH")
 			return nil
@@ -2143,7 +2160,10 @@ func (s *DxmSelf) MiddlewareUserLoggedAndPrivilegeCheck(aepr *api.DXAPIEndPointR
 
 		if organizationId > 0 {
 			_, freshOrganization, orgErr := user_management.ModuleUserManagement.Organization.GetById(aepr.Context, &aepr.Log, organizationId)
-			if orgErr != nil || freshOrganization == nil {
+			if orgErr != nil {
+				return refuseFailedSessionRefresh(aepr, userId, refreshCauseReloadFailed, fmt.Sprintf("Organization.GetById(%d)", organizationId), orgErr)
+			}
+			if freshOrganization == nil {
 				_ = user_management.ModuleUserManagement.SessionRedis.Delete(aepr.Context, sessionKey)
 				aepr.WriteResponseAsErrorMessageNotLogged(http.StatusForbidden, "ORGANIZATION_NOT_FOUND", "ORGANIZATION_NOT_FOUND_ON_PRIVILEGE_REFRESH")
 				return nil
@@ -2160,7 +2180,12 @@ func (s *DxmSelf) MiddlewareUserLoggedAndPrivilegeCheck(aepr *api.DXAPIEndPointR
 
 		newSessionObject, allowed, regenerateErr := s.RegenerateSessionObject(aepr, userId, sessionKey, freshUser, organizationId, organizationUid, organization, userOrganizationMemberships)
 		if regenerateErr != nil || newSessionObject == nil {
-			return refuseFailedSessionRefresh(aepr, userId, allowed, regenerateErr)
+			// allowed comes with a failure only when OnCreateSessionObject is what failed.
+			step := "RegenerateSessionObject"
+			if allowed {
+				step = "OnCreateSessionObject"
+			}
+			return refuseFailedSessionRefresh(aepr, userId, refreshCauseReloadFailed, step, regenerateErr)
 		}
 		newSessionObject["privilege_version"] = currentPrivilegeVersion
 		if allowed {
