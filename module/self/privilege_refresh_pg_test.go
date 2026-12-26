@@ -42,9 +42,14 @@ const (
 type memoryStore struct {
 	goredis.UniversalClient
 	values map[string]string
+	// failing holds the keys that cannot be read, each with its error.
+	failing map[string]error
 }
 
 func (m *memoryStore) Get(_ context.Context, key string) *goredis.StringCmd {
+	if err := m.failing[key]; err != nil {
+		return goredis.NewStringResult("", err)
+	}
 	v, ok := m.values[key]
 	if !ok {
 		return goredis.NewStringResult("", goredis.Nil)
@@ -71,6 +76,17 @@ func (m *memoryStore) SetNX(ctx context.Context, key string, value any, expirati
 	}
 	m.Set(ctx, key, value, expiration)
 	return goredis.NewBoolResult(true, nil)
+}
+
+func (m *memoryStore) Del(_ context.Context, keys ...string) *goredis.IntCmd {
+	var deleted int64
+	for _, key := range keys {
+		if _, ok := m.values[key]; ok {
+			delete(m.values, key)
+			deleted++
+		}
+	}
+	return goredis.NewIntResult(deleted, nil)
 }
 
 func (m *memoryStore) session(t *testing.T) utils.JSON {
@@ -143,7 +159,7 @@ func newPrivilegeRefresh(t *testing.T, language string) (*DxmSelf, *memoryStore)
 	}
 
 	setSystemConfiguration(t, utils.JSON{"sessions": utils.JSON{"session_ttl_in_seconds": 600}})
-	store := &memoryStore{values: map[string]string{refreshTestVersionKey: "2"}}
+	store := &memoryStore{values: map[string]string{refreshTestVersionKey: "2"}, failing: map[string]error{}}
 	um.SessionRedis = &redis.DXRedis{NameId: "session", Connection: store, Connected: true}
 	session, err := json.Marshal(utils.JSON{
 		"session_key":                   refreshTestSessionKey,
@@ -237,19 +253,24 @@ func execSQL(t *testing.T, q string) {
 	}
 }
 
-// BUG-035: when the rights cannot be read or OnCreateSessionObject fails, the request is refused, the old session and
-// its rights are not used, and the first request after the fault ends refreshes the session.
+// BUG-035, BUG-036, BUG-037: when the version, the user, the organization or the rights cannot be read, or
+// OnCreateSessionObject fails, the request is refused, the old session and its rights are not used, the user stays
+// signed in, and the first request after the fault ends refreshes the session.
 func TestPrivilegeRefreshRefusesWhileTheReloadFails(t *testing.T) {
-	const hookSecret = "hook detail 4711"
+	const faultSecret = "fault detail 4711"
 	type hook = func(*api.DXAPIEndPointRequest, utils.JSON, utils.JSON, utils.JSON) (utils.JSON, error)
-	breakTable := func(name string) func(t *testing.T, s *DxmSelf) func() {
-		return func(t *testing.T, _ *DxmSelf) func() {
+	breakTable := func(name string) func(t *testing.T, s *DxmSelf, store *memoryStore) func() {
+		return func(t *testing.T, _ *DxmSelf, _ *memoryStore) func() {
 			execSQL(t, "ALTER TABLE %s."+name+" RENAME TO "+name+"_away")
-			return func() { execSQL(t, "ALTER TABLE %s."+name+"_away RENAME TO "+name) }
+			return func() { execSQL(t, "ALTER TABLE %s."+name+"_away RENAME TO \""+name+"\"") }
 		}
 	}
-	breakHook := func(broken hook) func(t *testing.T, s *DxmSelf) func() {
-		return func(_ *testing.T, s *DxmSelf) func() {
+	breakVersion := func(_ *testing.T, _ *DxmSelf, store *memoryStore) func() {
+		store.failing[refreshTestVersionKey] = errors.New(faultSecret)
+		return func() { delete(store.failing, refreshTestVersionKey) }
+	}
+	breakHook := func(broken hook) func(t *testing.T, s *DxmSelf, store *memoryStore) func() {
+		return func(_ *testing.T, s *DxmSelf, _ *memoryStore) func() {
 			working := s.OnCreateSessionObject
 			s.OnCreateSessionObject = broken
 			return func() { s.OnCreateSessionObject = working }
@@ -260,13 +281,16 @@ func TestPrivilegeRefreshRefusesWhileTheReloadFails(t *testing.T) {
 		// privileges are the endpoints asked while the fault lasts. A removed right never reaches the hook: it is
 		// refused with 403 before (BUG-033).
 		privileges []string
-		fail       func(t *testing.T, s *DxmSelf) (repair func())
+		fail       func(t *testing.T, s *DxmSelf, store *memoryStore) (repair func())
 	}{
+		{"the privilege version cannot be read", []string{refreshTestRemoved, refreshTestKept}, breakVersion},
+		{"the user cannot be read", []string{refreshTestRemoved, refreshTestKept}, breakTable("user")},
+		{"the organization cannot be read", []string{refreshTestRemoved, refreshTestKept}, breakTable("organization")},
 		{"the role memberships cannot be read", []string{refreshTestRemoved, refreshTestKept}, breakTable("user_role_membership")},
 		{"the rights of a role cannot be read", []string{refreshTestRemoved, refreshTestKept}, breakTable("role_privilege")},
 		{"OnCreateSessionObject returns an error", []string{refreshTestKept}, breakHook(
 			func(_ *api.DXAPIEndPointRequest, _ utils.JSON, _ utils.JSON, sessionObject utils.JSON) (utils.JSON, error) {
-				return sessionObject, errors.New(hookSecret)
+				return sessionObject, errors.New(faultSecret)
 			})},
 		{"OnCreateSessionObject returns no session and no error", []string{refreshTestKept}, breakHook(
 			func(*api.DXAPIEndPointRequest, utils.JSON, utils.JSON, utils.JSON) (utils.JSON, error) {
@@ -276,7 +300,7 @@ func TestPrivilegeRefreshRefusesWhileTheReloadFails(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			s, store := newPrivilegeRefresh(t, "'en'")
 			before := store.values[refreshTestSessionKey]
-			repair := c.fail(t, s)
+			repair := c.fail(t, s, store)
 			for _, privilege := range c.privileges {
 				aepr, rec := signedInRequest(privilege)
 				// An error, not only a written answer: the route handler runs the next middleware after a nil.
@@ -286,9 +310,10 @@ func TestPrivilegeRefreshRefusesWhileTheReloadFails(t *testing.T) {
 				if rec.Code != http.StatusServiceUnavailable {
 					t.Errorf("%s during the fault: status %d, want 503", privilege, rec.Code)
 				}
-				checkRefusalBody(t, rec.Body.String(), hookSecret)
+				checkRefusalBody(t, rec.Body.String(), faultSecret)
 				if store.values[refreshTestSessionKey] != before {
 					t.Errorf("%s during the fault: the stored session changed to %q", privilege, store.values[refreshTestSessionKey])
+					store.values[refreshTestSessionKey] = before
 				}
 			}
 
@@ -307,9 +332,38 @@ func TestPrivilegeRefreshRefusesWhileTheReloadFails(t *testing.T) {
 	}
 }
 
+// A user or an organization that is really gone ends the session, as before BUG-036.
+func TestPrivilegeRefreshEndsTheSessionOfAnAbsentRow(t *testing.T) {
+	for _, c := range []struct {
+		table  string
+		status int
+		reason string
+	}{
+		{"user", http.StatusUnauthorized, "SESSION_EXPIRED"},
+		{"organization", http.StatusForbidden, "ORGANIZATION_NOT_FOUND"},
+	} {
+		t.Run(c.table, func(t *testing.T) {
+			s, store := newPrivilegeRefresh(t, "'en'")
+			execSQL(t, "DELETE FROM %s."+c.table)
+			aepr, rec := signedInRequest(refreshTestKept)
+			_ = s.MiddlewareUserLoggedAndPrivilegeCheck(aepr)
+			var body utils.JSON
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("answer %q: %v", rec.Body.String(), err)
+			}
+			if rec.Code != c.status || body["reason"] != c.reason {
+				t.Errorf("status %d, reason %v, want %d %s", rec.Code, body["reason"], c.status, c.reason)
+			}
+			if stored, ok := store.values[refreshTestSessionKey]; ok {
+				t.Errorf("the session is still stored: %q", stored)
+			}
+		})
+	}
+}
+
 // checkRefusalBody checks that the answer to a failed reload names the failure and what to do next, and nothing of
 // the server's inside.
-func checkRefusalBody(t *testing.T, text string, hookSecret string) {
+func checkRefusalBody(t *testing.T, text string, faultSecret string) {
 	t.Helper()
 	var body utils.JSON
 	if err := json.Unmarshal([]byte(text), &body); err != nil {
@@ -324,7 +378,7 @@ func checkRefusalBody(t *testing.T, text string, hookSecret string) {
 			t.Errorf("the answer has no %s: %s", field, text)
 		}
 	}
-	for _, inside := range []string{hookSecret, "refresh_", "role_membership", "role_privilege", "SELECT", "pq:", "DB_", "OnCreateSessionObject", refreshTestSessionKey} {
+	for _, inside := range []string{faultSecret, "refresh_", "role_membership", "role_privilege", "SELECT", "pq:", "DB_", "OnCreateSessionObject", refreshTestSessionKey} {
 		if strings.Contains(text, inside) {
 			t.Errorf("the answer names %q: %s", inside, text)
 		}
