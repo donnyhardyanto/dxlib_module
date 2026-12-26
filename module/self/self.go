@@ -699,7 +699,7 @@ func (s *DxmSelf) SelfLogin(aepr *api.DXAPIEndPointRequest) (err error) {
 	a := []any{userOrganizationMemberships}
 	sessionObject, allowed, err2 := s.RegenerateSessionObject(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a)
 	if err2 != nil {
-		return aepr.WriteResponseAndNewErrorf(http.StatusUnauthorized, "SESSION_KEY_EXPIRED", "NOT_ERROR:SESSION_KEY_EXPIRED_%s", err2.Error())
+		return refuseFailedSignIn(aepr, userId, regenerateFailedStep(allowed), err2)
 	}
 
 	if !allowed {
@@ -901,7 +901,7 @@ func (s *DxmSelf) SelfLoginV2(aepr *api.DXAPIEndPointRequest) (err error) {
 	a := []any{userOrganizationMemberships}
 	sessionObject, allowed, err2 := s.RegenerateSessionObject(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a)
 	if err2 != nil {
-		return aepr.WriteResponseAndNewErrorf(http.StatusUnauthorized, "SESSION_KEY_EXPIRED", "NOT_ERROR:SESSION_KEY_EXPIRED_%s", err2.Error())
+		return refuseFailedSignIn(aepr, userId, regenerateFailedStep(allowed), err2)
 	}
 
 	if !allowed {
@@ -1114,7 +1114,7 @@ func (s *DxmSelf) SelfLoginCaptchaV3(aepr *api.DXAPIEndPointRequest) (err error)
 	a := []any{userOrganizationMemberships}
 	sessionObject, allowed, err2 := s.RegenerateSessionObject(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a)
 	if err2 != nil {
-		return aepr.WriteResponseAndNewErrorf(http.StatusUnauthorized, "SESSION_KEY_EXPIRED", "NOT_ERROR:SESSION_KEY_EXPIRED_%s", err2.Error())
+		return refuseFailedSignIn(aepr, userId, regenerateFailedStep(allowed), err2)
 	}
 
 	if !allowed {
@@ -1162,6 +1162,13 @@ func (s *DxmSelf) SelfLoginCaptchaV3(aepr *api.DXAPIEndPointRequest) (err error)
 func (s *DxmSelf) RegenerateSessionObject(aepr *api.DXAPIEndPointRequest, userId int64, sessionKey string, user utils.JSON, userLoggedOrganizationId int64,
 	userLoggedOrganizationUid string, userLoggedOrganization utils.JSON, userOrganizationMemberships []any) (sessionObject utils.JSON, allowed bool, err error) {
 	var userEffectivePrivilegeIds map[string]int64
+
+	// Read before the rights: when they change in between, the session holds the version before the change and the next
+	// request refreshes it. Read after them, it would hold the old rights at the new version and look current.
+	privilegeVersion, err := user_management.ModuleUserManagement.ReadOrInitUserPrivilegeVersion(aepr.Context, userId)
+	if err != nil {
+		return nil, false, err
+	}
 
 	_, userRoleMemberships, err := user_management.ModuleUserManagement.UserRoleMembership.Select(aepr.Context, &aepr.Log, nil, utils.JSON{
 		"user_id": userId,
@@ -1235,14 +1242,6 @@ func (s *DxmSelf) RegenerateSessionObject(aepr *api.DXAPIEndPointRequest, userId
 	userLanguage, languageErr := utils.GetStringFromKV(user, "language")
 	if languageErr != nil || userLanguage == "" {
 		userLanguage = "id" // Default to Indonesian
-	}
-
-	privilegeVersion, err := user_management.ModuleUserManagement.ReadOrInitUserPrivilegeVersion(aepr.Context, userId)
-	if err != nil {
-		// The sign-in handlers put the text of the returned error in their answer, so the cause, which can name the
-		// store's address, goes to the log here.
-		aepr.Log.Errorf(err, "PRIVILEGE_VERSION_READ_FAILED:user %d: %v", userId, err)
-		return nil, false, errors.New("PRIVILEGE_VERSION_READ_FAILED")
 	}
 
 	sessionObject = utils.JSON{
@@ -1489,7 +1488,7 @@ func (s *DxmSelf) SelfLoginCaptcha(aepr *api.DXAPIEndPointRequest) (err error) {
 	a := []any{userOrganizationMemberships}
 	sessionObject, allowed, err2 := s.RegenerateSessionObject(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a)
 	if err2 != nil {
-		return aepr.WriteResponseAndNewErrorf(http.StatusUnauthorized, "SESSION_KEY_EXPIRED", "NOT_ERROR:SESSION_KEY_EXPIRED_%s", err2.Error())
+		return refuseFailedSignIn(aepr, userId, regenerateFailedStep(allowed), err2)
 	}
 
 	if !allowed {
@@ -1777,7 +1776,7 @@ func (s *DxmSelf) SelfLoginCaptchaV2(aepr *api.DXAPIEndPointRequest) (err error)
 	a := []any{userOrganizationMemberships}
 	sessionObject, allowed, err2 := s.RegenerateSessionObject(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a)
 	if err2 != nil {
-		return aepr.WriteResponseAndNewErrorf(http.StatusUnauthorized, "SESSION_KEY_EXPIRED", "NOT_ERROR:SESSION_KEY_EXPIRED_%s", err2.Error())
+		return refuseFailedSignIn(aepr, userId, regenerateFailedStep(allowed), err2)
 	}
 
 	if !allowed {
@@ -1880,7 +1879,7 @@ func (s *DxmSelf) SelfLoginToken(aepr *api.DXAPIEndPointRequest) (err error) {
 	}
 	sessionObject, allowed, err := s.RegenerateSessionObject(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, userOrganizationMemberships)
 	if err != nil {
-		return aepr.WriteResponseAndNewErrorf(http.StatusUnauthorized, "SESSION_KEY_EXPIRED", "NOT_ERROR:SESSION_KEY_EXPIRED_%s", err.Error())
+		return refuseFailedSessionRefresh(aepr, userId, refreshCauseSessionNotMade, regenerateFailedStep(allowed), err)
 	}
 
 	if !allowed {
@@ -1925,6 +1924,9 @@ func (s *DxmSelf) SelfLoginToken(aepr *api.DXAPIEndPointRequest) (err error) {
 	return err
 }
 
+// SessionKeyToSessionObject reads the session of sessionKey from the session store, renews its lifetime and puts its
+// user and organization in aepr. When the store does not answer, the error holds an api.DXAPIError (503
+// SESSION_REFRESH_FAILED): the session may still be good. Any other error means that the key has no usable session.
 func SessionKeyToSessionObject(aepr *api.DXAPIEndPointRequest, sessionKey string) (sessionObject utils.JSON, err error) {
 
 	configSystem := *configuration.Manager.Configurations["system"].Data
@@ -1940,7 +1942,21 @@ func SessionKeyToSessionObject(aepr *api.DXAPIEndPointRequest, sessionKey string
 
 	sessionObject, err = user_management.ModuleUserManagement.SessionRedis.GetEx(aepr.Context, sessionKey, sessionKeyTTLAsDuration)
 	if err != nil {
-		return nil, err
+		var syntaxErr *json.SyntaxError
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+			// The store answered, but no later request can decode this value either: only a new sign-in helps.
+			return nil, err
+		}
+		// GetEx names the key in its error, and the key is the caller's credential: only the error inside is kept.
+		if inner := errors.Unwrap(err); inner != nil {
+			err = inner
+		}
+		return nil, newSessionServerFault("SESSION_REFRESH_FAILED",
+			"reading the session of the request",
+			"the server could not read the session from its session store",
+			"send the request again in a moment and keep the session key, the server did not end the session; "+nextWhenItKeepsFailing,
+			"SessionRedis.GetEx on Redis "+user_management.ModuleUserManagement.SessionRedis.NameId, err)
 	}
 	if sessionObject == nil {
 		return nil, aepr.WriteResponseAndNewErrorf(http.StatusUnauthorized, "SESSION_NOT_FOUND", "NOT_ERROR:SESSION_NOT_FOUND")
@@ -2066,12 +2082,44 @@ func (s *DxmSelf) CheckMaintenanceMode(aepr *api.DXAPIEndPointRequest, userEffec
 	return CheckUserPrivilegeForEndPoint(aepr, userEffectivePrivilegeIds)
 }
 
-// What the client is told when a session refresh fails: the version of the rights could not be read, or the rights
-// changed and the new ones could not be loaded.
+// What the client is told when a session refresh fails: the version of the rights could not be read, the rights changed
+// and the new ones could not be loaded, or a reload that the client asked for (SelfLoginToken) failed.
 const (
 	refreshCauseVersionUnknown = "the server could not check whether the rights changed"
 	refreshCauseReloadFailed   = "the rights changed and the server could not load the new ones"
+	refreshCauseSessionNotMade = "the server could not make the session with the user's current rights"
 )
+
+const nextWhenItKeepsFailing = "if it keeps failing, send the error_log_ref to the service's operator, who can find the full error in the log"
+
+// newSessionServerFault is the error of a session that the server could not read, make or reload: 503 with the reason
+// code. The client is answered from the api.DXAPIError inside, which holds operation, clientCause and next; detail (the
+// call that failed) and cause go to the log only, with the whole chain.
+func newSessionServerFault(code string, operation string, clientCause string, next string, detail string, cause error) error {
+	answer := api.NewAPIError(http.StatusServiceUnavailable, code, operation, errors.New(clientCause), next)
+	return fmt.Errorf("%w: %s: %w", answer, detail, cause)
+}
+
+// regenerateFailedStep names, for the log, what failed in RegenerateSessionObject: it returns allowed with a failure
+// only when OnCreateSessionObject is what failed.
+func regenerateFailedStep(allowed bool) string {
+	if allowed {
+		return "OnCreateSessionObject"
+	}
+	return "RegenerateSessionObject"
+}
+
+// refuseFailedSignIn answers 503 SESSION_CREATE_FAILED when the server could not make the session of a user who gave
+// valid credentials. No session is stored. step, the call that failed, and cause go to the log only.
+func refuseFailedSignIn(aepr *api.DXAPIEndPointRequest, userId int64, step string, cause error) error {
+	err := newSessionServerFault("SESSION_CREATE_FAILED",
+		"making the session of the user who signs in",
+		"the server could not load the user's rights or make the session",
+		"start the sign-in again in a moment; "+nextWhenItKeepsFailing,
+		fmt.Sprintf("user %d: %s", userId, step), cause)
+	aepr.WriteResponseAsInternalServerError("SESSION_CREATE_FAILED", err)
+	return err
+}
 
 // refuseFailedSessionRefresh answers 503 SESSION_REFRESH_FAILED when the server could not check whether the rights of a
 // signed-in user changed, or could not reload the session after a change: the old session may hold a right that was
@@ -2082,12 +2130,11 @@ func refuseFailedSessionRefresh(aepr *api.DXAPIEndPointRequest, userId int64, cl
 	if cause == nil {
 		cause = errors.New("it returned no session object and no error")
 	}
-	answer := api.NewAPIError(http.StatusServiceUnavailable, "SESSION_REFRESH_FAILED",
+	err := newSessionServerFault("SESSION_REFRESH_FAILED",
 		"reloading the session and the rights of the signed-in user",
-		errors.New(clientCause),
-		"send the request again in a moment, you are still signed in; if it keeps failing, send the error_log_ref to the service's operator, who can find the full error in the log")
-	// The client is answered from answer, the first DXAPIError in the chain; the log line carries the whole chain.
-	err := fmt.Errorf("%w: user %d: %s: %w", answer, userId, step, cause)
+		clientCause,
+		"send the request again in a moment, you are still signed in; "+nextWhenItKeepsFailing,
+		fmt.Sprintf("user %d: %s", userId, step), cause)
 	aepr.WriteResponseAsInternalServerError("SESSION_REFRESH_FAILED", err)
 	return err
 }
@@ -2110,6 +2157,11 @@ func (s *DxmSelf) MiddlewareUserLoggedAndPrivilegeCheck(aepr *api.DXAPIEndPointR
 
 	sessionObject, err := SessionKeyToSessionObject(aepr, sessionKey)
 	if err != nil {
+		var serverFault *api.DXAPIError
+		if errors.As(err, &serverFault) {
+			aepr.WriteResponseAsInternalServerError(serverFault.Code, err)
+			return err
+		}
 		aepr.WriteResponseAsErrorMessageNotLogged(http.StatusUnauthorized, "SESSION_EXPIRED", "NOT_ERROR:SESSION_EXPIRED")
 		return nil
 	}
@@ -2180,12 +2232,7 @@ func (s *DxmSelf) MiddlewareUserLoggedAndPrivilegeCheck(aepr *api.DXAPIEndPointR
 
 		newSessionObject, allowed, regenerateErr := s.RegenerateSessionObject(aepr, userId, sessionKey, freshUser, organizationId, organizationUid, organization, userOrganizationMemberships)
 		if regenerateErr != nil || newSessionObject == nil {
-			// allowed comes with a failure only when OnCreateSessionObject is what failed.
-			step := "RegenerateSessionObject"
-			if allowed {
-				step = "OnCreateSessionObject"
-			}
-			return refuseFailedSessionRefresh(aepr, userId, refreshCauseReloadFailed, step, regenerateErr)
+			return refuseFailedSessionRefresh(aepr, userId, refreshCauseReloadFailed, regenerateFailedStep(allowed), regenerateErr)
 		}
 		newSessionObject["privilege_version"] = currentPrivilegeVersion
 		if allowed {

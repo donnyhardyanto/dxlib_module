@@ -2,6 +2,44 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-040: a right taken away during a sign-in stayed in use
+
+- **Reported**: 2026-12-27, by a reading of module/self.
+- **Cause**: `module/self/self.go` `RegenerateSessionObject` read the rights first and the privilege version last. When a
+  right was taken away between the two reads, the new session held the old rights at the new version, so it looked
+  current to `MiddlewareUserLoggedAndPrivilegeCheck` and the removed right stayed in use until the next change of
+  rights or the end of the session.
+- **Fixed**: 2026-12-27. The version is read first. A change of rights during the reads then leaves the session at the
+  version before it, and the next request refreshes the session. Test:
+  `TestSignInDuringAChangeOfRightsDoesNotKeepTheRemovedRight`.
+- **Limit**: the sign-in handlers read the user and organization rows before they call `RegenerateSessionObject`. A
+  user or organization that is suspended or deleted between that read and the version read is still not noticed.
+
+## BUG-039: a server fault at sign-in was answered 401 with the text of the error
+
+- **Reported**: 2026-12-27, by a reading of module/self.
+- **Cause**: the six sign-in handlers of `module/self/self.go` (`SelfLogin`, `SelfLoginV2`, `SelfLoginCaptcha`,
+  `SelfLoginCaptchaV2`, `SelfLoginCaptchaV3`, `SelfLoginToken`) answered every error of `RegenerateSessionObject` with
+  401 `SESSION_KEY_EXPIRED` and put the error's text in the body. After a database error the client saw the query, with
+  its schema and table names. A client of `SelfLoginToken` that signs out on 401 did so.
+- **Fixed**: 2026-12-27. The first five answer 503 `SESSION_CREATE_FAILED` and store no session. `SelfLoginToken`, whose
+  user has a session already, answers 503 `SESSION_REFRESH_FAILED` and keeps it. The answer says what the client can do;
+  the full error is in the log, under the answer's `error_log_ref`. `RegenerateSessionObject` returns the cause of a
+  failed version read instead of `PRIVILEGE_VERSION_READ_FAILED`, so that the cause is in the same log entry. Test:
+  `TestSignInAnswersAServerErrorWhenTheSessionCannotBeMade`.
+
+## BUG-038: a session store that did not answer was reported as an expired session
+
+- **Reported**: 2026-12-27, by a reading of module/self.
+- **Cause**: `module/self/self.go` `MiddlewareUserLoggedAndPrivilegeCheck` answered every error of
+  `SessionKeyToSessionObject` with 401 `SESSION_EXPIRED`, the failed read of the session store included. A client that
+  signs out on 401 did so in an outage of the store.
+- **Fixed**: 2026-12-27. When the store does not answer, `SessionKeyToSessionObject` returns an error that holds an
+  `api.DXAPIError`, and the middleware answers 503 `SESSION_REFRESH_FAILED`. The stored session is not changed. The full
+  error is in the log without the session key. An absent session is answered 401 as before, and so is a stored value
+  that is not a JSON object, because no later request can read it either. Tests:
+  `TestSessionReadTellsAStoreFaultFromAnEndedSession` and `TestPrivilegeRefreshRefusesWhileTheReloadFails`.
+
 ## BUG-037: a privilege version that could not be read counted as version 1, so a removed right stayed in use
 
 - **Reported**: 2026-12-27, by a reading of module/user_management.
@@ -15,8 +53,7 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
   included. `GetOrInitUserPrivilegeVersion` keeps its signature for other callers, is deprecated, and answers -1 when
   the version cannot be read. Tests: `TestReadOrInitUserPrivilegeVersion`,
   `TestRegenerateSessionObjectRefusesAnUnreadableVersion` and `TestPrivilegeRefreshRefusesWhileTheReloadFails`.
-- **Limit**: the session itself is read from the same store just before. When that read fails, the request is refused
-  with 401 `SESSION_EXPIRED`, as before; the stored session is not deleted.
+- **Limit**: this fix did not change the read of the session itself, which comes first from the same store; BUG-038 did.
 
 ## BUG-036: a database error during a privilege refresh signed the user out
 
