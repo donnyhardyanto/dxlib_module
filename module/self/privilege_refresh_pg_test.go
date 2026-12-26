@@ -9,6 +9,7 @@ package self
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -220,6 +221,114 @@ func TestPrivilegeRefreshKeepsTheServiceFieldsAfterARefusal(t *testing.T) {
 		checkRefreshedSession(t, "in the request", aepr.LocalData["session_object"].(utils.JSON))
 		checkRefreshedSession(t, "in the store", store.session(t))
 	})
+}
+
+// execSQL runs one statement against the test database, on the schema of the test's tables (%s in q).
+func execSQL(t *testing.T, q string) {
+	t.Helper()
+	table := user_management.ModuleUserManagement.RolePrivilege
+	if err := table.EnsureDatabase(); err != nil {
+		t.Fatal(err)
+	}
+	schema, _, _ := strings.Cut(table.GetFullTableName(), ".")
+	q = fmt.Sprintf(q, schema)
+	if _, err := table.Database.Connection.Exec(q); err != nil {
+		t.Fatalf("%s: %v", q, err)
+	}
+}
+
+// BUG-035: when the rights cannot be read or OnCreateSessionObject fails, the request is refused, the old session and
+// its rights are not used, and the first request after the fault ends refreshes the session.
+func TestPrivilegeRefreshRefusesWhileTheReloadFails(t *testing.T) {
+	const hookSecret = "hook detail 4711"
+	type hook = func(*api.DXAPIEndPointRequest, utils.JSON, utils.JSON, utils.JSON) (utils.JSON, error)
+	breakTable := func(name string) func(t *testing.T, s *DxmSelf) func() {
+		return func(t *testing.T, _ *DxmSelf) func() {
+			execSQL(t, "ALTER TABLE %s."+name+" RENAME TO "+name+"_away")
+			return func() { execSQL(t, "ALTER TABLE %s."+name+"_away RENAME TO "+name) }
+		}
+	}
+	breakHook := func(broken hook) func(t *testing.T, s *DxmSelf) func() {
+		return func(_ *testing.T, s *DxmSelf) func() {
+			working := s.OnCreateSessionObject
+			s.OnCreateSessionObject = broken
+			return func() { s.OnCreateSessionObject = working }
+		}
+	}
+	for _, c := range []struct {
+		name string
+		// privileges are the endpoints asked while the fault lasts. A removed right never reaches the hook: it is
+		// refused with 403 before (BUG-033).
+		privileges []string
+		fail       func(t *testing.T, s *DxmSelf) (repair func())
+	}{
+		{"the role memberships cannot be read", []string{refreshTestRemoved, refreshTestKept}, breakTable("user_role_membership")},
+		{"the rights of a role cannot be read", []string{refreshTestRemoved, refreshTestKept}, breakTable("role_privilege")},
+		{"OnCreateSessionObject returns an error", []string{refreshTestKept}, breakHook(
+			func(_ *api.DXAPIEndPointRequest, _ utils.JSON, _ utils.JSON, sessionObject utils.JSON) (utils.JSON, error) {
+				return sessionObject, errors.New(hookSecret)
+			})},
+		{"OnCreateSessionObject returns no session and no error", []string{refreshTestKept}, breakHook(
+			func(*api.DXAPIEndPointRequest, utils.JSON, utils.JSON, utils.JSON) (utils.JSON, error) {
+				return nil, nil
+			})},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, store := newPrivilegeRefresh(t, "'en'")
+			before := store.values[refreshTestSessionKey]
+			repair := c.fail(t, s)
+			for _, privilege := range c.privileges {
+				aepr, rec := signedInRequest(privilege)
+				// An error, not only a written answer: the route handler runs the next middleware after a nil.
+				if err := s.MiddlewareUserLoggedAndPrivilegeCheck(aepr); err == nil {
+					t.Errorf("%s during the fault: no error", privilege)
+				}
+				if rec.Code != http.StatusServiceUnavailable {
+					t.Errorf("%s during the fault: status %d, want 503", privilege, rec.Code)
+				}
+				checkRefusalBody(t, rec.Body.String(), hookSecret)
+				if store.values[refreshTestSessionKey] != before {
+					t.Errorf("%s during the fault: the stored session changed to %q", privilege, store.values[refreshTestSessionKey])
+				}
+			}
+
+			repair()
+			aepr, rec := signedInRequest(refreshTestKept)
+			if err := s.MiddlewareUserLoggedAndPrivilegeCheck(aepr); err != nil {
+				t.Fatalf("the kept privilege after the fault: %v (status %d)", err, rec.Code)
+			}
+			checkRefreshedSession(t, "in the request", aepr.LocalData["session_object"].(utils.JSON))
+			checkRefreshedSession(t, "in the store", store.session(t))
+			aepr, rec = signedInRequest(refreshTestRemoved)
+			if err := s.MiddlewareUserLoggedAndPrivilegeCheck(aepr); err == nil || rec.Code != http.StatusForbidden {
+				t.Errorf("the removed privilege after the fault: error %v, status %d, want 403", err, rec.Code)
+			}
+		})
+	}
+}
+
+// checkRefusalBody checks that the answer to a failed reload names the failure and what to do next, and nothing of
+// the server's inside.
+func checkRefusalBody(t *testing.T, text string, hookSecret string) {
+	t.Helper()
+	var body utils.JSON
+	if err := json.Unmarshal([]byte(text), &body); err != nil {
+		t.Errorf("answer %q: %v", text, err)
+		return
+	}
+	if body["reason"] != "SESSION_REFRESH_FAILED" {
+		t.Errorf("reason %v, want SESSION_REFRESH_FAILED", body["reason"])
+	}
+	for _, field := range []string{"operation", "cause", "next", "error_log_ref"} {
+		if v, _ := body[field].(string); v == "" {
+			t.Errorf("the answer has no %s: %s", field, text)
+		}
+	}
+	for _, inside := range []string{hookSecret, "refresh_", "role_membership", "role_privilege", "SELECT", "pq:", "DB_", "OnCreateSessionObject", refreshTestSessionKey} {
+		if strings.Contains(text, inside) {
+			t.Errorf("the answer names %q: %s", inside, text)
+		}
+	}
 }
 
 // A refresh by an allowed request stores the new rights, the service's fields and the current version.
