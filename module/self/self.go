@@ -2058,6 +2058,29 @@ func (s *DxmSelf) CheckMaintenanceMode(aepr *api.DXAPIEndPointRequest, userEffec
 	return CheckUserPrivilegeForEndPoint(aepr, userEffectivePrivilegeIds)
 }
 
+// refuseFailedSessionRefresh answers 503 SESSION_REFRESH_FAILED when the session of a signed-in user could not be
+// reloaded after a change of rights: the old session may hold a right that was taken away, so the request does not go
+// on with it. The stored session stays as it is, at its old version, and the next request reloads it. cause goes to the
+// log only. It is nil when OnCreateSessionObject returned no session and no error. reachedHook is the allowed result of
+// RegenerateSessionObject, which comes with a failure only when OnCreateSessionObject is what failed.
+func refuseFailedSessionRefresh(aepr *api.DXAPIEndPointRequest, userId int64, reachedHook bool, cause error) error {
+	step := "RegenerateSessionObject"
+	if reachedHook {
+		step = "OnCreateSessionObject"
+	}
+	if cause == nil {
+		cause = errors.New("it returned no session object and no error")
+	}
+	answer := api.NewAPIError(http.StatusServiceUnavailable, "SESSION_REFRESH_FAILED",
+		"reloading the session and the rights of the signed-in user",
+		errors.New("the rights changed and the server could not load the new ones"),
+		"send the request again in a moment, you are still signed in; if it keeps failing, send the error_log_ref to the service's operator, who can find the full error in the log")
+	// The client is answered from answer, the first DXAPIError in the chain; the log line carries the whole chain.
+	err := fmt.Errorf("%w: user %d: %s: %w", answer, userId, step, cause)
+	aepr.WriteResponseAsInternalServerError("SESSION_REFRESH_FAILED", err)
+	return err
+}
+
 func (s *DxmSelf) MiddlewareUserLoggedAndPrivilegeCheck(aepr *api.DXAPIEndPointRequest) (err error) {
 	aepr.Log.Debugf("Middleware Start: %s", aepr.EndPoint.Uri)
 	defer aepr.Log.Debugf("Middleware Done: %s", aepr.EndPoint.Uri)
@@ -2136,28 +2159,27 @@ func (s *DxmSelf) MiddlewareUserLoggedAndPrivilegeCheck(aepr *api.DXAPIEndPointR
 		}
 
 		newSessionObject, allowed, regenerateErr := s.RegenerateSessionObject(aepr, userId, sessionKey, freshUser, organizationId, organizationUid, organization, userOrganizationMemberships)
-		if regenerateErr == nil && newSessionObject != nil {
-			newSessionObject["privilege_version"] = currentPrivilegeVersion
-			if allowed {
-				configSystem := *configuration.Manager.Configurations["system"].Data
-				if configSystemSession, ok := configSystem["sessions"].(utils.JSON); ok {
-					if sessionKeyTTLAsInt, ok := configSystemSession["session_ttl_in_seconds"].(int); ok {
-						sessionKeyTTLAsDuration := time.Duration(sessionKeyTTLAsInt) * time.Second
-						_ = user_management.ModuleUserManagement.SessionRedis.Set(aepr.Context, sessionKey, newSessionObject, sessionKeyTTLAsDuration)
-					}
-				}
-				aepr.Log.Infof("Privilege version stale for user %d (session=%d, current=%d), session refreshed", userId, sessionPrivilegeVersion, currentPrivilegeVersion)
-			} else {
-				// OnCreateSessionObject has not run, so this object lacks the service's fields: the checks below use its
-				// rights to refuse the request, and the stored session stays stale for the next request to refresh.
-				aepr.Log.Infof("Privilege version stale for user %d (session=%d, current=%d), the new rights do not allow %s, session not stored", userId, sessionPrivilegeVersion, currentPrivilegeVersion, aepr.EndPoint.Uri)
-			}
-			sessionObject = newSessionObject
-			aepr.LocalData["session_object"] = sessionObject
-			aepr.LocalData["user"] = freshUser
-		} else if regenerateErr != nil {
-			aepr.Log.Warnf("Failed to regenerate session for privilege refresh: %v", regenerateErr)
+		if regenerateErr != nil || newSessionObject == nil {
+			return refuseFailedSessionRefresh(aepr, userId, allowed, regenerateErr)
 		}
+		newSessionObject["privilege_version"] = currentPrivilegeVersion
+		if allowed {
+			configSystem := *configuration.Manager.Configurations["system"].Data
+			if configSystemSession, ok := configSystem["sessions"].(utils.JSON); ok {
+				if sessionKeyTTLAsInt, ok := configSystemSession["session_ttl_in_seconds"].(int); ok {
+					sessionKeyTTLAsDuration := time.Duration(sessionKeyTTLAsInt) * time.Second
+					_ = user_management.ModuleUserManagement.SessionRedis.Set(aepr.Context, sessionKey, newSessionObject, sessionKeyTTLAsDuration)
+				}
+			}
+			aepr.Log.Infof("Privilege version stale for user %d (session=%d, current=%d), session refreshed", userId, sessionPrivilegeVersion, currentPrivilegeVersion)
+		} else {
+			// OnCreateSessionObject has not run, so this object lacks the service's fields: the checks below use its
+			// rights to refuse the request, and the stored session stays stale for the next request to refresh.
+			aepr.Log.Infof("Privilege version stale for user %d (session=%d, current=%d), the new rights do not allow %s, session not stored", userId, sessionPrivilegeVersion, currentPrivilegeVersion, aepr.EndPoint.Uri)
+		}
+		sessionObject = newSessionObject
+		aepr.LocalData["session_object"] = sessionObject
+		aepr.LocalData["user"] = freshUser
 	}
 
 	// Enforce read-only for SUSPENDED organizations

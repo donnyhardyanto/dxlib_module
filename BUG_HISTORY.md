@@ -2,6 +2,19 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-035: a failed privilege refresh kept the old session and the old rights
+
+- **Reported**: 2026-12-25, by a reading of module/self.
+- **Cause**: `module/self/self.go` `MiddlewareUserLoggedAndPrivilegeCheck` only logged a warning when
+  `RegenerateSessionObject`, or the service's `OnCreateSessionObject` that it calls, returned an error, and nothing
+  when the hook returned no session and no error. The request then went on with the old session, so a right that was
+  taken away stayed in use while the failure lasted.
+- **Fixed**: 2026-12-27. Such a request is refused with 503 `SESSION_REFRESH_FAILED`. The answer says that the reload
+  failed and what the caller can do; the full error is in the log, under the answer's `error_log_ref`. The stored
+  session stays at its old version, so the first request after the fault reloads it and the user stays signed in.
+  While a fault lasts, every request of a user whose rights changed is refused; other users are not affected. Test:
+  `TestPrivilegeRefreshRefusesWhileTheReloadFails`.
+
 ## BUG-034: a refused request stored a refreshed session without the service's own fields
 
 - **Reported**: 2026-12-25, by a reading of module/self.
