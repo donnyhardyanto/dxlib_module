@@ -12,8 +12,13 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
 - **Fixed**: 2026-12-27. Such a request is refused with 503 `SESSION_REFRESH_FAILED`. The answer says that the reload
   failed and what the caller can do; the full error is in the log, under the answer's `error_log_ref`. The stored
   session stays at its old version, so the first request after the fault reloads it and the user stays signed in.
-  While a fault lasts, every request of a user whose rights changed is refused; other users are not affected. Test:
-  `TestPrivilegeRefreshRefusesWhileTheReloadFails`.
+  While such a fault lasts, every request of a user whose rights changed is refused; other users are not affected.
+  Test: `TestPrivilegeRefreshRefusesWhileTheReloadFails`.
+- **Limit**: the user stays signed in only when `RegenerateSessionObject` or `OnCreateSessionObject` is what fails. The
+  user and organization rows are read before them, and this fix does not change those reads. When the whole database
+  is down, the user row fails first: the request is refused with 401 `SESSION_EXPIRED`, the stored session is deleted,
+  and the user must sign in again after the fault. When only the organization row cannot be read, the same happens
+  with 403 `ORGANIZATION_NOT_FOUND`.
 
 ## BUG-034: a refused request stored a refreshed session without the service's own fields
 
