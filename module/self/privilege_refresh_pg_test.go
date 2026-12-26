@@ -44,9 +44,17 @@ type memoryStore struct {
 	values map[string]string
 	// failing holds the keys that cannot be read, each with its error.
 	failing map[string]error
+	// beforeGet and afterGet, when set, run before the value of a key is read and after it.
+	beforeGet, afterGet func(key string)
 }
 
 func (m *memoryStore) Get(_ context.Context, key string) *goredis.StringCmd {
+	if m.beforeGet != nil {
+		m.beforeGet(key)
+	}
+	if m.afterGet != nil {
+		defer m.afterGet(key)
+	}
 	if err := m.failing[key]; err != nil {
 		return goredis.NewStringResult("", err)
 	}
@@ -132,11 +140,13 @@ func newPrivilegeRefresh(t *testing.T, language string) (*DxmSelf, *memoryStore)
 		"CREATE SCHEMA " + schema,
 		"CREATE TABLE " + schema + ".user (id bigint, uid text, loginid text, fullname text, status text, language text, is_deleted boolean DEFAULT false)",
 		"CREATE TABLE " + schema + ".organization (id bigint, uid text, name text, status text, is_deleted boolean DEFAULT false)",
+		"CREATE TABLE " + schema + ".user_organization_membership (id bigint, uid text, user_id bigint, organization_id bigint, organization_uid text, order_index bigint, is_deleted boolean DEFAULT false)",
 		"CREATE TABLE " + schema + ".user_role_membership (id bigint, uid text, user_id bigint, role_id bigint, is_deleted boolean DEFAULT false)",
 		"CREATE TABLE " + schema + ".role_privilege (id bigint, uid text, role_id bigint, privilege_id bigint, privilege_nameid text, is_deleted boolean DEFAULT false)",
 		"CREATE TABLE " + schema + ".menu_item (id bigint, uid text, nameid text, item_index bigint, parent_id bigint, privilege_id bigint, is_deleted boolean DEFAULT false)",
 		"INSERT INTO " + schema + ".user VALUES (7, 'uid-7', 'someone', 'Some One', 'ACTIVE', " + language + ")",
 		"INSERT INTO " + schema + ".organization VALUES (3, 'uid-3', 'Some Organization', 'ACTIVE')",
+		"INSERT INTO " + schema + ".user_organization_membership VALUES (1, 'uid-1', 7, 3, 'uid-3', 1)",
 		"INSERT INTO " + schema + ".user_role_membership VALUES (1, 'uid-1', 7, 5)",
 		"INSERT INTO " + schema + ".role_privilege VALUES (1, 'uid-1', 5, 11, '" + refreshTestKept + "')",
 	} {
@@ -149,7 +159,8 @@ func newPrivilegeRefresh(t *testing.T, language string) (*DxmSelf, *memoryStore)
 	savedStore := um.SessionRedis
 	t.Cleanup(func() { um.SessionRedis = savedStore })
 	for name, table := range map[string]**tables.DXTable{
-		"user": &um.User, "organization": &um.Organization, "user_role_membership": &um.UserRoleMembership,
+		"user": &um.User, "organization": &um.Organization,
+		"user_organization_membership": &um.UserOrganizationMembership, "user_role_membership": &um.UserRoleMembership,
 		"role_privilege": &um.RolePrivilege, "menu_item": &um.MenuItem,
 	} {
 		saved := *table
@@ -253,7 +264,7 @@ func execSQL(t *testing.T, q string) {
 	}
 }
 
-// BUG-035, BUG-036, BUG-037: when the version, the user, the organization or the rights cannot be read, or
+// BUG-035, BUG-036, BUG-037, BUG-038: when the session, the version, the user, the organization or the rights cannot be read, or
 // OnCreateSessionObject fails, the request is refused, the old session and its rights are not used, the user stays
 // signed in, and the first request after the fault ends refreshes the session.
 func TestPrivilegeRefreshRefusesWhileTheReloadFails(t *testing.T) {
@@ -265,9 +276,11 @@ func TestPrivilegeRefreshRefusesWhileTheReloadFails(t *testing.T) {
 			return func() { execSQL(t, "ALTER TABLE %s."+name+"_away RENAME TO \""+name+"\"") }
 		}
 	}
-	breakVersion := func(_ *testing.T, _ *DxmSelf, store *memoryStore) func() {
-		store.failing[refreshTestVersionKey] = errors.New(faultSecret)
-		return func() { delete(store.failing, refreshTestVersionKey) }
+	breakKey := func(key string) func(t *testing.T, s *DxmSelf, store *memoryStore) func() {
+		return func(_ *testing.T, _ *DxmSelf, store *memoryStore) func() {
+			store.failing[key] = errors.New(faultSecret)
+			return func() { delete(store.failing, key) }
+		}
 	}
 	breakHook := func(broken hook) func(t *testing.T, s *DxmSelf, store *memoryStore) func() {
 		return func(_ *testing.T, s *DxmSelf, _ *memoryStore) func() {
@@ -283,7 +296,8 @@ func TestPrivilegeRefreshRefusesWhileTheReloadFails(t *testing.T) {
 		privileges []string
 		fail       func(t *testing.T, s *DxmSelf, store *memoryStore) (repair func())
 	}{
-		{"the privilege version cannot be read", []string{refreshTestRemoved, refreshTestKept}, breakVersion},
+		{"the session cannot be read", []string{refreshTestRemoved, refreshTestKept}, breakKey(refreshTestSessionKey)},
+		{"the privilege version cannot be read", []string{refreshTestRemoved, refreshTestKept}, breakKey(refreshTestVersionKey)},
 		{"the user cannot be read", []string{refreshTestRemoved, refreshTestKept}, breakTable("user")},
 		{"the organization cannot be read", []string{refreshTestRemoved, refreshTestKept}, breakTable("organization")},
 		{"the role memberships cannot be read", []string{refreshTestRemoved, refreshTestKept}, breakTable("user_role_membership")},
@@ -310,7 +324,7 @@ func TestPrivilegeRefreshRefusesWhileTheReloadFails(t *testing.T) {
 				if rec.Code != http.StatusServiceUnavailable {
 					t.Errorf("%s during the fault: status %d, want 503", privilege, rec.Code)
 				}
-				checkRefusalBody(t, rec.Body.String(), faultSecret)
+				checkRefusalBody(t, rec.Body.String(), "SESSION_REFRESH_FAILED", faultSecret)
 				if store.values[refreshTestSessionKey] != before {
 					t.Errorf("%s during the fault: the stored session changed to %q", privilege, store.values[refreshTestSessionKey])
 					store.values[refreshTestSessionKey] = before
@@ -361,8 +375,8 @@ func TestPrivilegeRefreshEndsTheSessionOfAnAbsentRow(t *testing.T) {
 	}
 }
 
-// BUG-037: no session is made at a version that could not be read, at sign-in included. The sign-in handlers put the
-// text of the error in their answer, so it does not hold the cause.
+// BUG-037: no session is made at a version that could not be read, at sign-in included. The error holds the cause, which
+// the callers write to the log.
 func TestRegenerateSessionObjectRefusesAnUnreadableVersion(t *testing.T) {
 	const faultSecret = "fault detail 4711"
 	s, store := newPrivilegeRefresh(t, "'en'")
@@ -373,22 +387,22 @@ func TestRegenerateSessionObjectRefusesAnUnreadableVersion(t *testing.T) {
 	if err == nil || session != nil || allowed {
 		t.Fatalf("session %v, allowed %v, error %v, want only an error", session, allowed, err)
 	}
-	if strings.Contains(err.Error(), faultSecret) {
-		t.Errorf("the error holds the cause: %v", err)
+	if !strings.Contains(err.Error(), faultSecret) {
+		t.Errorf("the error does not hold the cause: %v", err)
 	}
 }
 
-// checkRefusalBody checks that the answer to a failed reload names the failure and what to do next, and nothing of
-// the server's inside.
-func checkRefusalBody(t *testing.T, text string, faultSecret string) {
+// checkRefusalBody checks that the answer to a failed reload or sign-in has the reason, names the failure and what to do
+// next, and nothing of the server's inside.
+func checkRefusalBody(t *testing.T, text string, reason string, faultSecret string) {
 	t.Helper()
 	var body utils.JSON
 	if err := json.Unmarshal([]byte(text), &body); err != nil {
 		t.Errorf("answer %q: %v", text, err)
 		return
 	}
-	if body["reason"] != "SESSION_REFRESH_FAILED" {
-		t.Errorf("reason %v, want SESSION_REFRESH_FAILED", body["reason"])
+	if body["reason"] != reason {
+		t.Errorf("reason %v, want %s", body["reason"], reason)
 	}
 	for _, field := range []string{"operation", "cause", "next", "error_log_ref"} {
 		if v, _ := body[field].(string); v == "" {
