@@ -70,7 +70,10 @@ func TestSelfProfileEditIgnoresBuiltInFields(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	t.Cleanup(func() { _, _ = d.Connection.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE") })
+	t.Cleanup(func() {
+		_, _ = d.Connection.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE")
+		_ = d.Disconnect() // the server takes 100 connections, fewer than all tests together hold open
+	})
 
 	saved := user_management.ModuleUserManagement.User
 	user_management.ModuleUserManagement.User = tables.NewDXTableSimple(nameId, schema+".user", schema+".user",

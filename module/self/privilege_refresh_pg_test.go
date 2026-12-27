@@ -145,7 +145,10 @@ func newPrivilegeRefresh(t *testing.T, language string) (*DxmSelf, *memoryStore)
 		t.Fatal(err)
 	}
 	schema := "refresh_" + tag
-	t.Cleanup(func() { _, _ = d.Connection.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE") })
+	t.Cleanup(func() {
+		_, _ = d.Connection.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE")
+		_ = d.Disconnect() // the server takes 100 connections, fewer than all tests together hold open
+	})
 	for _, q := range []string{
 		"CREATE SCHEMA " + schema,
 		"CREATE TABLE " + schema + ".user (id bigint, uid text, loginid text, fullname text, status text, language text, is_deleted boolean DEFAULT false)",

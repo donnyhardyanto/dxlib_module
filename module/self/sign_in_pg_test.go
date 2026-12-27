@@ -227,7 +227,7 @@ func TestSignInDuringASuspensionMakesNoCurrentSession(t *testing.T) {
 		}{
 			{"the user is suspended", "UPDATE %s.user SET status = 'SUSPENDED'", http.StatusForbidden, "USER_SUSPENDED", http.StatusForbidden},
 			{"the organization is deleted", "UPDATE %s.organization SET is_deleted = true", http.StatusForbidden, "ORGANIZATION_DELETED", http.StatusForbidden},
-			{"the organization is suspended", "UPDATE %s.organization SET status = 'SUSPENDED'", http.StatusOK, "", http.StatusForbidden},
+			{"the organization is suspended", "UPDATE %s.organization SET status = 'SUSPENDED'", http.StatusOK, "OK", http.StatusForbidden},
 		} {
 			for _, when := range []string{"before the version is read", "after the version is read"} {
 				t.Run(handler.name+", "+change.name+" "+when, func(t *testing.T) {
