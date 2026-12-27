@@ -156,10 +156,10 @@ func TestAccessRemovalIsRefusedWhenTheVersionCannotBeRaised(t *testing.T) {
 			if got := committed(); got != c.before {
 				t.Errorf("the database holds %q, want it unchanged at %q", got, c.before)
 			}
-			checkAccessRemovalError(t, err, "ACCESS_CHANGE_NOT_SAVED", "nothing was changed")
 			if rec.Body.Len() != 0 {
 				t.Errorf("an answer is written already: %s", rec.Body.String())
 			}
+			checkAccessRemovalError(t, err, "ACCESS_CHANGE_NOT_SAVED", "nothing was changed")
 		})
 	}
 }
@@ -179,8 +179,26 @@ func TestAccessRemovalSaysWhenOnlyTheSecondRaiseFails(t *testing.T) {
 				}
 				return
 			}
-			checkAccessRemovalError(t, err, "ACCESS_CHANGE_SAVED_SESSIONS_NOT_ENDED", "the change is saved")
+			next := "edit the user in a moment"
+			if c.name == "UserDelete" {
+				next = "delete the user again in a moment" // a deleted user cannot be edited
+			}
+			checkAccessRemovalError(t, err, "ACCESS_CHANGE_SAVED_SESSIONS_NOT_ENDED", next)
 		})
+	}
+}
+
+// BUG-041: a service that takes a right away from a role raises the version of each user who has the role, or gets an error.
+func TestAccessRemovalFromARoleRaisesTheVersionOfItsUsers(t *testing.T) {
+	um, _, _, store := newAccessRemovalStore(t)
+	store.committed = func() string { return "" }
+	aepr, _ := organizationRequest(3, nil)
+	if err := um.RaisePrivilegeVersionForRole(aepr.Context, &aepr.Log, 5); err != nil || !slices.Equal(store.keys, []string{testVersionKey}) {
+		t.Errorf("error %v, raised %q, want none and %q", err, store.keys, testVersionKey)
+	}
+	store.failing = []int{2}
+	if err := um.RaisePrivilegeVersionForRole(aepr.Context, &aepr.Log, 5); err == nil || !strings.Contains(err.Error(), storeFault) {
+		t.Errorf("error %v, want one with %q", err, storeFault)
 	}
 }
 
@@ -234,8 +252,11 @@ func checkAccessRemovalError(t *testing.T, err error, code string, next string) 
 	if answer.StatusCode != http.StatusServiceUnavailable || answer.Code != code || !strings.Contains(answer.Next, next) {
 		t.Errorf("answer %d %s, next %q, want 503 %s with %q", answer.StatusCode, answer.Code, answer.Next, code, next)
 	}
-	if strings.Contains(answer.Error()+answer.Next, storeFault) {
-		t.Errorf("the answer names the cause: %v", answer)
+	// The route handler answers a returned error with this call.
+	aepr, rec := organizationRequest(3, nil)
+	aepr.WriteResponseAsInternalServerError("EXECUTE_ERROR", err)
+	if body := rec.Body.String(); rec.Code != http.StatusServiceUnavailable || !strings.Contains(body, code) || strings.Contains(body, storeFault) {
+		t.Errorf("the client gets %d %s, want 503 with %s and without the cause", rec.Code, body, code)
 	}
 	if !strings.Contains(err.Error(), storeFault) {
 		t.Errorf("the error, which goes to the log, does not hold the cause: %v", err)

@@ -1018,6 +1018,10 @@ func (um *DxmUserManagement) DoUserEdit(aepr *api.DXAPIEndPointRequest, userId i
 				return err2
 			}
 		}
+		// The edit can suspend the user
+		if err2 = um.RaiseUserPrivilegeVersion(dtx.Ctx, userId); err2 != nil {
+			return accessRemovalRefused(err2)
+		}
 		return nil
 	})
 	if err != nil {
@@ -1025,7 +1029,9 @@ func (um *DxmUserManagement) DoUserEdit(aepr *api.DXAPIEndPointRequest, userId i
 	}
 
 	// Live sessions pick up the edited user (status, loginid, ...) on their next request
-	um.IncrementUserPrivilegeVersion(aepr.Context, userId)
+	if err = um.RaiseUserPrivilegeVersion(aepr.Context, userId); err != nil {
+		return 0, nil, accessRemovalNotEnded(err, reloadByEdit)
+	}
 
 	_, userRow, err := t.ShouldGetById(aepr.Context, &aepr.Log, userId)
 	if err != nil {
@@ -1104,6 +1110,9 @@ func (um *DxmUserManagement) DoUserDelete(aepr *api.DXAPIEndPointRequest, userId
 			}
 		}
 
+		if err2 = um.RaiseUserPrivilegeVersion(tx.Ctx, userId); err2 != nil {
+			return accessRemovalRefused(err2)
+		}
 		return nil
 	})
 	if err != nil {
@@ -1111,7 +1120,9 @@ func (um *DxmUserManagement) DoUserDelete(aepr *api.DXAPIEndPointRequest, userId
 	}
 
 	// Live sessions of the deleted user end on their next request
-	um.IncrementUserPrivilegeVersion(aepr.Context, userId)
+	if err = um.RaiseUserPrivilegeVersion(aepr.Context, userId); err != nil {
+		return 0, nil, accessRemovalNotEnded(err, reloadByDelete)
+	}
 
 	return userId, uid, nil
 }
@@ -1219,6 +1230,9 @@ func (um *DxmUserManagement) UserSuspend(aepr *api.DXAPIEndPointRequest) (err er
 		if err2 != nil {
 			return err2
 		}
+		if err2 = um.RaiseUserPrivilegeVersion(tx.Ctx, userId); err2 != nil {
+			return accessRemovalRefused(err2)
+		}
 		return nil
 	})
 	if err != nil {
@@ -1226,7 +1240,9 @@ func (um *DxmUserManagement) UserSuspend(aepr *api.DXAPIEndPointRequest) (err er
 	}
 
 	// Live sessions pick up the new status on their next request
-	um.IncrementUserPrivilegeVersion(aepr.Context, userId)
+	if err = um.RaiseUserPrivilegeVersion(aepr.Context, userId); err != nil {
+		return accessRemovalNotEnded(err, reloadByEdit)
+	}
 
 	aepr.WriteResponseAsJSON(http.StatusOK, nil, nil)
 	return nil

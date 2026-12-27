@@ -104,7 +104,10 @@ func (um *DxmUserManagement) UserRoleMembershipSoftDelete(aepr *api.DXAPIEndPoin
 		if uid, ok := userRoleMembership["uid"].(string); ok {
 			userRoleMembershipUid = uid
 		}
-		membershipUserId, _ = utils.GetInt64FromKV(userRoleMembership, "user_id")
+		membershipUserId, err2 = utils.GetInt64FromKV(userRoleMembership, "user_id")
+		if err2 != nil {
+			return err2
+		}
 
 		if um.OnUserRoleMembershipBeforeSoftDelete != nil {
 			err2 = um.OnUserRoleMembershipBeforeSoftDelete(aepr, dtx, userRoleMembership)
@@ -116,15 +119,21 @@ func (um *DxmUserManagement) UserRoleMembershipSoftDelete(aepr *api.DXAPIEndPoin
 		_, err2 = um.UserRoleMembership.TxSoftDelete(dtx, utils.JSON{
 			um.UserRoleMembership.FieldNameForRowId: userRoleMembershipId,
 		})
-		return err2
+		if err2 != nil {
+			return err2
+		}
+		if err2 = um.RaiseUserPrivilegeVersion(dtx.Ctx, membershipUserId); err2 != nil {
+			return accessRemovalRefused(err2)
+		}
+		return nil
 	})
 	if err != nil {
 		return err
 	}
 
 	// The user's live sessions lose the role on their next request
-	if membershipUserId != 0 {
-		um.IncrementUserPrivilegeVersion(aepr.Context, membershipUserId)
+	if err = um.RaiseUserPrivilegeVersion(aepr.Context, membershipUserId); err != nil {
+		return accessRemovalNotEnded(err, reloadByEdit)
 	}
 
 	aepr.WriteResponseAsJSON(http.StatusOK, nil, utils.JSON{"data": utils.JSON{
@@ -150,7 +159,10 @@ func (um *DxmUserManagement) UserRoleMembershipHardDelete(aepr *api.DXAPIEndPoin
 		if uid, ok := userRoleMembership["uid"].(string); ok {
 			userRoleMembershipUid = uid
 		}
-		membershipUserId, _ = utils.GetInt64FromKV(userRoleMembership, "user_id")
+		membershipUserId, err2 = utils.GetInt64FromKV(userRoleMembership, "user_id")
+		if err2 != nil {
+			return err2
+		}
 
 		if um.OnUserRoleMembershipBeforeHardDelete != nil {
 			err2 = um.OnUserRoleMembershipBeforeHardDelete(aepr, dtx, userRoleMembership)
@@ -162,15 +174,21 @@ func (um *DxmUserManagement) UserRoleMembershipHardDelete(aepr *api.DXAPIEndPoin
 		_, err2 = um.UserRoleMembership.TxHardDelete(dtx, utils.JSON{
 			um.UserRoleMembership.FieldNameForRowId: userRoleMembershipId,
 		})
-		return err2
+		if err2 != nil {
+			return err2
+		}
+		if err2 = um.RaiseUserPrivilegeVersion(dtx.Ctx, membershipUserId); err2 != nil {
+			return accessRemovalRefused(err2)
+		}
+		return nil
 	})
 	if err != nil {
 		return err
 	}
 
 	// The user's live sessions lose the role on their next request
-	if membershipUserId != 0 {
-		um.IncrementUserPrivilegeVersion(aepr.Context, membershipUserId)
+	if err = um.RaiseUserPrivilegeVersion(aepr.Context, membershipUserId); err != nil {
+		return accessRemovalNotEnded(err, reloadByEdit)
 	}
 
 	aepr.WriteResponseAsJSON(http.StatusOK, nil, utils.JSON{"data": utils.JSON{

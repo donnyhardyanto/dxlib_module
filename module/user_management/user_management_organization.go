@@ -787,6 +787,10 @@ func (um *DxmUserManagement) OrganizationEdit(aepr *api.DXAPIEndPointRequest) (e
 			return err
 		}
 	}
+	// The edit can suspend the organization
+	if err = um.RaisePrivilegeVersionForOrganization(aepr.Context, &aepr.Log, id); err != nil {
+		return accessRemovalRefused(err)
+	}
 	err = um.Organization.RequestEdit(aepr)
 	if err != nil {
 		return err
@@ -796,8 +800,12 @@ func (um *DxmUserManagement) OrganizationEdit(aepr *api.DXAPIEndPointRequest) (e
 }
 
 func (um *DxmUserManagement) OrganizationDelete(aepr *api.DXAPIEndPointRequest) (err error) {
-	if _, _, err = um.organizationByIdInScopeOr404(aepr); err != nil {
+	id, _, err := um.organizationByIdInScopeOr404(aepr)
+	if err != nil {
 		return err
+	}
+	if err = um.RaisePrivilegeVersionForOrganization(aepr.Context, &aepr.Log, id); err != nil {
+		return accessRemovalRefused(err)
 	}
 	err = um.Organization.RequestSoftDelete(aepr)
 	if err != nil {
@@ -809,6 +817,7 @@ func (um *DxmUserManagement) OrganizationDelete(aepr *api.DXAPIEndPointRequest) 
 
 // refreshOrganizationMemberSessions makes the live sessions of the organization
 // in the request's id parameter reload it (status, deletion) on their next request.
+// The answer of the change is written before it runs, so an error goes to the log only.
 func (um *DxmUserManagement) refreshOrganizationMemberSessions(aepr *api.DXAPIEndPointRequest) {
 	_, organizationId, err := aepr.GetParameterValueAsInt64(um.Organization.FieldNameForRowId)
 	if err != nil {

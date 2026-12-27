@@ -2,6 +2,69 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-045: a missing session configuration was reported as an expired session
+
+- **Reported**: 2026-12-27, by a reading of module/self.
+- **Cause**: `module/self/self.go` `SessionKeyToSessionObject` returned a plain error when `system.sessions` or its
+  `session_ttl_in_seconds` was missing or not a whole number, and `MiddlewareUserLoggedAndPrivilegeCheck` answers a
+  plain error with 401 `SESSION_EXPIRED`. Without a loaded `system` configuration it panicked.
+- **Fixed**: 2026-12-27. The answer is 500 `SESSION_CONFIGURATION_INVALID`, also from the sign-in handlers and the
+  language update. The log names the setting. Test: `TestSessionReadTellsAConfigurationFaultFromAnEndedSession`.
+
+## BUG-044: a user suspended during a sign-in got a session that looked current
+
+- **Reported**: 2026-12-27, by a reading of module/self.
+- **Cause**: the six sign-in handlers of `module/self/self.go` read the user and the organization before the privilege
+  version. When one of them was suspended or deleted between the two reads, the session held the old row at the new
+  version, so `MiddlewareUserLoggedAndPrivilegeCheck` took it as current.
+- **Fixed**: 2026-12-27. `makeSession` reads the version first, then the user and the organization again, then the
+  rights. A suspended or deleted user and a deleted organization get no session. A change after the version is read
+  leaves the session at the version before it, and the next request reloads it. What `OnAuthenticateUser` returned stays
+  in the session, with the organization's status of now. Tests: `TestSignInDuringASuspensionMakesNoCurrentSession` and
+  `TestSignInKeepsTheFieldsOfOnAuthenticateUser`.
+- **Limit**: `RegenerateSessionObject` itself does not read the rows again. A service that calls it must read the version
+  before the rows, as its comment says.
+
+## BUG-043: an error of the session store put the session key in the log and in the answer
+
+- **Reported**: 2026-12-27, by a reading of module/self.
+- **Cause**: the session store names the key in its errors, and the key of a session is the user's credential.
+  `module/self/self.go` returned the errors of `SessionRedis.Set`, `GetEx` and `Delete` as they were from the sign-in
+  handlers, `SelfLogout`, the language update and, for a value that cannot be decoded, `SessionKeyToSessionObject`. The
+  route handler writes a returned error to the log and into the 500 answer.
+- **Fixed**: 2026-12-27. The key is taken out of each of these errors. A session that cannot be stored is answered 503
+  `SESSION_CREATE_FAILED` (`SESSION_REFRESH_FAILED` from `SelfLoginToken` and the language update), and a sign-out that
+  cannot delete the session 503 `SESSION_DELETE_FAILED`. Tests: `TestSessionStoreErrorsDoNotHoldTheSessionKey`,
+  `TestLanguageUpdateKeepsTheSessionKeyOutOfItsErrors` and `TestSignInAnswersAServerErrorWhenTheSessionCannotBeMade`.
+
+## BUG-042: a sign-in without a session object was answered 200
+
+- **Reported**: 2026-12-27, by a reading of module/self.
+- **Cause**: when the service's `OnCreateSessionObject` returned no session and no error, the six sign-in handlers of
+  `module/self/self.go` stored null as the session and answered 200 with a key that did not work. `SelfLoginToken`
+  replaced the user's good session with it, which signed the user out.
+- **Fixed**: 2026-12-27. `RegenerateSessionObject` returns an error then. Nothing is stored, and the answer is 503
+  `SESSION_CREATE_FAILED`, or 503 `SESSION_REFRESH_FAILED` from `SelfLoginToken`, whose user keeps the session. Test:
+  `TestSignInAnswersAServerErrorWhenTheSessionCannotBeMade`.
+
+## BUG-041: access taken away while the session store did not answer stayed in use
+
+- **Reported**: 2026-12-27, by a reading of module/user_management.
+- **Cause**: `module/user_management/user_management_privilege_version.go` `IncrementUserPrivilegeVersion` only logged a
+  warning when the session store did not answer. The suspension, the deletion or the removed role was saved, the version
+  did not move, and a live session kept the old access until its next reload or its end. A client that went away just
+  after the change was saved had the same effect, because the raise used the context of the request.
+- **Fixed**: 2026-12-27. `UserSuspend`, `UserDelete`, `UserEdit`, the two deletions of a role membership,
+  `OrganizationEdit` and `OrganizationDelete` raise the version before the change is saved. When that fails, nothing is
+  saved and the answer is 503 `ACCESS_CHANGE_NOT_SAVED`. They raise it again after the change is saved, because a session
+  reloaded between the two holds the old access. When only that one fails, the answer is 503
+  `ACCESS_CHANGE_SAVED_SESSIONS_NOT_ENDED`. Neither raise stops when the client goes away. `RaiseUserPrivilegeVersion`,
+  `RaisePrivilegeVersionForRole` and `RaisePrivilegeVersionForOrganization` are new and return the error. The
+  `Increment...` functions still only log, for changes that take nothing away. Tests: the `TestAccessRemoval...` tests.
+- **Limit**: when the store stops answering between the two raises and a session of the user is reloaded in the same
+  moment, that session keeps the old access until the version is raised again. The answer says so and how to raise it.
+  `OrganizationEdit` and `OrganizationDelete` have written their answer by then, so for them it is in the log only.
+
 ## BUG-040: a right taken away during a sign-in stayed in use
 
 - **Reported**: 2026-12-27, by a reading of module/self.
@@ -12,8 +75,8 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
 - **Fixed**: 2026-12-27. The version is read first. A change of rights during the reads then leaves the session at the
   version before it, and the next request refreshes the session. Test:
   `TestSignInDuringAChangeOfRightsDoesNotKeepTheRemovedRight`.
-- **Limit**: the sign-in handlers read the user and organization rows before they call `RegenerateSessionObject`. A
-  user or organization that is suspended or deleted between that read and the version read is still not noticed.
+- **Limit**: this fix covered the rights only, not the user and organization rows, which a sign-in read before the
+  version; BUG-044 did.
 
 ## BUG-039: a server fault at sign-in was answered 401 with the text of the error
 

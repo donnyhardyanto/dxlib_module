@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"slices"
@@ -697,13 +698,9 @@ func (s *DxmSelf) SelfLogin(aepr *api.DXAPIEndPointRequest) (err error) {
 		return aepr.WriteResponseAndNewErrorf(500, "INTERNAL_ERROR", "SHOULD_NOT_HAPPEN:USER_ID_NOT_FOUND_IN_USER")
 	}
 	a := []any{userOrganizationMemberships}
-	sessionObject, allowed, err2 := s.RegenerateSessionObject(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a)
-	if err2 != nil {
-		return refuseFailedSignIn(aepr, userId, regenerateFailedStep(allowed), err2)
-	}
-
-	if !allowed {
-		return aepr.WriteResponseAndNewErrorf(http.StatusForbidden, "USER_ROLE_PRIVILEGE_FORBIDDEN", "NOT_ERROR:USER_ROLE_PRIVILEGE_FORBIDDEN")
+	sessionObject, err := s.makeSession(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a, false)
+	if err != nil {
+		return err
 	}
 
 	// Block login during maintenance mode for users without GLOBAL.SET_MAINTENANCE_MODE privilege
@@ -721,20 +718,7 @@ func (s *DxmSelf) SelfLogin(aepr *api.DXAPIEndPointRequest) (err error) {
 		}
 	}
 
-	configSystem := *configuration.Manager.Configurations["system"].Data
-	configSystemSession, ok := configSystem["sessions"].(utils.JSON)
-	if !ok {
-		return errors.New(ErrorConfigSystemSessionsNotFound)
-	}
-	sessionKeyTTLAsInt, ok := configSystemSession["session_ttl_in_seconds"].(int)
-	if !ok {
-		return errors.New("SHOULD_NOT_HAPPEN:SESSIONS_TTL_SECOND_NOT_FOUND_OR_NOT_INT")
-	}
-
-	sessionKeyTTLAsDuration := time.Duration(sessionKeyTTLAsInt) * time.Second
-
-	err = user_management.ModuleUserManagement.SessionRedis.Set(aepr.Context, sessionKey, sessionObject, sessionKeyTTLAsDuration)
-	if err != nil {
+	if err = storeMadeSession(aepr, userId, sessionKey, sessionObject, false); err != nil {
 		return err
 	}
 
@@ -899,13 +883,9 @@ func (s *DxmSelf) SelfLoginV2(aepr *api.DXAPIEndPointRequest) (err error) {
 		return aepr.WriteResponseAndNewErrorf(500, "INTERNAL_ERROR", "SHOULD_NOT_HAPPEN:USER_ID_NOT_FOUND_IN_USER")
 	}
 	a := []any{userOrganizationMemberships}
-	sessionObject, allowed, err2 := s.RegenerateSessionObject(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a)
-	if err2 != nil {
-		return refuseFailedSignIn(aepr, userId, regenerateFailedStep(allowed), err2)
-	}
-
-	if !allowed {
-		return aepr.WriteResponseAndNewErrorf(http.StatusForbidden, "USER_ROLE_PRIVILEGE_FORBIDDEN", "NOT_ERROR:USER_ROLE_PRIVILEGE_FORBIDDEN")
+	sessionObject, err := s.makeSession(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a, false)
+	if err != nil {
+		return err
 	}
 
 	// Block login during maintenance mode for users without GLOBAL.SET_MAINTENANCE_MODE privilege
@@ -923,20 +903,7 @@ func (s *DxmSelf) SelfLoginV2(aepr *api.DXAPIEndPointRequest) (err error) {
 		}
 	}
 
-	configSystem := *configuration.Manager.Configurations["system"].Data
-	configSystemSession, ok := configSystem["sessions"].(utils.JSON)
-	if !ok {
-		return errors.New(ErrorConfigSystemSessionsNotFound)
-	}
-	sessionKeyTTLAsInt, ok := configSystemSession["session_ttl_in_seconds"].(int)
-	if !ok {
-		return errors.New("SHOULD_NOT_HAPPEN:SESSIONS_TTL_SECOND_NOT_FOUND_OR_NOT_INT")
-	}
-
-	sessionKeyTTLAsDuration := time.Duration(sessionKeyTTLAsInt) * time.Second
-
-	err = user_management.ModuleUserManagement.SessionRedis.Set(aepr.Context, sessionKey, sessionObject, sessionKeyTTLAsDuration)
-	if err != nil {
+	if err = storeMadeSession(aepr, userId, sessionKey, sessionObject, false); err != nil {
 		return err
 	}
 
@@ -1112,13 +1079,9 @@ func (s *DxmSelf) SelfLoginCaptchaV3(aepr *api.DXAPIEndPointRequest) (err error)
 		return aepr.WriteResponseAndNewErrorf(500, "INTERNAL_ERROR", "SHOULD_NOT_HAPPEN:USER_ID_NOT_FOUND_IN_USER")
 	}
 	a := []any{userOrganizationMemberships}
-	sessionObject, allowed, err2 := s.RegenerateSessionObject(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a)
-	if err2 != nil {
-		return refuseFailedSignIn(aepr, userId, regenerateFailedStep(allowed), err2)
-	}
-
-	if !allowed {
-		return aepr.WriteResponseAndNewErrorf(http.StatusForbidden, "USER_ROLE_PRIVILEGE_FORBIDDEN", "NOT_ERROR:USER_ROLE_PRIVILEGE_FORBIDDEN")
+	sessionObject, err := s.makeSession(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a, false)
+	if err != nil {
+		return err
 	}
 
 	// Block login during maintenance mode for users without GLOBAL.SET_MAINTENANCE_MODE privilege
@@ -1136,20 +1099,7 @@ func (s *DxmSelf) SelfLoginCaptchaV3(aepr *api.DXAPIEndPointRequest) (err error)
 		}
 	}
 
-	configSystem := *configuration.Manager.Configurations["system"].Data
-	configSystemSession, ok := configSystem["sessions"].(utils.JSON)
-	if !ok {
-		return errors.New(ErrorConfigSystemSessionsNotFound)
-	}
-	sessionKeyTTLAsInt, ok := configSystemSession["session_ttl_in_seconds"].(int)
-	if !ok {
-		return errors.New("SHOULD_NOT_HAPPEN:SESSIONS_TTL_SECOND_NOT_FOUND_OR_NOT_INT")
-	}
-
-	sessionKeyTTLAsDuration := time.Duration(sessionKeyTTLAsInt) * time.Second
-
-	err = user_management.ModuleUserManagement.SessionRedis.Set(aepr.Context, sessionKey, sessionObject, sessionKeyTTLAsDuration)
-	if err != nil {
+	if err = storeMadeSession(aepr, userId, sessionKey, sessionObject, false); err != nil {
 		return err
 	}
 
@@ -1159,6 +1109,13 @@ func (s *DxmSelf) SelfLoginCaptchaV3(aepr *api.DXAPIEndPointRequest) (err error)
 	return err
 }
 
+// RegenerateSessionObject makes the session of the user with the user's rights of now. allowed is false when the rights do
+// not allow the endpoint of the request; the session then lacks the fields of OnCreateSessionObject. An error means that
+// there is no session to use, also when OnCreateSessionObject returned no session and no error.
+//
+// It does not read user and userLoggedOrganization again. A caller that read them before a change of the user's rights
+// makes a session that looks current and holds the old rows: read ReadOrInitUserPrivilegeVersion first, then the rows,
+// and put that version in privilege_version of the session.
 func (s *DxmSelf) RegenerateSessionObject(aepr *api.DXAPIEndPointRequest, userId int64, sessionKey string, user utils.JSON, userLoggedOrganizationId int64,
 	userLoggedOrganizationUid string, userLoggedOrganization utils.JSON, userOrganizationMemberships []any) (sessionObject utils.JSON, allowed bool, err error) {
 	var userEffectivePrivilegeIds map[string]int64
@@ -1277,6 +1234,9 @@ func (s *DxmSelf) RegenerateSessionObject(aepr *api.DXAPIEndPointRequest, userId
 		sessionObject, err = s.OnCreateSessionObject(aepr, user, userLoggedOrganization, sessionObject)
 		if err != nil {
 			return sessionObject, true, err
+		}
+		if sessionObject == nil {
+			return nil, true, errors.New("it returned no session object and no error")
 		}
 	}
 
@@ -1486,13 +1446,9 @@ func (s *DxmSelf) SelfLoginCaptcha(aepr *api.DXAPIEndPointRequest) (err error) {
 		return aepr.WriteResponseAndNewErrorf(500, "INTERNAL_ERROR", "SHOULD_NOT_HAPPEN:USER_ID_NOT_FOUND_IN_USER")
 	}
 	a := []any{userOrganizationMemberships}
-	sessionObject, allowed, err2 := s.RegenerateSessionObject(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a)
-	if err2 != nil {
-		return refuseFailedSignIn(aepr, userId, regenerateFailedStep(allowed), err2)
-	}
-
-	if !allowed {
-		return aepr.WriteResponseAndNewErrorf(http.StatusForbidden, "USER_ROLE_PRIVILEGE_FORBIDDEN", "NOT_ERROR:USER_ROLE_PRIVILEGE_FORBIDDEN")
+	sessionObject, err := s.makeSession(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a, false)
+	if err != nil {
+		return err
 	}
 
 	// Block login during maintenance mode for users without GLOBAL.SET_MAINTENANCE_MODE privilege
@@ -1510,20 +1466,7 @@ func (s *DxmSelf) SelfLoginCaptcha(aepr *api.DXAPIEndPointRequest) (err error) {
 		}
 	}
 
-	configSystem := *configuration.Manager.Configurations["system"].Data
-	configSystemSession, ok := configSystem["sessions"].(utils.JSON)
-	if !ok {
-		return errors.New(ErrorConfigSystemSessionsNotFound)
-	}
-	sessionKeyTTLAsInt, ok := configSystemSession["session_ttl_in_seconds"].(int)
-	if !ok {
-		return errors.New("SHOULD_NOT_HAPPEN:SESSIONS_TTL_SECOND_NOT_FOUND_OR_NOT_INT")
-	}
-
-	sessionKeyTTLAsDuration := time.Duration(sessionKeyTTLAsInt) * time.Second
-
-	err = user_management.ModuleUserManagement.SessionRedis.Set(aepr.Context, sessionKey, sessionObject, sessionKeyTTLAsDuration)
-	if err != nil {
+	if err = storeMadeSession(aepr, userId, sessionKey, sessionObject, false); err != nil {
 		return err
 	}
 
@@ -1774,13 +1717,9 @@ func (s *DxmSelf) SelfLoginCaptchaV2(aepr *api.DXAPIEndPointRequest) (err error)
 		return aepr.WriteResponseAndNewErrorf(500, "INTERNAL_ERROR", "SHOULD_NOT_HAPPEN:USER_ID_NOT_FOUND_IN_USER")
 	}
 	a := []any{userOrganizationMemberships}
-	sessionObject, allowed, err2 := s.RegenerateSessionObject(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a)
-	if err2 != nil {
-		return refuseFailedSignIn(aepr, userId, regenerateFailedStep(allowed), err2)
-	}
-
-	if !allowed {
-		return aepr.WriteResponseAndNewErrorf(http.StatusForbidden, "USER_ROLE_PRIVILEGE_FORBIDDEN", "NOT_ERROR:USER_ROLE_PRIVILEGE_FORBIDDEN")
+	sessionObject, err := s.makeSession(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a, false)
+	if err != nil {
+		return err
 	}
 
 	// Block login during maintenance mode for users without GLOBAL.SET_MAINTENANCE_MODE privilege
@@ -1798,20 +1737,7 @@ func (s *DxmSelf) SelfLoginCaptchaV2(aepr *api.DXAPIEndPointRequest) (err error)
 		}
 	}
 
-	configSystem := *configuration.Manager.Configurations["system"].Data
-	configSystemSession, ok := configSystem["sessions"].(utils.JSON)
-	if !ok {
-		return errors.New(ErrorConfigSystemSessionsNotFound)
-	}
-	sessionKeyTTLAsInt, ok := configSystemSession["session_ttl_in_seconds"].(int)
-	if !ok {
-		return errors.New("SHOULD_NOT_HAPPEN:SESSIONS_TTL_SECOND_NOT_FOUND_OR_NOT_INT")
-	}
-
-	sessionKeyTTLAsDuration := time.Duration(sessionKeyTTLAsInt) * time.Second
-
-	err = user_management.ModuleUserManagement.SessionRedis.Set(aepr.Context, sessionKey, sessionObject, sessionKeyTTLAsDuration)
-	if err != nil {
+	if err = storeMadeSession(aepr, userId, sessionKey, sessionObject, false); err != nil {
 		return err
 	}
 
@@ -1873,17 +1799,9 @@ func (s *DxmSelf) SelfLoginToken(aepr *api.DXAPIEndPointRequest) (err error) {
 		return err
 	}
 
-	_, user, err := user_management.ModuleUserManagement.User.GetById(aepr.Context, &aepr.Log, userId)
+	sessionObject, err = s.makeSession(aepr, userId, sessionKey, nil, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, userOrganizationMemberships, true)
 	if err != nil {
 		return err
-	}
-	sessionObject, allowed, err := s.RegenerateSessionObject(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, userOrganizationMemberships)
-	if err != nil {
-		return refuseFailedSessionRefresh(aepr, userId, refreshCauseSessionNotMade, regenerateFailedStep(allowed), err)
-	}
-
-	if !allowed {
-		return aepr.WriteResponseAndNewErrorf(http.StatusForbidden, "USER_ROLE_PRIVILEGE_FORBIDDEN", "NOT_ERROR:USER_ROLE_PRIVILEGE_FORBIDDEN")
 	}
 
 	// Block login during maintenance mode for users without GLOBAL.SET_MAINTENANCE_MODE privilege
@@ -1901,20 +1819,7 @@ func (s *DxmSelf) SelfLoginToken(aepr *api.DXAPIEndPointRequest) (err error) {
 		}
 	}
 
-	configSystem := *configuration.Manager.Configurations["system"].Data
-	configSystemSession, ok := configSystem["sessions"].(utils.JSON)
-	if !ok {
-		return errors.New(ErrorConfigSystemSessionsNotFound)
-	}
-	sessionKeyTTLAsInt, ok := configSystemSession["session_ttl_in_seconds"].(int)
-	if !ok {
-		return errors.New("SHOULD_NOT_HAPPEN:SESSIONS_TTL_SECOND_NOT_FOUND_OR_NOT_INT")
-	}
-
-	sessionKeyTTLAsDuration := time.Duration(sessionKeyTTLAsInt) * time.Second
-
-	err = user_management.ModuleUserManagement.SessionRedis.Set(aepr.Context, sessionKey, sessionObject, sessionKeyTTLAsDuration)
-	if err != nil {
+	if err = storeMadeSession(aepr, userId, sessionKey, sessionObject, true); err != nil {
 		return err
 	}
 
@@ -1925,22 +1830,16 @@ func (s *DxmSelf) SelfLoginToken(aepr *api.DXAPIEndPointRequest) (err error) {
 }
 
 // SessionKeyToSessionObject reads the session of sessionKey from the session store, renews its lifetime and puts its
-// user and organization in aepr. When the store does not answer, the error holds an api.DXAPIError (503
-// SESSION_REFRESH_FAILED): the session may still be good. Any other error means that the key has no usable session.
+// user and organization in aepr. When the store does not answer (503 SESSION_REFRESH_FAILED) or the session configuration
+// is missing (500 SESSION_CONFIGURATION_INVALID), the error holds an api.DXAPIError: the session may still be good. Any
+// other error means that the key has no usable session. No error holds the session key.
 func SessionKeyToSessionObject(aepr *api.DXAPIEndPointRequest, sessionKey string) (sessionObject utils.JSON, err error) {
-
-	configSystem := *configuration.Manager.Configurations["system"].Data
-	configSystemSession, ok := configSystem["sessions"].(utils.JSON)
-	if !ok {
-		return nil, errors.New(ErrorConfigSystemSessionsNotFound)
+	sessionKeyTTLAsDuration, err := sessionTTL()
+	if err != nil {
+		return nil, err
 	}
-	sessionKeyTTLAsInt, ok := configSystemSession["session_ttl_in_seconds"].(int)
-	if !ok {
-		return nil, errors.New("SHOULD_NOT_HAPPEN:SESSIONS_TTL_SECOND_NOT_FOUND_OR_NOT_INT")
-	}
-	sessionKeyTTLAsDuration := time.Duration(sessionKeyTTLAsInt) * time.Second
 
-	sessionObject, err = user_management.ModuleUserManagement.SessionRedis.GetEx(aepr.Context, sessionKey, sessionKeyTTLAsDuration)
+	sessionObject, err = readStoredSession(aepr.Context, sessionKey, sessionKeyTTLAsDuration)
 	if err != nil {
 		var syntaxErr *json.SyntaxError
 		var typeErr *json.UnmarshalTypeError
@@ -1948,15 +1847,11 @@ func SessionKeyToSessionObject(aepr *api.DXAPIEndPointRequest, sessionKey string
 			// The store answered, but no later request can decode this value either: only a new sign-in helps.
 			return nil, err
 		}
-		// GetEx names the key in its error, and the key is the caller's credential: only the error inside is kept.
-		if inner := errors.Unwrap(err); inner != nil {
-			err = inner
-		}
 		return nil, newSessionServerFault("SESSION_REFRESH_FAILED",
 			"reading the session of the request",
 			"the server could not read the session from its session store",
 			"send the request again in a moment and keep the session key, the server did not end the session; "+nextWhenItKeepsFailing,
-			"SessionRedis.GetEx on Redis "+user_management.ModuleUserManagement.SessionRedis.NameId, err)
+			sessionStoreStep("GetEx"), err)
 	}
 	if sessionObject == nil {
 		return nil, aepr.WriteResponseAndNewErrorf(http.StatusUnauthorized, "SESSION_NOT_FOUND", "NOT_ERROR:SESSION_NOT_FOUND")
@@ -2088,6 +1983,7 @@ const (
 	refreshCauseVersionUnknown = "the server could not check whether the rights changed"
 	refreshCauseReloadFailed   = "the rights changed and the server could not load the new ones"
 	refreshCauseSessionNotMade = "the server could not make the session with the user's current rights"
+	refreshCauseLanguage       = "the language is saved, but the server could not put it in the session"
 )
 
 const nextWhenItKeepsFailing = "if it keeps failing, send the error_log_ref to the service's operator, who can find the full error in the log"
@@ -2098,6 +1994,164 @@ const nextWhenItKeepsFailing = "if it keeps failing, send the error_log_ref to t
 func newSessionServerFault(code string, operation string, clientCause string, next string, detail string, cause error) error {
 	answer := api.NewAPIError(http.StatusServiceUnavailable, code, operation, errors.New(clientCause), next)
 	return fmt.Errorf("%w: %s: %w", answer, detail, cause)
+}
+
+// sessionTTL is the lifetime of a session, system.sessions.session_ttl_in_seconds. Its error holds an api.DXAPIError: a
+// service without the setting can neither make nor read a session, and no request of a client changes that.
+func sessionTTL() (time.Duration, error) {
+	cause := "the configuration system is not loaded"
+	if system, ok := configuration.Manager.Configurations["system"]; ok && system != nil && system.Data != nil {
+		cause = ErrorConfigSystemSessionsNotFound
+		if sessions, ok := (*system.Data)["sessions"].(utils.JSON); ok {
+			if seconds, ok := sessions["session_ttl_in_seconds"].(int); ok {
+				return time.Duration(seconds) * time.Second, nil
+			}
+			cause = fmt.Sprintf("SHOULD_NOT_HAPPEN:SESSIONS_TTL_SECOND_NOT_FOUND_OR_NOT_INT: it has the type %T", sessions["session_ttl_in_seconds"])
+		}
+	}
+	answer := api.NewAPIError(http.StatusInternalServerError, "SESSION_CONFIGURATION_INVALID",
+		"reading the settings of the sessions",
+		errors.New("a setting of the server is missing or wrong"),
+		"send the error_log_ref to the service's operator, who can find the setting in the log; the server did not end any session")
+	return 0, fmt.Errorf("%w: system.sessions.session_ttl_in_seconds must be a whole number of seconds: %s", answer, cause)
+}
+
+// The session store names the key in its errors, and the key of a session is the user's credential: these functions keep
+// it out of the errors they return, which go to the log and into answers.
+
+func readStoredSession(ctx context.Context, sessionKey string, ttl time.Duration) (utils.JSON, error) {
+	sessionObject, err := user_management.ModuleUserManagement.SessionRedis.GetEx(ctx, sessionKey, ttl)
+	return sessionObject, withoutSessionKey(err, sessionKey)
+}
+
+func storeSession(ctx context.Context, sessionKey string, sessionObject utils.JSON, ttl time.Duration) error {
+	return withoutSessionKey(user_management.ModuleUserManagement.SessionRedis.Set(ctx, sessionKey, sessionObject, ttl), sessionKey)
+}
+
+func deleteStoredSession(ctx context.Context, sessionKey string) error {
+	return withoutSessionKey(user_management.ModuleUserManagement.SessionRedis.Delete(ctx, sessionKey), sessionKey)
+}
+
+// withoutSessionKey is the outermost error in err's chain whose text does not hold sessionKey, or the innermost one with
+// the key replaced.
+func withoutSessionKey(err error, sessionKey string) error {
+	for err != nil && sessionKey != "" && strings.Contains(err.Error(), sessionKey) {
+		inner := errors.Unwrap(err)
+		if inner == nil {
+			return errors.New(strings.ReplaceAll(err.Error(), sessionKey, "(session key)"))
+		}
+		err = inner
+	}
+	return err
+}
+
+// sessionStoreStep names, for the log, a call to the session store that failed.
+func sessionStoreStep(call string) string {
+	return "SessionRedis." + call + " on Redis " + user_management.ModuleUserManagement.SessionRedis.NameId
+}
+
+// endedAccess is the answer to a user who may have no session any more.
+type endedAccess struct {
+	status int
+	reason string
+	detail string
+}
+
+// currentUserAndOrganization reads the rows of the user and, with an organizationId above 0, of the organization. ended is
+// set when they allow no session. A caller reads the privilege version before it: a change of the rows after this read
+// then raises the version above the one the session holds. step is the read that failed with err.
+func currentUserAndOrganization(aepr *api.DXAPIEndPointRequest, userId int64, organizationId int64) (user utils.JSON, organization utils.JSON, ended *endedAccess, step string, err error) {
+	_, user, err = user_management.ModuleUserManagement.User.GetById(aepr.Context, &aepr.Log, userId)
+	if err != nil {
+		return nil, nil, nil, "User.GetById", err
+	}
+	if user == nil {
+		return nil, nil, &endedAccess{http.StatusUnauthorized, "SESSION_EXPIRED", "NOT_ERROR:USER_NOT_FOUND_ON_PRIVILEGE_REFRESH"}, "", nil
+	}
+	userStatus, _ := utils.GetStringFromKV(user, "status")
+	if userStatus != user_management.UserStatusActive {
+		return nil, nil, &endedAccess{http.StatusForbidden, "USER_SUSPENDED", "USER_IS_NOT_ACTIVE"}, "", nil
+	}
+	if organizationId <= 0 {
+		return user, nil, nil, "", nil
+	}
+	_, organization, err = user_management.ModuleUserManagement.Organization.GetById(aepr.Context, &aepr.Log, organizationId)
+	if err != nil {
+		return nil, nil, nil, fmt.Sprintf("Organization.GetById(%d)", organizationId), err
+	}
+	if organization == nil {
+		return nil, nil, &endedAccess{http.StatusForbidden, "ORGANIZATION_NOT_FOUND", "ORGANIZATION_NOT_FOUND_ON_PRIVILEGE_REFRESH"}, "", nil
+	}
+	isDeleted, _ := organization["is_deleted"].(bool)
+	organizationStatus, _ := utils.GetStringFromKV(organization, "status")
+	if isDeleted || organizationStatus == user_management.OrganizationStatusDeleted {
+		return nil, nil, &endedAccess{http.StatusForbidden, "ORGANIZATION_DELETED", "ORGANIZATION_IS_DELETED"}, "", nil
+	}
+	return user, organization, nil, "", nil
+}
+
+// makeSession makes the session of a user who signs in, or, with signedIn, of a user who has one and asks for a new one.
+// It answers the request itself when it returns an error.
+//
+// The privilege version is read first, then the user and the organization again, then the rights: a change of any of them
+// is either seen here or raises the version above the one in the session, so that the next request reloads it. The rows
+// the caller read before the version prove neither. user and organization are used as they are when the service's
+// OnAuthenticateUser returned them, since it can add fields, but with the organization's status of now.
+func (s *DxmSelf) makeSession(aepr *api.DXAPIEndPointRequest, userId int64, sessionKey string, user utils.JSON, organizationId int64,
+	organizationUid string, organization utils.JSON, userOrganizationMemberships []any, signedIn bool) (utils.JSON, error) {
+	privilegeVersion, err := user_management.ModuleUserManagement.ReadOrInitUserPrivilegeVersion(aepr.Context, userId)
+	if err != nil {
+		return nil, refuseUnmadeSession(aepr, userId, signedIn, "ReadOrInitUserPrivilegeVersion", err)
+	}
+	currentUser, currentOrganization, ended, step, err := currentUserAndOrganization(aepr, userId, organizationId)
+	if err != nil {
+		return nil, refuseUnmadeSession(aepr, userId, signedIn, step, err)
+	}
+	if ended != nil {
+		if signedIn {
+			_ = user_management.ModuleUserManagement.SessionRedis.Delete(aepr.Context, sessionKey)
+		}
+		return nil, aepr.WriteResponseAndNewErrorf(ended.status, ended.reason, "NOT_ERROR:%s", strings.TrimPrefix(ended.detail, "NOT_ERROR:"))
+	}
+	if signedIn || s.OnAuthenticateUser == nil {
+		user = currentUser
+		if currentOrganization != nil {
+			organization = currentOrganization
+		}
+	} else if currentOrganization != nil {
+		organization = maps.Clone(organization)
+		organization["status"] = currentOrganization["status"]
+	}
+
+	sessionObject, allowed, err := s.RegenerateSessionObject(aepr, userId, sessionKey, user, organizationId, organizationUid, organization, userOrganizationMemberships)
+	if err != nil {
+		return nil, refuseUnmadeSession(aepr, userId, signedIn, regenerateFailedStep(allowed), err)
+	}
+	if !allowed {
+		return nil, aepr.WriteResponseAndNewErrorf(http.StatusForbidden, "USER_ROLE_PRIVILEGE_FORBIDDEN", "NOT_ERROR:USER_ROLE_PRIVILEGE_FORBIDDEN")
+	}
+	sessionObject["privilege_version"] = privilegeVersion
+	return sessionObject, nil
+}
+
+// storeMadeSession stores the session of makeSession. It answers the request itself when it returns an error.
+func storeMadeSession(aepr *api.DXAPIEndPointRequest, userId int64, sessionKey string, sessionObject utils.JSON, signedIn bool) error {
+	ttl, err := sessionTTL()
+	if err != nil {
+		aepr.WriteResponseAsInternalServerError("SESSION_CONFIGURATION_INVALID", err)
+		return err
+	}
+	if err = storeSession(aepr.Context, sessionKey, sessionObject, ttl); err != nil {
+		return refuseUnmadeSession(aepr, userId, signedIn, sessionStoreStep("Set"), err)
+	}
+	return nil
+}
+
+func refuseUnmadeSession(aepr *api.DXAPIEndPointRequest, userId int64, signedIn bool, step string, cause error) error {
+	if signedIn {
+		return refuseFailedSessionRefresh(aepr, userId, refreshCauseSessionNotMade, step, cause)
+	}
+	return refuseFailedSignIn(aepr, userId, step, cause)
 }
 
 // regenerateFailedStep names, for the log, what failed in RegenerateSessionObject: it returns allowed with a failure
@@ -2114,7 +2168,7 @@ func regenerateFailedStep(allowed bool) string {
 func refuseFailedSignIn(aepr *api.DXAPIEndPointRequest, userId int64, step string, cause error) error {
 	err := newSessionServerFault("SESSION_CREATE_FAILED",
 		"making the session of the user who signs in",
-		"the server could not load the user's rights or make the session",
+		"the server could not load the user's rights, or make or store the session",
 		"start the sign-in again in a moment; "+nextWhenItKeepsFailing,
 		fmt.Sprintf("user %d: %s", userId, step), cause)
 	aepr.WriteResponseAsInternalServerError("SESSION_CREATE_FAILED", err)
@@ -2125,11 +2179,8 @@ func refuseFailedSignIn(aepr *api.DXAPIEndPointRequest, userId int64, step strin
 // signed-in user changed, or could not reload the session after a change: the old session may hold a right that was
 // taken away, so the request does not go on with it. The stored session stays as it is, at its old version, and the
 // next request tries again. clientCause is one of the refreshCause texts. step, the call that failed, and cause go to
-// the log only; cause is nil when OnCreateSessionObject returned no session and no error.
+// the log only.
 func refuseFailedSessionRefresh(aepr *api.DXAPIEndPointRequest, userId int64, clientCause string, step string, cause error) error {
-	if cause == nil {
-		cause = errors.New("it returned no session object and no error")
-	}
 	err := newSessionServerFault("SESSION_REFRESH_FAILED",
 		"reloading the session and the rights of the signed-in user",
 		clientCause,
@@ -2189,49 +2240,26 @@ func (s *DxmSelf) MiddlewareUserLoggedAndPrivilegeCheck(aepr *api.DXAPIEndPointR
 		return refuseFailedSessionRefresh(aepr, userId, refreshCauseVersionUnknown, "ReadOrInitUserPrivilegeVersion", versionErr)
 	}
 	if sessionPrivilegeVersion != currentPrivilegeVersion {
-		_, freshUser, fetchErr := user_management.ModuleUserManagement.User.GetById(aepr.Context, &aepr.Log, userId)
-		if fetchErr != nil {
-			return refuseFailedSessionRefresh(aepr, userId, refreshCauseReloadFailed, "User.GetById", fetchErr)
-		}
-		if freshUser == nil {
-			_ = user_management.ModuleUserManagement.SessionRedis.Delete(aepr.Context, sessionKey)
-			aepr.WriteResponseAsErrorMessageNotLogged(http.StatusUnauthorized, "SESSION_EXPIRED", "NOT_ERROR:USER_NOT_FOUND_ON_PRIVILEGE_REFRESH")
-			return nil
-		}
-		freshUserStatus, _ := utils.GetStringFromKV(freshUser, "status")
-		if freshUserStatus != user_management.UserStatusActive {
-			_ = user_management.ModuleUserManagement.SessionRedis.Delete(aepr.Context, sessionKey)
-			aepr.WriteResponseAsErrorMessageNotLogged(http.StatusForbidden, "USER_SUSPENDED", "USER_IS_NOT_ACTIVE")
-			return nil
-		}
-
 		organizationId, _ := aepr.LocalData["organization_id"].(int64)
 		organizationUid, _ := aepr.LocalData["organization_uid"].(string)
 		organization, _ := aepr.LocalData["organization"].(utils.JSON)
 		userOrganizationMemberships, _ := aepr.LocalData["user_organization_memberships"].([]interface{})
 
-		if organizationId > 0 {
-			_, freshOrganization, orgErr := user_management.ModuleUserManagement.Organization.GetById(aepr.Context, &aepr.Log, organizationId)
-			if orgErr != nil {
-				return refuseFailedSessionRefresh(aepr, userId, refreshCauseReloadFailed, fmt.Sprintf("Organization.GetById(%d)", organizationId), orgErr)
-			}
-			if freshOrganization == nil {
-				_ = user_management.ModuleUserManagement.SessionRedis.Delete(aepr.Context, sessionKey)
-				aepr.WriteResponseAsErrorMessageNotLogged(http.StatusForbidden, "ORGANIZATION_NOT_FOUND", "ORGANIZATION_NOT_FOUND_ON_PRIVILEGE_REFRESH")
-				return nil
-			}
-			freshOrgIsDeleted, _ := freshOrganization["is_deleted"].(bool)
-			freshOrgStatus, _ := utils.GetStringFromKV(freshOrganization, "status")
-			if freshOrgIsDeleted || freshOrgStatus == user_management.OrganizationStatusDeleted {
-				_ = user_management.ModuleUserManagement.SessionRedis.Delete(aepr.Context, sessionKey)
-				aepr.WriteResponseAsErrorMessageNotLogged(http.StatusForbidden, "ORGANIZATION_DELETED", "ORGANIZATION_IS_DELETED")
-				return nil
-			}
+		freshUser, freshOrganization, ended, step, fetchErr := currentUserAndOrganization(aepr, userId, organizationId)
+		if fetchErr != nil {
+			return refuseFailedSessionRefresh(aepr, userId, refreshCauseReloadFailed, step, fetchErr)
+		}
+		if ended != nil {
+			_ = user_management.ModuleUserManagement.SessionRedis.Delete(aepr.Context, sessionKey)
+			aepr.WriteResponseAsErrorMessageNotLogged(ended.status, ended.reason, ended.detail)
+			return nil
+		}
+		if freshOrganization != nil {
 			organization = freshOrganization
 		}
 
 		newSessionObject, allowed, regenerateErr := s.RegenerateSessionObject(aepr, userId, sessionKey, freshUser, organizationId, organizationUid, organization, userOrganizationMemberships)
-		if regenerateErr != nil || newSessionObject == nil {
+		if regenerateErr != nil {
 			return refuseFailedSessionRefresh(aepr, userId, refreshCauseReloadFailed, regenerateFailedStep(allowed), regenerateErr)
 		}
 		newSessionObject["privilege_version"] = currentPrivilegeVersion
@@ -2348,8 +2376,14 @@ func (s *DxmSelf) SelfLogout(aepr *api.DXAPIEndPointRequest) (err error) {
 	if sessionKey == "" {
 		return aepr.WriteResponseAndNewErrorf(http.StatusNotFound, "", "SESSION_KEY_IS_EMPTY")
 	}
-	err = user_management.ModuleUserManagement.SessionRedis.Delete(aepr.Context, sessionKey)
+	err = deleteStoredSession(aepr.Context, sessionKey)
 	if err != nil {
+		err = newSessionServerFault("SESSION_DELETE_FAILED",
+			"ending the session of the signed-in user",
+			"the server could not delete the session from its session store",
+			"send the request again in a moment, the session may still be open; "+nextWhenItKeepsFailing,
+			sessionStoreStep("Delete"), err)
+		aepr.WriteResponseAsInternalServerError("SESSION_DELETE_FAILED", err)
 		return err
 	}
 	return nil
@@ -2388,20 +2422,15 @@ func (s *DxmSelf) SelfUpdateLanguage(aepr *api.DXAPIEndPointRequest) (err error)
 	}
 
 	// Get current session object
-	configSystem := *configuration.Manager.Configurations["system"].Data
-	configSystemSession, ok := configSystem["sessions"].(utils.JSON)
-	if !ok {
-		return errors.New(ErrorConfigSystemSessionsNotFound)
-	}
-	sessionKeyTTLAsInt, ok := configSystemSession["session_ttl_in_seconds"].(int)
-	if !ok {
-		return errors.New("SHOULD_NOT_HAPPEN:SESSIONS_TTL_SECOND_NOT_FOUND_OR_NOT_INT")
-	}
-	sessionKeyTTLAsDuration := time.Duration(sessionKeyTTLAsInt) * time.Second
-
-	sessionObject, err := user_management.ModuleUserManagement.SessionRedis.GetEx(aepr.Context, sessionKey, sessionKeyTTLAsDuration)
+	sessionKeyTTLAsDuration, err := sessionTTL()
 	if err != nil {
+		aepr.WriteResponseAsInternalServerError("SESSION_CONFIGURATION_INVALID", err)
 		return err
+	}
+
+	sessionObject, err := readStoredSession(aepr.Context, sessionKey, sessionKeyTTLAsDuration)
+	if err != nil {
+		return refuseFailedSessionRefresh(aepr, userId, refreshCauseLanguage, sessionStoreStep("GetEx"), err)
 	}
 	if sessionObject == nil {
 		return aepr.WriteResponseAndNewErrorf(http.StatusUnauthorized, "SESSION_NOT_FOUND", "NOT_ERROR:SESSION_NOT_FOUND")
@@ -2411,9 +2440,9 @@ func (s *DxmSelf) SelfUpdateLanguage(aepr *api.DXAPIEndPointRequest) (err error)
 	sessionObject["language"] = language
 
 	// Save updated session back to Redis
-	err = user_management.ModuleUserManagement.SessionRedis.Set(aepr.Context, sessionKey, sessionObject, sessionKeyTTLAsDuration)
+	err = storeSession(aepr.Context, sessionKey, sessionObject, sessionKeyTTLAsDuration)
 	if err != nil {
-		return err
+		return refuseFailedSessionRefresh(aepr, userId, refreshCauseLanguage, sessionStoreStep("Set"), err)
 	}
 
 	// Update aepr.LocalData for immediate effect
