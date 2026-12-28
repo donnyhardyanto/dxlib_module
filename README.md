@@ -47,6 +47,8 @@ Every change a consumer can notice, newest version first. A change on `main` tha
 
 | Version | Before | Now | Who is affected | What to do |
 | --- | --- | --- | --- | --- |
+| Unreleased | Each service wrote the tables of `user_management` by itself. | `DxmUserManagement.PostgreSQLSchema()` gives the SQL that makes them on PostgreSQL. The module does not run it. | A new service; an existing one sees no change. | See "Tables of user management". Do not run it on a database whose `user_management` tables have another origin: it leaves those tables as they are. |
+| Unreleased | `user_management` `Init` gave `UserOrganizationMembership` and `UserRoleMembership` the unique keys of one organization for each user (`user_id`; `user_id, role_id`), whatever `UserOrganizationMembershipType` said. | The keys follow the type that is set when `Init` runs. With `MULTIPLE_ORGANIZATION_PER_USER`, the default, both have `organization_id` too. `SetUserOrganizationMembershipType` is new and changes the type and the keys after `Init`. | Only services that call dxlib's `...WithValidation` functions on these two tables; the handlers of this module do not. | In a service with one organization for each user, set the type before `Init` or call `SetUserOrganizationMembershipType`. A type that is set in the field after `Init` does not change the keys. A create `...WithValidation` on these two tables now needs `organization_id` in its data unless the type is `SINGLE_ORGANIZATION_PER_USER`. |
 | Unreleased | When the session store did not answer, `user_management` `UserSuspend`, `UserDelete`, `UserEdit`, `UserRoleMembershipSoftDelete`, `UserRoleMembershipHardDelete`, `OrganizationEdit` and `OrganizationDelete` saved the change and logged a warning, and a live session kept the access that was taken away (BUG-041). | Nothing is saved and the answer is 503 `ACCESS_CHANGE_NOT_SAVED`, also when `SessionRedis` is set but not connected. When the store stops answering just after the change is saved, the answer is 503 `ACCESS_CHANGE_SAVED_SESSIONS_NOT_ENDED`; for the two organization handlers, whose answer is written by then, it is an error in the log. `RaiseUserPrivilegeVersion`, `RaisePrivilegeVersionForRole` and `RaisePrivilegeVersionForOrganization` are new and return the error. The `Increment...` functions still only log it. | Every service that uses these handlers, or that takes access away itself and calls an `Increment...` function; clients of the handlers. | Where your code takes access away, call the `Raise...` function as the last step of the transaction and roll back on an error, then call it again after the commit. In a client, send the request again after 503 `ACCESS_CHANGE_NOT_SAVED`, and show the `next` text of the other one. |
 | Unreleased | When the service's `OnCreateSessionObject` returned no session and no error, the six sign-in handlers answered 200 with a session key that did not work, and `SelfLoginToken` signed the user out (BUG-042). | `RegenerateSessionObject` returns an error. The answer is 503 `SESSION_CREATE_FAILED`, and 503 `SESSION_REFRESH_FAILED` from `SelfLoginToken`, whose user keeps the session. | Services whose `OnCreateSessionObject` can return no session and no error; code that calls `RegenerateSessionObject`. | Return the session object or an error from `OnCreateSessionObject`, never neither. |
 | Unreleased | When the session store failed, the sign-in handlers, `SelfLogout` and the language update answered 500, and the live session key was in the log and could be in the answer (BUG-043). | The key is in neither. The answer is 503: `SESSION_CREATE_FAILED` from a sign-in, `SESSION_REFRESH_FAILED` from `SelfLoginToken` and the language update, `SESSION_DELETE_FAILED` from `SelfLogout`. | Every service that uses these handlers; clients that handle the 500. | In a client, send the request again a moment after the 503. After `SESSION_DELETE_FAILED` the session may still be open. Treat session keys in old logs as credentials. |
@@ -109,6 +111,70 @@ own middleware after the writer, as `permission_table.Gate{Check: ..., Setting: 
 format version, the folder's path and the commit.
 dxlib's log writes to standard output and the dump script wants `{` alone on the first line, so keep every log
 line off standard output while printing: write the table to a file and print that file afterwards.
+
+## Tables of user management (`module/user_management`)
+
+The database schema `user_management` has the same tables, names and columns in every service. A service never adds,
+renames or removes a table or a column there; it makes its own tables in a schema of its own.
+`DxmUserManagement.PostgreSQLSchema()` gives the SQL text that makes the schema on PostgreSQL 13 or later: 18 tables
+and 11 views. The module does not run it. The service does, in one transaction:
+
+    um := &user_management.ModuleUserManagement
+    um.UserOrganizationMembershipType = user_management.UserOrganizationMembershipTypeSingleOrganizationPerUser // default: MULTIPLE
+    um.Init(databaseNameId, passwordKeyDef) // nil for a service without passwords
+    text, err := um.PostgreSQLSchema()
+
+The text can run again: it changes no row and no table that exists. It makes no rows. Make the root organization first,
+so that it gets the id 1: its members reach every organization.
+
+Two settings change the text, and no table or column name:
+
+- **Password key** (`UserPasswordEncryptionKeyDef`): `v_user_password` decrypts with its `SessionKey`, and the text
+  makes the extension `pgcrypto`. `value` is NULL for a reader that has not set the key. Without a key definition, the
+  text needs no extension and `user_password` stays empty. A user without a password row is correct in both cases.
+- **Organizations for each user** (`UserOrganizationMembershipType`): the unique keys of the two membership tables.
+
+| Table | `SINGLE_ORGANIZATION_PER_USER` | `MULTIPLE_ORGANIZATION_PER_USER` or empty |
+| --- | --- | --- |
+| `user_organization_membership` | `user_id` | `user_id, organization_id` |
+| `user_role_membership` | `user_id, role_id` | `user_id, organization_id, role_id` |
+
+**From SINGLE to MULTIPLE on a database that exists**: running the text again is not enough, because it leaves the two
+old unique indexes in place and they still hold a user to one organization. Remove them in the same change step:
+
+    DROP INDEX user_management.user_organization_membership_single_key;
+    DROP INDEX user_management.user_role_membership_single_key;
+
+What the database refuses:
+
+- **Links**: a row that names a user, role, privilege, organization, parent, menu item or identity provider that does
+  not exist. A row marked as deleted still exists. So a row that others point to cannot be removed completely; mark it
+  as deleted, as this module does.
+- **States**: a `status` of a user or an organization other than `ACTIVE`, `SUSPENDED` and `DELETED`.
+- **Names that are taken**: `loginid` and `identity_number` of a user, `nameid` and `name` of a role, `nameid` of a
+  privilege, `code` and `name` of an organization, `nameid` and `issuer_address` of an identity provider. A deleted row
+  keeps its names. An empty identity number may repeat.
+- **A second live link**: the two membership tables, `organization_role`, `role_privilege` and `user_identity`. Deleted
+  rows do not count here, so what was taken away can be given again.
+
+Three things it does not check: the channel type and category of a message (the module writes channel type 1 also when
+those tables are empty), `loginid_sync_to` (the handlers answer 400), and `user_photo`, below.
+
+Five of the tables are not used by `Init`:
+
+- `user_identity_provider`: a service outside this one that signs users in: its `issuer_address`, and the names of the
+  claims that hold the user and the organization. Never put a secret in it.
+- `user_identity`: which user a person at a provider is.
+- `user_photo`: the table of `module/user_photo`; pass `"user_management.user_photo"` to its `NewDBStore`. `user_uuid` is
+  the `uid` of the user, but without a foreign key, because the types differ.
+- `user_photo_file`: the photos, for a service that keeps them in the database. No store uses it yet.
+- `user_session_detail`: one row for each sign-in. `session_id` is the SHA-256 checksum of the token, as
+  `session.SessionID` gives it. Never store the token.
+
+**A sign-in must never use a deleted row of `user_identity_provider` or `user_identity`**: read both with
+`is_deleted = false`, or a link that was removed still signs the person in. Nothing in this module writes these two
+tables, `user_photo_file` or `user_session_detail` yet, and nothing removes session rows past `expires_at`; the service
+does.
 
 ## Names a service sets for itself
 

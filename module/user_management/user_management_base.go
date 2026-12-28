@@ -1,3 +1,12 @@
+// Package user_management holds the users, organizations, roles, privileges, menu and messages of a service, and the
+// handlers that change them.
+//
+// Its tables are in the database schema user_management, which has the same tables, names and columns in every service.
+// DxmUserManagement.PostgreSQLSchema gives the SQL that makes them on PostgreSQL. A service adds no table and no column
+// there: what only it needs goes into tables in a schema of its own.
+//
+// A service in which a user belongs to one organization sets UserOrganizationMembershipType before Init, or calls
+// SetUserOrganizationMembershipType. The default is many organizations for a user.
 package user_management
 
 import (
@@ -97,10 +106,36 @@ func (um *DxmUserManagement) SetPasswordHashMethod(method byte) {
 	um.CurrentPasswordHashMethod = method
 }
 
+// SetUserOrganizationMembershipType sets UserOrganizationMembershipType and, after Init, the unique keys of
+// UserOrganizationMembership and UserRoleMembership that go with it. Setting the field alone after Init leaves the keys
+// of the earlier type in place. Call it before the service answers requests.
+func (um *DxmUserManagement) SetUserOrganizationMembershipType(membershipType UserOrganizationMembershipType) {
+	um.UserOrganizationMembershipType = membershipType
+	organizationKeys, roleKeys := membershipUniqueKeys(membershipType)
+	if um.UserOrganizationMembership != nil {
+		um.UserOrganizationMembership.ValidationUniqueFieldNameGroups = organizationKeys
+	}
+	if um.UserRoleMembership != nil {
+		um.UserRoleMembership.ValidationUniqueFieldNameGroups = roleKeys
+	}
+}
+
+// membershipUniqueKeys gives the unique keys of user_organization_membership and user_role_membership, the same as
+// user_management_schema_postgresql.sql makes. An empty type is MULTIPLE_ORGANIZATION_PER_USER.
+func membershipUniqueKeys(membershipType UserOrganizationMembershipType) (organizationKeys, roleKeys [][]string) {
+	if membershipType == UserOrganizationMembershipTypeSingleOrganizationPerUser {
+		return [][]string{{"user_id"}}, [][]string{{"user_id", "role_id"}}
+	}
+	return [][]string{{"user_id", "organization_id"}}, [][]string{{"user_id", "organization_id", "role_id"}}
+}
+
+// Init sets the tables up. Set UserOrganizationMembershipType before it, or call SetUserOrganizationMembershipType
+// after it: the unique keys of the two membership tables depend on it.
 func (um *DxmUserManagement) Init(databaseNameId string, userPasswordEncryptionKeyDef *databases.EncryptionKeyDef) {
 	um.DatabaseNameId = databaseNameId
 	um.UserPasswordEncryptionKeyDef = userPasswordEncryptionKeyDef
 	um.CurrentPasswordHashMethod = MinPasswordHashMethod
+	userOrganizationMembershipKeys, userRoleMembershipKeys := membershipUniqueKeys(um.UserOrganizationMembershipType)
 	um.User = tables.NewDXTableSimple(databaseNameId,
 		"user_management.user", "user_management.user", "user_management.v_user",
 		"id", "uid", "loginid", "data",
@@ -171,7 +206,7 @@ func (um *DxmUserManagement) Init(databaseNameId string, userPasswordEncryptionK
 		"user_management.user_organization_membership", "user_management.user_organization_membership", "user_management.v_user_organization_membership",
 		"id", "uid", "", "data",
 		nil,
-		[][]string{{"user_id"}},
+		userOrganizationMembershipKeys,
 		[]string{"membership_number", "organization_name", "organization_type"},
 		[]string{"user_id", "organization_id", "order_index", "created_at", "last_modified_at", "id", "uid"},
 		[]string{"id", "uid", "user_id", "organization_id", "created_at", "last_modified_at", "is_deleted"},
@@ -200,7 +235,7 @@ func (um *DxmUserManagement) Init(databaseNameId string, userPasswordEncryptionK
 		"user_management.user_role_membership", "user_management.user_role_membership", "user_management.v_user_role_membership",
 		"id", "uid", "", "data",
 		nil,
-		[][]string{{"user_id", "role_id"}},
+		userRoleMembershipKeys,
 		[]string{"role_nameid", "role_name"},
 		[]string{"user_id", "role_utag", "role_nameid", "role_name", "role_id", "organization_id", "created_at", "last_modified_at", "id", "uid"},
 		[]string{"id", "uid", "user_id", "role_id", "role_utag", "organization_id", "created_at", "last_modified_at", "is_deleted"},
