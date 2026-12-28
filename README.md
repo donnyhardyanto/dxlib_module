@@ -47,6 +47,8 @@ Every change a consumer can notice, newest version first. A change on `main` tha
 
 | Version | Before | Now | Who is affected | What to do |
 | --- | --- | --- | --- | --- |
+| Unreleased | A role that was marked as deleted still gave its privileges at sign-in and at the reload of a session, because its memberships and its `role_privilege` rows stay (BUG-047). | `RegenerateSessionObject` skips a role that is deleted or has no row. It gives no privilege and is not in `user_role_memberships`. `permission_table.ReadGrants` leaves out a deleted role too. The links stay, so a role that is restored gives its privileges again. | Every service that deletes roles; users who hold a role that is deleted already lose its privileges at their next sign-in or reload. | A live session keeps the right until it is reloaded. Around `Role.RequestSoftDelete`, call `RaisePrivilegeVersionForRole` before it and refuse the request on an error, then call it again after it. In a transaction of your own, call it as the last step before the commit, roll back on an error, and call it again after the commit. Call it also after you restore a role. |
+| Unreleased | `OrganizationIdsFragment`, `RoleNamesTextFragment` and `RoleNameidsTextFragment` of `user_management` also listed an organization or a role that was taken away from the user (BUG-046). | They skip a membership that is marked as deleted, and an organization or a role that is itself marked as deleted. | Services that put these fragments in a view or a query of their own. | Make the view again with the new text: a view that exists keeps the old one. The organization fragment now reads `user_management.organization` too, so the owner of the view needs the right to read it. |
 | Unreleased | `user_management` had no callback for a role. A service with data of its own beside a role copied `RoleCreate` and the edit handlers to save both together. | `OnRoleAfterCreate` runs in `RoleCreate`, and `OnRoleAfterEdit` in `RoleEdit` and `RoleEditByUid`. Each gets the request, the open transaction and the saved role as `v_role` gives it. An error from it leaves no new role and no change, and goes to the caller. An edit that names no column of the role still sets its `last_modified_at` and user, and runs `OnRoleAfterEdit`. | Nobody, until a service sets one of them. | Set them before the service answers requests. Write your own table with the transaction you get. To refuse with a status of your own, return the error of `aepr.WriteResponseAndNewErrorf`. Never write a success answer: the handler does that after the commit. |
 | Unreleased | Each service wrote the tables of `user_management` by itself. | `DxmUserManagement.PostgreSQLSchema()` gives the SQL that makes them on PostgreSQL. The module does not run it. | A new service; an existing one sees no change. | See "Tables of user management". Do not run it on a database whose `user_management` tables have another origin: it leaves those tables as they are. |
 | Unreleased | `user_management` `Init` gave `UserOrganizationMembership` and `UserRoleMembership` the unique keys of one organization for each user (`user_id`; `user_id, role_id`), whatever `UserOrganizationMembershipType` said. | The keys follow the type that is set when `Init` runs. With `MULTIPLE_ORGANIZATION_PER_USER`, the default, both have `organization_id` too. `SetUserOrganizationMembershipType` is new and changes the type and the keys after `Init`. | Only services that call dxlib's `...WithValidation` functions on these two tables; the handlers of this module do not. | In a service with one organization for each user, set the type before `Init` or call `SetUserOrganizationMembershipType`. A type that is set in the field after `Init` does not change the keys. A create `...WithValidation` on these two tables now needs `organization_id` in its data unless the type is `SINGLE_ORGANIZATION_PER_USER`. |
@@ -103,9 +105,9 @@ for example behind a flag that prints and exits:
     err := permission_table.Print(ctx, &log.Log, os.Stdout)
 
 It prints one JSON object, its first line `{` alone, with `grants` (each role and privilege it grants, by
-name id, read from `user_management.role_privilege` as `self.DxmSelf.RegenerateSessionObject` reads it) and
-`gates` (each check that runs only when a setting is present, and so lets every request through while the
-setting is empty). Both lists are sorted, each entry listed once. `EVERYTHING` is printed as stored, not
+name id, read from `user_management.role_privilege` as `self.DxmSelf.RegenerateSessionObject` reads it, without
+the deleted roles) and `gates` (each check that runs only when a setting is present, and so lets every request
+through while the setting is empty). Both lists are sorted, each entry listed once. `EVERYTHING` is printed as stored, not
 expanded. The module's own middleware has no gate (`ModuleGates` says why); a service passes the gates of its
 own middleware after the writer, as `permission_table.Gate{Check: ..., Setting: ...}`. SpecArch's
 `tools/permissions/dump-permissions.sh` runs the service's printing command in a committed folder and adds the
@@ -127,6 +129,10 @@ and 11 views. The module does not run it. The service does, in one transaction:
 
 The text can run again: it changes no row and no table that exists. It makes no rows. Make the root organization first,
 so that it gets the id 1: its members reach every organization.
+
+Each view has a row for a deleted row of its table too. In `v_user`, the lists of organizations and roles and the columns
+`organization_name`, `organization_type` and `membership_number` skip a deleted membership and a deleted organization or
+role. The lists of roles in `v_organization` skip a deleted link and a deleted role.
 
 Two settings change the text, and no table or column name:
 
@@ -678,9 +684,9 @@ include the package's `DBStore` tests and a test against the real session store.
 `DXLIB_MODULE_TEST_S3`, `DXLIB_MODULE_TEST_POSTGRES` or `DXLIB_MODULE_TEST_VALKEY`, `go test ./...` skips them.
 `FuzzReencode` feeds the image checks arbitrary bytes (`go test -fuzz FuzzReencode ./module/user_photo/`).
 
-`tools/test-mariadb.sh` runs the form number counter of `module/form_number_management` against
-`mariadb:11.4.5`; without `DXLIB_MODULE_TEST_MARIADB`, `go test ./...` skips it. `tools/test-postgres.sh` also
-runs the edit tests of `module/webapp` and the announcement picture tests of `module/general`.
+`tools/test-mariadb.sh` runs the form number counter of `module/form_number_management` and the fragments of
+`module/user_management` against `mariadb:11.4.5`; without `DXLIB_MODULE_TEST_MARIADB`, `go test ./...` skips them.
+`tools/test-postgres.sh` also runs the edit tests of `module/webapp` and the announcement picture tests of `module/general`.
 
 ## Mobile devices (`module/device`, v2.2.0)
 

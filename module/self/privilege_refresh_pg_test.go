@@ -155,11 +155,13 @@ func newPrivilegeRefresh(t *testing.T, language string) (*DxmSelf, *memoryStore)
 		"CREATE TABLE " + schema + ".organization (id bigint, uid text, name text, status text, is_deleted boolean DEFAULT false)",
 		"CREATE TABLE " + schema + ".user_organization_membership (id bigint, uid text, user_id bigint, organization_id bigint, organization_uid text, order_index bigint, is_deleted boolean DEFAULT false)",
 		"CREATE TABLE " + schema + ".user_role_membership (id bigint, uid text, user_id bigint, role_id bigint, is_deleted boolean DEFAULT false)",
+		"CREATE TABLE " + schema + ".role (id bigint, uid text, nameid text, is_deleted boolean DEFAULT false, last_modified_at timestamptz, last_modified_by_user_id text, last_modified_by_user_nameid text)",
 		"CREATE TABLE " + schema + ".role_privilege (id bigint, uid text, role_id bigint, privilege_id bigint, privilege_nameid text, is_deleted boolean DEFAULT false)",
 		"CREATE TABLE " + schema + ".menu_item (id bigint, uid text, nameid text, item_index bigint, parent_id bigint, privilege_id bigint, is_deleted boolean DEFAULT false)",
 		"INSERT INTO " + schema + ".user VALUES (7, 'uid-7', 'someone', 'Some One', 'ACTIVE', " + language + ")",
 		"INSERT INTO " + schema + ".organization VALUES (3, 'uid-3', 'Some Organization', 'ACTIVE')",
 		"INSERT INTO " + schema + ".user_organization_membership VALUES (1, 'uid-1', 7, 3, 'uid-3', 1)",
+		"INSERT INTO " + schema + ".role VALUES (5, 'uid-5', 'REPORTER')",
 		"INSERT INTO " + schema + ".user_role_membership VALUES (1, 'uid-1', 7, 5)",
 		"INSERT INTO " + schema + ".role_privilege VALUES (1, 'uid-1', 5, 11, '" + refreshTestKept + "')",
 	} {
@@ -174,7 +176,7 @@ func newPrivilegeRefresh(t *testing.T, language string) (*DxmSelf, *memoryStore)
 	for name, table := range map[string]**tables.DXTable{
 		"user": &um.User, "organization": &um.Organization,
 		"user_organization_membership": &um.UserOrganizationMembership, "user_role_membership": &um.UserRoleMembership,
-		"role_privilege": &um.RolePrivilege, "menu_item": &um.MenuItem,
+		"role": &um.Role, "role_privilege": &um.RolePrivilege, "menu_item": &um.MenuItem,
 	} {
 		saved := *table
 		t.Cleanup(func() { *table = saved })

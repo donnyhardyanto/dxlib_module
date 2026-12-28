@@ -115,6 +115,9 @@ func TestSignInAnswersAServerErrorWhenTheSessionCannotBeMade(t *testing.T) {
 			{"the rights cannot be read", func(t *testing.T, _ *DxmSelf, _ *memoryStore) {
 				execSQL(t, "DROP TABLE %s.role_privilege")
 			}},
+			{"the role cannot be read", func(t *testing.T, _ *DxmSelf, _ *memoryStore) {
+				execSQL(t, "DROP TABLE %s.role")
+			}},
 			{"the privilege version cannot be read", func(_ *testing.T, _ *DxmSelf, store *memoryStore) {
 				store.failing[refreshTestVersionKey] = errors.New(faultSecret)
 			}},

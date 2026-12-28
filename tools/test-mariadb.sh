@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs the tests that need a real MariaDB (the form number counter of module/form_number_management) against a
-# throwaway MariaDB container.
+# Runs the tests that need a real MariaDB (the form number counter of module/form_number_management and the
+# fragments of module/user_management) against a throwaway MariaDB container.
 #
 #   tools/test-mariadb.sh [go test flags...]      e.g. tools/test-mariadb.sh -race -v
 #
@@ -32,4 +32,4 @@ until $PODMAN exec "$NAME" mariadb -h 127.0.0.1 -uroot -p"$ROOT_PASSWORD" -N -e 
 done
 
 DXLIB_MODULE_TEST_MARIADB=127.0.0.1:$PORT DXLIB_MODULE_TEST_MARIADB_ROOT_PASSWORD=$ROOT_PASSWORD \
-  go test -count=1 "$@" ./module/form_number_management/
+  go test -count=1 "$@" ./module/form_number_management/ ./module/user_management/

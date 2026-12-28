@@ -351,7 +351,8 @@ CREATE INDEX IF NOT EXISTS user_identity_user_id_idx ON user_management.user_ide
 CREATE INDEX IF NOT EXISTS user_session_detail_user_id_idx ON user_management.user_session_detail (user_id);
 
 -- Views: one row for each row of the table, deleted ones included; is_deleted is the one of that row. New columns go
--- to the end of a view, or CREATE OR REPLACE VIEW refuses the change.
+-- to the end of a view, or CREATE OR REPLACE VIEW refuses the change. The columns of v_user and
+-- v_organization that come from a link skip a deleted link and a deleted organization or role.
 
 CREATE OR REPLACE VIEW user_management.v_organization AS
 SELECT
@@ -364,10 +365,10 @@ SELECT
     p.code AS parent_code,
     (SELECT string_agg(DISTINCT r.name, ', ' ORDER BY r.name)
         FROM user_management.organization_role l JOIN user_management.role r ON r.id = l.role_id
-        WHERE l.organization_id = o.id AND NOT l.is_deleted) AS role_names_text,
+        WHERE l.organization_id = o.id AND NOT l.is_deleted AND NOT r.is_deleted) AS role_names_text,
     (SELECT string_agg(DISTINCT r.nameid, ', ' ORDER BY r.nameid)
         FROM user_management.organization_role l JOIN user_management.role r ON r.id = l.role_id
-        WHERE l.organization_id = o.id AND NOT l.is_deleted) AS role_nameids_text
+        WHERE l.organization_id = o.id AND NOT l.is_deleted AND NOT r.is_deleted) AS role_nameids_text
 FROM user_management.organization o
 LEFT JOIN user_management.organization p ON p.id = o.parent_id;
 
@@ -382,19 +383,20 @@ SELECT
     f.organization_type,
     COALESCE((SELECT array_agg(m.organization_id ORDER BY m.order_index, m.id)
         FROM user_management.user_organization_membership m
-        WHERE m.user_id = u.id AND NOT m.is_deleted), ARRAY[]::bigint[]) AS organization_ids,
+        JOIN user_management.organization a ON a.id = m.organization_id
+        WHERE m.user_id = u.id AND NOT m.is_deleted AND NOT a.is_deleted), ARRAY[]::bigint[]) AS organization_ids,
     (SELECT string_agg(DISTINCT r.name, ', ' ORDER BY r.name)
         FROM user_management.user_role_membership l JOIN user_management.role r ON r.id = l.role_id
-        WHERE l.user_id = u.id AND NOT l.is_deleted) AS role_names_text,
+        WHERE l.user_id = u.id AND NOT l.is_deleted AND NOT r.is_deleted) AS role_names_text,
     (SELECT string_agg(DISTINCT r.nameid, ', ' ORDER BY r.nameid)
         FROM user_management.user_role_membership l JOIN user_management.role r ON r.id = l.role_id
-        WHERE l.user_id = u.id AND NOT l.is_deleted) AS role_nameids_text
+        WHERE l.user_id = u.id AND NOT l.is_deleted AND NOT r.is_deleted) AS role_nameids_text
 FROM user_management.user u
 LEFT JOIN LATERAL (
     SELECT m.membership_number, o.name AS organization_name, o.type AS organization_type
     FROM user_management.user_organization_membership m
     JOIN user_management.organization o ON o.id = m.organization_id
-    WHERE m.user_id = u.id AND NOT m.is_deleted
+    WHERE m.user_id = u.id AND NOT m.is_deleted AND NOT o.is_deleted
     ORDER BY m.order_index, m.id
     LIMIT 1) f ON true;
 

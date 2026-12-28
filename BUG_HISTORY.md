@@ -2,6 +2,31 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-047: a deleted role still gave its privileges
+
+- **Reported**: 2026-12-28, by a reading of module/user_management.
+- **Cause**: the soft delete of a role marks only the row of the role. `module/self/self.go` `RegenerateSessionObject`
+  read the memberships and the `role_privilege` rows, which stay, and never the role. So the six sign-in handlers and the
+  reload of a live session gave the privileges of a deleted role.
+- **Fixed**: 2026-12-29. `RegenerateSessionObject` reads each role after the privilege version and skips one that is
+  deleted or has no row, also in `user_role_memberships`. When the role cannot be read, there is no session.
+  `permission_table.ReadGrants` leaves out a deleted role too. Tests: `TestSignInGivesNoPrivilegeOfADeletedRole`,
+  `TestPrivilegeRefreshRefusesThePrivilegeOfADeletedRole`, `TestADeletedRoleTakesOnlyItsOwnPrivileges`,
+  `TestPermissionTableLeavesOutADeletedRole` and `TestSignInAnswersAServerErrorWhenTheSessionCannotBeMade`.
+- **Limit**: the delete of a role does not raise the privilege version, so a live session keeps the right until its next
+  reload. A service ends that with `RaisePrivilegeVersionForRole`, as the README says.
+
+## BUG-046: the fragments listed organizations and roles that were taken away
+
+- **Reported**: 2026-12-28, by a reading of module/user_management.
+- **Cause**: `OrganizationIdsFragment`, `RoleNamesTextFragment` and `RoleNameidsTextFragment` of `module/user_management`
+  did not look at `is_deleted`, neither of the membership nor of the organization or the role. `v_user` and
+  `v_organization` of the unreleased PostgreSQL schema looked at the link only.
+- **Fixed**: 2026-12-29. The fragments and the views skip both. Tests: `TestFragmentsLeaveOutWhatWasTakenAway` and
+  `TestViewsLeaveOutWhatWasTakenAway` on PostgreSQL, `TestMariaDBFragmentsLeaveOutWhatWasTakenAway` on MariaDB, and
+  `TestFragmentsCheckBothMarks`.
+- **Limit**: the texts for SQL Server and Oracle were compared as text only, not run on a database.
+
 ## BUG-045: a missing session configuration was reported as an expired session
 
 - **Reported**: 2026-12-27, by a reading of module/self.

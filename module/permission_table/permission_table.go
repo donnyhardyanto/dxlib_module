@@ -3,10 +3,10 @@
 // (format version 1, the object its dump-permissions.sh wraps).
 //
 // The check is self.DxmSelf.RegenerateSessionObject: for each role a user
-// holds it reads the role_privilege rows that are not deleted, by role_id,
-// and takes their privilege_nameid. It does not look at whether the role
-// itself is deleted, so the role names here are read with deleted roles
-// included. The privilege EVERYTHING is printed as it is stored and not
+// holds that is not deleted it reads the role_privilege rows that are not
+// deleted, by role_id, and takes their privilege_nameid. A deleted role
+// keeps its role_privilege rows but grants nothing, so they are left out
+// here too. The privilege EVERYTHING is printed as it is stored and not
 // expanded into every privilege, since what it grants changes with the
 // privilege table.
 //
@@ -103,10 +103,16 @@ func GrantsFromRows(roles []utils.JSON, rolePrivileges []utils.JSON) ([]Grant, e
 }
 
 // ReadGrants reads the grants from the module's role and role_privilege
-// tables, as the permission check reads them.
+// tables, as the permission check reads them: a deleted role grants
+// nothing. A role_privilege row whose role is in the table neither live nor
+// deleted is an error, as in GrantsFromRows.
 func ReadGrants(ctx context.Context, l *log.DXLog) ([]Grant, error) {
 	um := &user_management.ModuleUserManagement
-	_, roles, err := um.Role.DXRawTable.Select(ctx, l, nil, nil, nil, nil, nil, nil)
+	_, roles, err := um.Role.Select(ctx, l, []string{"id", "nameid"}, nil, nil, nil, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	_, deletedRoles, err := um.Role.DXRawTable.Select(ctx, l, []string{"id"}, utils.JSON{"is_deleted": true}, nil, nil, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -114,7 +120,34 @@ func ReadGrants(ctx context.Context, l *log.DXLog) ([]Grant, error) {
 	if err != nil {
 		return nil, err
 	}
+	rolePrivileges, err = withoutRoles(rolePrivileges, deletedRoles)
+	if err != nil {
+		return nil, err
+	}
 	return GrantsFromRows(roles, rolePrivileges)
+}
+
+// withoutRoles leaves out the role_privilege rows of the given roles.
+func withoutRoles(rolePrivileges []utils.JSON, roles []utils.JSON) ([]utils.JSON, error) {
+	leftOut := map[int64]bool{}
+	for _, role := range roles {
+		id, err := utils.GetInt64FromKV(role, "id")
+		if err != nil {
+			return nil, fmt.Errorf("role row: %w", err)
+		}
+		leftOut[id] = true
+	}
+	kept := make([]utils.JSON, 0, len(rolePrivileges))
+	for _, rolePrivilege := range rolePrivileges {
+		roleId, err := utils.GetInt64FromKV(rolePrivilege, "role_id")
+		if err != nil {
+			return nil, fmt.Errorf("role_privilege row: %w", err)
+		}
+		if !leftOut[roleId] {
+			kept = append(kept, rolePrivilege)
+		}
+	}
+	return kept, nil
 }
 
 // Print reads the grants and writes the permission table to w, with the

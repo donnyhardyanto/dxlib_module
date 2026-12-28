@@ -1111,7 +1111,8 @@ func (s *DxmSelf) SelfLoginCaptchaV3(aepr *api.DXAPIEndPointRequest) (err error)
 
 // RegenerateSessionObject makes the session of the user with the user's rights of now. allowed is false when the rights do
 // not allow the endpoint of the request; the session then lacks the fields of OnCreateSessionObject. An error means that
-// there is no session to use, also when OnCreateSessionObject returned no session and no error.
+// there is no session to use, also when OnCreateSessionObject returned no session and no error. A role that is marked as
+// deleted gives no right and is not in user_role_memberships.
 //
 // It does not read user and userLoggedOrganization again. A caller that read them before a change of the user's rights
 // makes a session that looks current and holds the old rows: read ReadOrInitUserPrivilegeVersion first, then the rows,
@@ -1133,6 +1134,21 @@ func (s *DxmSelf) RegenerateSessionObject(aepr *api.DXAPIEndPointRequest, userId
 	if err != nil {
 		return nil, false, err
 	}
+
+	// The soft delete of a role leaves its memberships and its privileges as they are, so the role itself is asked too.
+	heldRoleMemberships := userRoleMemberships[:0]
+	for _, roleMembership := range userRoleMemberships {
+		_, role, err := user_management.ModuleUserManagement.Role.SelectOne(aepr.Context, &aepr.Log, []string{"id"}, utils.JSON{
+			"id": roleMembership["role_id"],
+		}, nil, nil)
+		if err != nil {
+			return nil, false, err
+		}
+		if role != nil {
+			heldRoleMemberships = append(heldRoleMemberships, roleMembership)
+		}
+	}
+	userRoleMemberships = heldRoleMemberships
 
 	userEffectivePrivilegeIds = map[string]int64{}
 	for _, roleMembership := range userRoleMemberships {
