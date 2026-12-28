@@ -3,6 +3,7 @@ package user_management
 import (
 	"database/sql"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"strings"
 
@@ -79,7 +80,14 @@ func (um *DxmUserManagement) RoleCreate(aepr *api.DXAPIEndPointRequest) (err err
 		if uid, ok := returningValues[t.FieldNameForRowUid].(string); ok {
 			newUid = uid
 		}
-		return nil
+		if um.OnRoleAfterCreate == nil {
+			return nil
+		}
+		_, role, err := t.TxShouldGetByUid(dtx, newUid)
+		if err != nil {
+			return err
+		}
+		return um.OnRoleAfterCreate(aepr, dtx, role)
 	})
 	if txErr != nil {
 		return txErr
@@ -133,7 +141,7 @@ func (um *DxmUserManagement) RoleEdit(aepr *api.DXAPIEndPointRequest) (err error
 		p["organization_types"] = jsonString
 	}
 
-	err = t.DoUpdateWithValidation(aepr, id, p)
+	err = um.roleUpdate(aepr, id, p)
 	if err != nil {
 		return err
 	}
@@ -214,9 +222,68 @@ func (um *DxmUserManagement) RoleEditByUid(aepr *api.DXAPIEndPointRequest) (err 
 		p["parent_id"] = parentId
 	}
 
-	err = t.DoUpdateWithValidation(aepr, id, p)
+	err = um.roleUpdate(aepr, id, p)
 	if err != nil {
 		return err
 	}
+	return nil
+}
+
+// roleUpdate saves an edit of a role and answers with the saved row. Without OnRoleAfterEdit it is dxlib's
+// DoUpdateWithValidation. With it, it takes the same steps and calls OnRoleAfterEdit before the commit; keep the two
+// the same when DoUpdateWithValidation changes. Only the removal of nil values is left out: data must hold none.
+func (um *DxmUserManagement) roleUpdate(aepr *api.DXAPIEndPointRequest, id int64, data utils.JSON) error {
+	t := um.Role
+	if um.OnRoleAfterEdit == nil {
+		return t.DoUpdateWithValidation(aepr, id, data)
+	}
+
+	_, row, err := t.DirectGetById(aepr.Context, &aepr.Log, id)
+	if err != nil {
+		return err
+	}
+	if row == nil {
+		return aepr.WriteResponseAndNewErrorf(http.StatusNotFound, "", "RECORD_NOT_FOUND:%d", id)
+	}
+	if isDeleted, ok := row["is_deleted"].(bool); ok && isDeleted {
+		return aepr.WriteResponseAndNewErrorf(http.StatusNotFound, "", "RECORD_NOT_FOUND:%d", id)
+	}
+
+	t.SetUpdateAuditFields(aepr, data)
+
+	err = t.EnsureDatabase()
+	if err != nil {
+		return err
+	}
+
+	err = t.Database.Tx(aepr.Context, &aepr.Log, sql.LevelReadCommitted, func(dtx *databases.DXDatabaseTx) error {
+		// The unique keys are checked on the row as it will be
+		merged := maps.Clone(row)
+		maps.Copy(merged, data)
+		err := t.TxCheckValidationUniqueFieldNameGroupsForUpdate(dtx, id, merged)
+		if err != nil {
+			return err
+		}
+		_, err = t.DXRawTable.TxUpdateById(dtx, id, data)
+		if err != nil {
+			return err
+		}
+		_, role, err := t.TxShouldGetById(dtx, id)
+		if err != nil {
+			return err
+		}
+		return um.OnRoleAfterEdit(aepr, dtx, role)
+	})
+	if err != nil {
+		return err
+	}
+
+	_, updatedRow, err := t.DirectShouldGetById(aepr.Context, &aepr.Log, id)
+	if err != nil {
+		return err
+	}
+	aepr.WriteResponseAsJSON(http.StatusOK, nil, utilsJson.Encapsulate(t.ResponseEnvelopeObjectName, utils.JSON{
+		t.ResultObjectName: updatedRow,
+	}))
 	return nil
 }

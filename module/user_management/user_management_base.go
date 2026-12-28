@@ -7,6 +7,9 @@
 //
 // A service in which a user belongs to one organization sets UserOrganizationMembershipType before Init, or calls
 // SetUserOrganizationMembershipType. The default is many organizations for a user.
+//
+// A service that keeps data of its own beside a role, in a table that links to role.id, sets OnRoleAfterCreate and
+// OnRoleAfterEdit. They run in the transaction that saves the role, so both are saved or neither is.
 package user_management
 
 import (
@@ -97,6 +100,14 @@ type DxmUserManagement struct {
 	OnUserRoleMembershipBeforeHardDelete func(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, userRoleMembership utils.JSON) (err error)
 	OnUserBeforeDelete                   func(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, userId int64) (err error)
 	OnUserAfterDelete                    func(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, userId int64) (err error)
+
+	// OnRoleAfterCreate runs in RoleCreate, and OnRoleAfterEdit in RoleEdit and RoleEditByUid, after the role is
+	// written and before the transaction dtx is committed. role is the saved row as the view v_role gives it. An error
+	// rolls everything back and goes to the caller; return the one of aepr.WriteResponseAndNewErrorf to choose its
+	// status. Never write a success answer: the handler does that after the commit. OnRoleAfterEdit also runs for an
+	// edit that names no column of the role.
+	OnRoleAfterCreate func(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, role utils.JSON) (err error)
+	OnRoleAfterEdit   func(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, role utils.JSON) (err error)
 }
 
 func (um *DxmUserManagement) SetPasswordHashMethod(method byte) {
