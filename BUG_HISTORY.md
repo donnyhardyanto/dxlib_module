@@ -8,13 +8,17 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
 - **Cause**: `PreKeyUnpack` and `PreKeyUnpackCaptcha` of `module/user_management/user_management_user.go` read the pre-key
   with `Get`, and nothing deleted it. A copy of an encrypted message was accepted again until the message was five minutes
   old or the pre-key ended. With one solved captcha a client could send new messages until the pre-key ended.
-  `SelfConfiguration` and `SelfPasswordChange` were open to this, and the sign-in handlers of a service whose
-  `api.OnE2EEPrekeyUnPack` calls one of the two functions.
+  `SelfConfiguration`, `SelfPasswordChange` and `UserCreate` were open to this, and the sign-in handlers of a service
+  whose `api.OnE2EEPrekeyUnPack` calls one of the two functions. In `UserCreate` the login id is not in the encrypted
+  message, so a copied password with another login id made a second user with the same password.
 - **Fixed**: 2026-12-30. After the message is opened and checked, `preKeyClaim` deletes the pre-key and goes on only when
   its own delete removed it, so of two requests at the same time one is accepted. A delete that fails refuses the message.
+  `UserCreate` returns the error as it is: 404 `PREKEY_NOT_FOUND`, or 500 for the delete that fails. The others answer 422.
   Tests: `TestPreKeyOpensOneMessageOnly`, `TestPreKeyOpensOneOfTwoMessagesAtTheSameTime`,
   `TestPreKeyStaysAfterAMessageOfAnotherSigner`, `TestPreKeyThatCannotBeDeletedOpensNoMessage`,
-  `TestSelfConfigurationRefusesACopiedMessage` and `TestSignInRefusesACopiedMessage`.
+  `TestSelfConfigurationRefusesACopiedMessage`, `TestSignInRefusesACopiedMessage`,
+  `TestUserCreateRefusesACopiedPassword`, `TestUserCreateNeedsANewPreKeyAfterARefusal` and
+  `TestUserCreateRefusesWhenThePreKeyCannotBeDeleted`.
 - **Limit**: a service whose `api.OnE2EEPrekeyUnPack` reads the pre-key store itself must delete the pre-key itself, as the
   README says.
 

@@ -17,6 +17,7 @@ import (
 	"github.com/donnyhardyanto/dxlib/utils/crypto/datablock"
 	"github.com/donnyhardyanto/dxlib/utils/crypto/x25519"
 	"github.com/donnyhardyanto/dxlib/utils/lv"
+	"github.com/donnyhardyanto/dxlib_module/v2/base"
 	"github.com/donnyhardyanto/dxlib_module/v2/module/user_management"
 )
 
@@ -124,6 +125,11 @@ var preKeyUnpackers = []struct {
 	}},
 }
 
+// isPreKeyNotFound says that err is the refusal of a pre-key that is used up, not a refusal for another reason.
+func isPreKeyNotFound(err error) bool {
+	return errors.Is(err, &base.NotFoundError{Code: "PREKEY_NOT_FOUND"})
+}
+
 // BUG-048: a pre-key opens one message: a copy of the message, and another message with the same pre-key, are refused.
 func TestPreKeyOpensOneMessageOnly(t *testing.T) {
 	for _, u := range preKeyUnpackers {
@@ -140,6 +146,8 @@ func TestPreKeyOpensOneMessageOnly(t *testing.T) {
 				}
 				if elements, err := u.unpack(client.index, message); err == nil {
 					t.Errorf("the second use of the pre-key was accepted and gave %d elements", len(elements))
+				} else if !isPreKeyNotFound(err) {
+					t.Errorf("the second use of the pre-key: error %v, want PREKEY_NOT_FOUND", err)
 				}
 			})
 		}
@@ -154,19 +162,24 @@ func TestPreKeyOpensOneOfTwoMessagesAtTheSameTime(t *testing.T) {
 			client := newPreKeyClient(t, store, u.captcha)
 			message := client.message(t, "someone", "password")
 			accepted, inner := 0, false
+			count := func(err error) {
+				if err == nil {
+					accepted++
+				} else if !isPreKeyNotFound(err) {
+					t.Errorf("the refused request: error %v, want PREKEY_NOT_FOUND", err)
+				}
+			}
 			// The other request runs whole between the read of the pre-key by the first one and its next step.
 			store.afterGet = func(key string) {
 				if key != client.index || inner {
 					return
 				}
 				inner = true
-				if _, err := u.unpack(client.index, message); err == nil {
-					accepted++
-				}
+				_, err := u.unpack(client.index, message)
+				count(err)
 			}
-			if _, err := u.unpack(client.index, message); err == nil {
-				accepted++
-			}
+			_, err := u.unpack(client.index, message)
+			count(err)
 			if !inner {
 				t.Fatal("the pre-key was not read with Get")
 			}
@@ -242,8 +255,9 @@ func TestSelfConfigurationRefusesACopiedMessage(t *testing.T) {
 		t.Fatalf("first request: error %v, status %d, answer %s", err, rec.Code, rec.Body.String())
 	}
 	aepr, rec = signInRequest(parameters)
-	if err := (&DxmSelf{}).SelfConfiguration(aepr); err == nil || rec.Code != http.StatusUnprocessableEntity {
-		t.Errorf("copied request: error %v, status %d, want 422", err, rec.Code)
+	if err := (&DxmSelf{}).SelfConfiguration(aepr); err == nil || rec.Code != http.StatusUnprocessableEntity ||
+		!strings.Contains(err.Error(), "PREKEY_NOT_FOUND") {
+		t.Errorf("copied request: error %v, status %d, want 422 and PREKEY_NOT_FOUND", err, rec.Code)
 	}
 }
 
@@ -270,8 +284,9 @@ func TestSignInRefusesACopiedMessage(t *testing.T) {
 	}
 	stored := len(sessions.values)
 	aepr, rec = signInRequest(parameters)
-	if err := s.SelfLogin(aepr); err == nil || rec.Code != http.StatusUnprocessableEntity {
-		t.Errorf("sign-in with the copied message: error %v, status %d, want 422", err, rec.Code)
+	if err := s.SelfLogin(aepr); err == nil || rec.Code != http.StatusUnprocessableEntity ||
+		!strings.Contains(err.Error(), "PREKEY_NOT_FOUND") {
+		t.Errorf("sign-in with the copied message: error %v, status %d, want 422 and PREKEY_NOT_FOUND", err, rec.Code)
 	}
 	if len(sessions.values) != stored {
 		t.Errorf("the copied message made a session: %d stored values, %d before", len(sessions.values), stored)
