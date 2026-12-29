@@ -2,6 +2,22 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-048: a pre-key opened more than one message
+
+- **Reported**: 2026-12-29, by a reading of module/user_management.
+- **Cause**: `PreKeyUnpack` and `PreKeyUnpackCaptcha` of `module/user_management/user_management_user.go` read the pre-key
+  with `Get`, and nothing deleted it. A copy of an encrypted message was accepted again until the message was five minutes
+  old or the pre-key ended. With one solved captcha a client could send new messages until the pre-key ended.
+  `SelfConfiguration` and `SelfPasswordChange` were open to this, and the sign-in handlers of a service whose
+  `api.OnE2EEPrekeyUnPack` calls one of the two functions.
+- **Fixed**: 2026-12-30. After the message is opened and checked, `preKeyClaim` deletes the pre-key and goes on only when
+  its own delete removed it, so of two requests at the same time one is accepted. A delete that fails refuses the message.
+  Tests: `TestPreKeyOpensOneMessageOnly`, `TestPreKeyOpensOneOfTwoMessagesAtTheSameTime`,
+  `TestPreKeyStaysAfterAMessageOfAnotherSigner`, `TestPreKeyThatCannotBeDeletedOpensNoMessage`,
+  `TestSelfConfigurationRefusesACopiedMessage` and `TestSignInRefusesACopiedMessage`.
+- **Limit**: a service whose `api.OnE2EEPrekeyUnPack` reads the pre-key store itself must delete the pre-key itself, as the
+  README says.
+
 ## BUG-047: a deleted role still gave its privileges
 
 - **Reported**: 2026-12-28, by a reading of module/user_management.

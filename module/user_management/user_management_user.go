@@ -1578,6 +1578,26 @@ func (um *DxmUserManagement) TxUserPasswordVerify(tx *databases.DXDatabaseTx, us
 	return verificationResult, nil
 }
 
+// preKeyClaim deletes the pre-key whose message was just opened and checked. Of two requests that read the pre-key at
+// the same time, only the one whose delete removed it goes on. When the delete fails, the message is refused.
+func (um *DxmUserManagement) preKeyClaim(ctx context.Context, preKeyIndex string) error {
+	connection := um.PreKeyRedis.Connection
+	if connection == nil {
+		return errors.Errorf("REDIS_NOT_CONNECTED:%s", um.PreKeyRedis.NameId)
+	}
+	deleted, err := connection.Del(ctx, preKeyIndex).Result()
+	if err != nil {
+		return errors.Wrapf(err, "PREKEY_NOT_DELETED: Redis %s", um.PreKeyRedis.NameId)
+	}
+	if deleted != 1 {
+		return base.NewNotFoundError("PREKEY_NOT_FOUND", "pre-key", map[string]any{"index": base.Fingerprint(preKeyIndex)})
+	}
+	return nil
+}
+
+// PreKeyUnpack opens an encrypted message with its pre-key. A pre-key opens one message: the first valid one deletes it
+// from PreKeyRedis, and a second use, a copy of the message included, gets PREKEY_NOT_FOUND. A message that is not valid
+// leaves the pre-key in place.
 func (um *DxmUserManagement) PreKeyUnpack(ctx context.Context, preKeyIndex string, datablockAsString string) (lvPayloadElements []*lv.LV, sharedKey2AsBytes []byte, edB0PrivateKeyAsBytes []byte, err error) {
 	if preKeyIndex == "" || datablockAsString == "" {
 		return nil, nil, nil, errors.New("PARAMETER_IS_EMPTY")
@@ -1631,9 +1651,15 @@ func (um *DxmUserManagement) PreKeyUnpack(ctx context.Context, preKeyIndex strin
 		return nil, nil, nil, err
 	}
 
+	if err = um.preKeyClaim(ctx, preKeyIndex); err != nil {
+		return nil, nil, nil, err
+	}
+
 	return lvPayloadElements, sharedKey2AsBytes, edB0PrivateKeyAsBytes, nil
 }
 
+// PreKeyUnpackCaptcha is PreKeyUnpack for a pre-key with a captcha, and also gives the captcha for the caller to check. A
+// wrong captcha in a valid message uses up the pre-key, so each try needs a new captcha.
 func (um *DxmUserManagement) PreKeyUnpackCaptcha(ctx context.Context, preKeyIndex string, datablockAsString string) (
 	lvPayloadElements []*lv.LV, sharedKey2AsBytes []byte, edB0PrivateKeyAsBytes []byte, captchaId string, captchaText string, err error,
 ) {
@@ -1694,6 +1720,10 @@ func (um *DxmUserManagement) PreKeyUnpackCaptcha(ctx context.Context, preKeyInde
 
 	lvPayloadElements, err = datablock.UnpackLVPayload(preKeyIndex, edA0PublicKeyAsBytes, sharedKey1AsBytes, datablockAsString)
 	if err != nil {
+		return nil, nil, nil, "", "", err
+	}
+
+	if err = um.preKeyClaim(ctx, preKeyIndex); err != nil {
 		return nil, nil, nil, "", "", err
 	}
 
