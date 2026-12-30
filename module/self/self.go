@@ -68,7 +68,12 @@ type DxmSelf struct {
 	// RefuseWhenSystemModeUnknown makes the middleware and the sign-in handlers answer 503 SYSTEM_MODE_UNKNOWN while
 	// the global store does not give the mode of the system. When it is false, the default, such a request goes on as in
 	// normal mode, and the log has a warning.
-	RefuseWhenSystemModeUnknown  bool
+	RefuseWhenSystemModeUnknown bool
+	// RefuseUntilPasswordChanged makes the middleware answer 403 PASSWORD_CHANGE_REQUIRED on each endpoint with a
+	// privilege to a user whose must_change_password is set, until the user has a new password. Such a user can sign in,
+	// and an endpoint without a privilege stays open: a service that sets it gives the change of the own password no
+	// privilege, or the user cannot get out. When it is false, the default, the user works on.
+	RefuseUntilPasswordChanged   bool
 	OnSystemSetToModeMaintenance func(ctx context.Context, l *log.DXLog) (err error)
 	OnSystemSetToModeNormal      func(ctx context.Context, l *log.DXLog) (err error)
 	OnInitialize                 func(s *DxmSelf) (err error)
@@ -104,6 +109,55 @@ func withoutPasswordIsWrong(isRight bool, err error) (bool, error) {
 		return false, nil
 	}
 	return isRight, err
+}
+
+// sessionPasswordId is the field of a session with the id of the user's password when the session was made. A session
+// whose id is below the one of the user's password now was made with an earlier password, and ends at its next reload.
+const sessionPasswordId = "user_password_id"
+
+// passwordIdUnknown is the id for a sign-in whose password OnAuthenticateUser checked, and for a session without
+// sessionPasswordId, which an earlier version of this module made.
+const passwordIdUnknown = int64(-1)
+
+func passwordIdOfSession(sessionObject utils.JSON) int64 {
+	switch id := sessionObject[sessionPasswordId].(type) {
+	case float64:
+		return int64(id)
+	case int64:
+		return id
+	default:
+		return passwordIdUnknown
+	}
+}
+
+// sessionMustChangePassword is the field of a session with must_change_password of the user's row. The user in the session
+// can come from OnAuthenticateUser, without that column.
+const sessionMustChangePassword = "user_must_change_password"
+
+func setMustChangePassword(sessionObject, userRow utils.JSON) {
+	mustChange, _ := userRow["must_change_password"].(bool)
+	sessionObject[sessionMustChangePassword] = mustChange
+}
+
+func mustChangePassword(sessionObject utils.JSON) bool {
+	mustChange, isKnown := sessionObject[sessionMustChangePassword].(bool)
+	if !isKnown { // an earlier version of this module made the session
+		user, _ := sessionObject["user"].(utils.JSON)
+		mustChange, _ = user["must_change_password"].(bool)
+	}
+	return mustChange
+}
+
+// verifyPassword checks the password of a user who signs in. passwordId is read before the check, so it is never the id
+// of a password that is newer than the one that was checked.
+func verifyPassword(aepr *api.DXAPIEndPointRequest, userId int64, password string) (isRight bool, passwordId int64, err error) {
+	um := &user_management.ModuleUserManagement
+	passwordId, err = um.UserPasswordId(aepr.Context, &aepr.Log, userId)
+	if err != nil {
+		return false, 0, err
+	}
+	isRight, err = withoutPasswordIsWrong(um.UserPasswordVerify(aepr.Context, &aepr.Log, userId, password))
+	return isRight, passwordId, err
 }
 
 // refusePublicKey answers 400 for a public key of the client that is not hexadecimal or not a key.
@@ -618,6 +672,7 @@ func (s *DxmSelf) SelfLogin(aepr *api.DXAPIEndPointRequest) (err error) {
 	var userLoggedOrganizationUid string
 	var userLoggedOrganization utils.JSON
 	var verificationResult bool
+	passwordId := passwordIdUnknown
 	if s.OnAuthenticateUser != nil {
 		verificationResult, user, userLoggedOrganization, err = s.OnAuthenticateUser(aepr, userLoginId, userPassword, organizationUId)
 		if err != nil {
@@ -706,7 +761,7 @@ func (s *DxmSelf) SelfLogin(aepr *api.DXAPIEndPointRequest) (err error) {
 			return err
 		}
 
-		verificationResult, err = withoutPasswordIsWrong(user_management.ModuleUserManagement.UserPasswordVerify(aepr.Context, &aepr.Log, userId, userPassword))
+		verificationResult, passwordId, err = verifyPassword(aepr, userId, userPassword)
 		if err != nil {
 			return err
 		}
@@ -732,7 +787,7 @@ func (s *DxmSelf) SelfLogin(aepr *api.DXAPIEndPointRequest) (err error) {
 		return aepr.WriteResponseAndNewErrorf(500, "INTERNAL_ERROR", "SHOULD_NOT_HAPPEN:USER_ID_NOT_FOUND_IN_USER")
 	}
 	a := []any{userOrganizationMemberships}
-	sessionObject, err := s.makeSession(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a, false)
+	sessionObject, err := s.makeSession(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a, false, passwordId)
 	if err != nil {
 		return err
 	}
@@ -807,6 +862,7 @@ func (s *DxmSelf) SelfLoginV2(aepr *api.DXAPIEndPointRequest) (err error) {
 	var userLoggedOrganizationUid string
 	var userLoggedOrganization utils.JSON
 	var verificationResult bool
+	passwordId := passwordIdUnknown
 	if s.OnAuthenticateUser != nil {
 		verificationResult, user, userLoggedOrganization, err = s.OnAuthenticateUser(aepr, userLoginId, userPassword, organizationUId)
 		if err != nil {
@@ -895,7 +951,7 @@ func (s *DxmSelf) SelfLoginV2(aepr *api.DXAPIEndPointRequest) (err error) {
 			return err
 		}
 
-		verificationResult, err = withoutPasswordIsWrong(user_management.ModuleUserManagement.UserPasswordVerify(aepr.Context, &aepr.Log, userId, userPassword))
+		verificationResult, passwordId, err = verifyPassword(aepr, userId, userPassword)
 		if err != nil {
 			return err
 		}
@@ -921,7 +977,7 @@ func (s *DxmSelf) SelfLoginV2(aepr *api.DXAPIEndPointRequest) (err error) {
 		return aepr.WriteResponseAndNewErrorf(500, "INTERNAL_ERROR", "SHOULD_NOT_HAPPEN:USER_ID_NOT_FOUND_IN_USER")
 	}
 	a := []any{userOrganizationMemberships}
-	sessionObject, err := s.makeSession(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a, false)
+	sessionObject, err := s.makeSession(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a, false, passwordId)
 	if err != nil {
 		return err
 	}
@@ -1007,6 +1063,7 @@ func (s *DxmSelf) SelfLoginCaptchaV3(aepr *api.DXAPIEndPointRequest) (err error)
 	var userLoggedOrganizationUid string
 	var userLoggedOrganization utils.JSON
 	var verificationResult bool
+	passwordId := passwordIdUnknown
 	if s.OnAuthenticateUser != nil {
 		verificationResult, user, userLoggedOrganization, err = s.OnAuthenticateUser(aepr, userLoginId, userPassword, organizationUId)
 		if err != nil {
@@ -1095,7 +1152,7 @@ func (s *DxmSelf) SelfLoginCaptchaV3(aepr *api.DXAPIEndPointRequest) (err error)
 			return err
 		}
 
-		verificationResult, err = withoutPasswordIsWrong(user_management.ModuleUserManagement.UserPasswordVerify(aepr.Context, &aepr.Log, userId, userPassword))
+		verificationResult, passwordId, err = verifyPassword(aepr, userId, userPassword)
 		if err != nil {
 			return err
 		}
@@ -1121,7 +1178,7 @@ func (s *DxmSelf) SelfLoginCaptchaV3(aepr *api.DXAPIEndPointRequest) (err error)
 		return aepr.WriteResponseAndNewErrorf(500, "INTERNAL_ERROR", "SHOULD_NOT_HAPPEN:USER_ID_NOT_FOUND_IN_USER")
 	}
 	a := []any{userOrganizationMemberships}
-	sessionObject, err := s.makeSession(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a, false)
+	sessionObject, err := s.makeSession(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a, false, passwordId)
 	if err != nil {
 		return err
 	}
@@ -1162,7 +1219,8 @@ func (s *DxmSelf) SelfLoginCaptchaV3(aepr *api.DXAPIEndPointRequest) (err error)
 //
 // It does not read user and userLoggedOrganization again. A caller that read them before a change of the user's rights
 // makes a session that looks current and holds the old rows: read ReadOrInitUserPrivilegeVersion first, then the rows,
-// and put that version in privilege_version of the session.
+// and put that version in privilege_version of the session. The same goes for user_password_id of a session that is made
+// again: keep the value of the old session, or a session with an earlier password goes on.
 func (s *DxmSelf) RegenerateSessionObject(aepr *api.DXAPIEndPointRequest, userId int64, sessionKey string, user utils.JSON, userLoggedOrganizationId int64,
 	userLoggedOrganizationUid string, userLoggedOrganization utils.JSON, userOrganizationMemberships []any) (sessionObject utils.JSON, allowed bool, err error) {
 	var userEffectivePrivilegeIds map[string]int64
@@ -1170,6 +1228,11 @@ func (s *DxmSelf) RegenerateSessionObject(aepr *api.DXAPIEndPointRequest, userId
 	// Read before the rights: when they change in between, the session holds the version before the change and the next
 	// request refreshes it. Read after them, it would hold the old rights at the new version and look current.
 	privilegeVersion, err := user_management.ModuleUserManagement.ReadOrInitUserPrivilegeVersion(aepr.Context, userId)
+	if err != nil {
+		return nil, false, err
+	}
+
+	passwordId, err := user_management.ModuleUserManagement.UserPasswordId(aepr.Context, &aepr.Log, userId)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1276,6 +1339,7 @@ func (s *DxmSelf) RegenerateSessionObject(aepr *api.DXAPIEndPointRequest, userId
 		"user_effective_privilege_ids":  userEffectivePrivilegeIds,
 		"menu_tree_root":                menuTreeRoot,
 		"privilege_version":             privilegeVersion,
+		sessionPasswordId:               passwordId,
 	}
 
 	if len(aepr.EndPoint.Privileges) > 0 {
@@ -1394,6 +1458,7 @@ func (s *DxmSelf) SelfLoginCaptcha(aepr *api.DXAPIEndPointRequest) (err error) {
 	var userLoggedOrganizationUid string
 	var userLoggedOrganization utils.JSON
 	var verificationResult bool
+	passwordId := passwordIdUnknown
 	if s.OnAuthenticateUser != nil {
 		verificationResult, user, userLoggedOrganization, err = s.OnAuthenticateUser(aepr, userLoginId, userPassword, organizationUId)
 		if err != nil {
@@ -1482,7 +1547,7 @@ func (s *DxmSelf) SelfLoginCaptcha(aepr *api.DXAPIEndPointRequest) (err error) {
 			return err
 		}
 
-		verificationResult, err = withoutPasswordIsWrong(user_management.ModuleUserManagement.UserPasswordVerify(aepr.Context, &aepr.Log, userId, userPassword))
+		verificationResult, passwordId, err = verifyPassword(aepr, userId, userPassword)
 		if err != nil {
 			return err
 		}
@@ -1508,7 +1573,7 @@ func (s *DxmSelf) SelfLoginCaptcha(aepr *api.DXAPIEndPointRequest) (err error) {
 		return aepr.WriteResponseAndNewErrorf(500, "INTERNAL_ERROR", "SHOULD_NOT_HAPPEN:USER_ID_NOT_FOUND_IN_USER")
 	}
 	a := []any{userOrganizationMemberships}
-	sessionObject, err := s.makeSession(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a, false)
+	sessionObject, err := s.makeSession(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a, false, passwordId)
 	if err != nil {
 		return err
 	}
@@ -1669,6 +1734,7 @@ func (s *DxmSelf) SelfLoginCaptchaV2(aepr *api.DXAPIEndPointRequest) (err error)
 	var userLoggedOrganizationUid string
 	var userLoggedOrganization utils.JSON
 	var verificationResult bool
+	passwordId := passwordIdUnknown
 	if s.OnAuthenticateUser != nil {
 		verificationResult, user, userLoggedOrganization, err = s.OnAuthenticateUser(aepr, userLoginId, userPassword, organizationUId)
 		if err != nil {
@@ -1757,7 +1823,7 @@ func (s *DxmSelf) SelfLoginCaptchaV2(aepr *api.DXAPIEndPointRequest) (err error)
 			return err
 		}
 
-		verificationResult, err = withoutPasswordIsWrong(user_management.ModuleUserManagement.UserPasswordVerify(aepr.Context, &aepr.Log, userId, userPassword))
+		verificationResult, passwordId, err = verifyPassword(aepr, userId, userPassword)
 		if err != nil {
 			return err
 		}
@@ -1783,7 +1849,7 @@ func (s *DxmSelf) SelfLoginCaptchaV2(aepr *api.DXAPIEndPointRequest) (err error)
 		return aepr.WriteResponseAndNewErrorf(500, "INTERNAL_ERROR", "SHOULD_NOT_HAPPEN:USER_ID_NOT_FOUND_IN_USER")
 	}
 	a := []any{userOrganizationMemberships}
-	sessionObject, err := s.makeSession(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a, false)
+	sessionObject, err := s.makeSession(aepr, userId, sessionKey, user, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, a, false, passwordId)
 	if err != nil {
 		return err
 	}
@@ -1869,7 +1935,7 @@ func (s *DxmSelf) SelfLoginToken(aepr *api.DXAPIEndPointRequest) (err error) {
 		return err
 	}
 
-	sessionObject, err = s.makeSession(aepr, userId, sessionKey, nil, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, userOrganizationMemberships, true)
+	sessionObject, err = s.makeSession(aepr, userId, sessionKey, nil, userLoggedOrganizationId, userLoggedOrganizationUid, userLoggedOrganization, userOrganizationMemberships, true, passwordIdOfSession(sessionObject))
 	if err != nil {
 		return err
 	}
@@ -2189,8 +2255,12 @@ func currentUserAndOrganization(aepr *api.DXAPIEndPointRequest, userId int64, or
 // is either seen here or raises the version above the one in the session, so that the next request reloads it. The rows
 // the caller read before the version prove neither. user and organization are used as they are when the service's
 // OnAuthenticateUser returned them, since it can add fields, but with the organization's status of now.
+//
+// passwordId is the id of the password that was checked, or, with signedIn, the one of the session. When the user has a
+// newer password by now, there is no session. passwordIdUnknown takes the password of now: a new password also raises the
+// version, so a session without an id that the middleware let through was not made with an earlier one.
 func (s *DxmSelf) makeSession(aepr *api.DXAPIEndPointRequest, userId int64, sessionKey string, user utils.JSON, organizationId int64,
-	organizationUid string, organization utils.JSON, userOrganizationMemberships []any, signedIn bool) (utils.JSON, error) {
+	organizationUid string, organization utils.JSON, userOrganizationMemberships []any, signedIn bool, passwordId int64) (utils.JSON, error) {
 	privilegeVersion, err := user_management.ModuleUserManagement.ReadOrInitUserPrivilegeVersion(aepr.Context, userId)
 	if err != nil {
 		return nil, refuseUnmadeSession(aepr, userId, signedIn, "ReadOrInitUserPrivilegeVersion", err)
@@ -2204,6 +2274,20 @@ func (s *DxmSelf) makeSession(aepr *api.DXAPIEndPointRequest, userId int64, sess
 			endStoredSession(aepr, userId, sessionKey)
 		}
 		return nil, aepr.WriteResponseAndNewErrorf(ended.status, ended.reason, "NOT_ERROR:%s", strings.TrimPrefix(ended.detail, "NOT_ERROR:"))
+	}
+	currentPasswordId, err := user_management.ModuleUserManagement.UserPasswordId(aepr.Context, &aepr.Log, userId)
+	if err != nil {
+		return nil, refuseUnmadeSession(aepr, userId, signedIn, "UserPasswordId", err)
+	}
+	if passwordId == passwordIdUnknown {
+		passwordId = currentPasswordId
+	}
+	if passwordId < currentPasswordId {
+		if signedIn {
+			endStoredSession(aepr, userId, sessionKey)
+			return nil, aepr.WriteResponseAndNewErrorf(http.StatusUnauthorized, "SESSION_EXPIRED", "NOT_ERROR:PASSWORD_CHANGED_AFTER_THE_SESSION_WAS_MADE")
+		}
+		return nil, aepr.WriteResponseAndNewErrorf(http.StatusUnauthorized, base.MsgInvalidCredential, base.LogMsgNotErrorInvalidCredential)
 	}
 	if signedIn || s.OnAuthenticateUser == nil {
 		user = currentUser
@@ -2223,6 +2307,8 @@ func (s *DxmSelf) makeSession(aepr *api.DXAPIEndPointRequest, userId int64, sess
 		return nil, aepr.WriteResponseAndNewErrorf(http.StatusForbidden, "USER_ROLE_PRIVILEGE_FORBIDDEN", "NOT_ERROR:USER_ROLE_PRIVILEGE_FORBIDDEN")
 	}
 	sessionObject["privilege_version"] = privilegeVersion
+	sessionObject[sessionPasswordId] = passwordId
+	setMustChangePassword(sessionObject, currentUser)
 	return sessionObject, nil
 }
 
@@ -2292,6 +2378,18 @@ func refuseFailedSessionRefresh(aepr *api.DXAPIEndPointRequest, userId int64, cl
 	return err
 }
 
+// isReadingPrivilege says whether the last part of the name of a privilege is one that only reads. In small letters it is
+// the whole part, so that app-a.message.mark_as_read does not count; in capitals the end of it is enough.
+func isReadingPrivilege(nameId string) bool {
+	action := nameId[strings.LastIndex(nameId, ".")+1:]
+	switch action {
+	case "read", "list", "download":
+		return true
+	}
+	return strings.HasPrefix(action, "read_by_") || strings.HasPrefix(action, "READ_BY_") ||
+		strings.HasSuffix(action, "LIST") || strings.HasSuffix(action, "READ") || strings.HasSuffix(action, "DOWNLOAD")
+}
+
 func (s *DxmSelf) MiddlewareUserLoggedAndPrivilegeCheck(aepr *api.DXAPIEndPointRequest) (err error) {
 	aepr.Log.Debugf("Middleware Start: %s", aepr.EndPoint.Uri)
 	defer aepr.Log.Debugf("Middleware Done: %s", aepr.EndPoint.Uri)
@@ -2356,6 +2454,17 @@ func (s *DxmSelf) MiddlewareUserLoggedAndPrivilegeCheck(aepr *api.DXAPIEndPointR
 			aepr.WriteResponseAsErrorMessageNotLogged(ended.status, ended.reason, ended.detail)
 			return nil
 		}
+		// A session without the id ends here when the user has a password: nothing says which one it was made with
+		passwordId := max(passwordIdOfSession(sessionObject), 0)
+		currentPasswordId, fetchErr := user_management.ModuleUserManagement.UserPasswordId(aepr.Context, &aepr.Log, userId)
+		if fetchErr != nil {
+			return refuseFailedSessionRefresh(aepr, userId, refreshCauseReloadFailed, "UserPasswordId", fetchErr)
+		}
+		if passwordId < currentPasswordId {
+			endStoredSession(aepr, userId, sessionKey)
+			aepr.WriteResponseAsErrorMessageNotLogged(http.StatusUnauthorized, "SESSION_EXPIRED", "NOT_ERROR:PASSWORD_CHANGED_AFTER_THE_SESSION_WAS_MADE")
+			return nil
+		}
 		if freshOrganization != nil {
 			organization = freshOrganization
 		}
@@ -2365,6 +2474,8 @@ func (s *DxmSelf) MiddlewareUserLoggedAndPrivilegeCheck(aepr *api.DXAPIEndPointR
 			return refuseFailedSessionRefresh(aepr, userId, refreshCauseReloadFailed, regenerateFailedStep(allowed), regenerateErr)
 		}
 		newSessionObject["privilege_version"] = currentPrivilegeVersion
+		newSessionObject[sessionPasswordId] = passwordId
+		setMustChangePassword(newSessionObject, freshUser)
 		if allowed {
 			isStored := false
 			ttl, storeErr := sessionTTL()
@@ -2394,22 +2505,16 @@ func (s *DxmSelf) MiddlewareUserLoggedAndPrivilegeCheck(aepr *api.DXAPIEndPointR
 	if sessionOrganization, ok := sessionObject["organization"].(utils.JSON); ok {
 		sessionOrgStatus, _ := utils.GetStringFromKV(sessionOrganization, "status")
 		if sessionOrgStatus == user_management.OrganizationStatusSuspended {
-			isReadOnly := false
-			for _, priv := range aepr.EndPoint.Privileges {
-				action := priv
-				if idx := strings.LastIndex(priv, "."); idx >= 0 {
-					action = priv[idx+1:]
-				}
-				if strings.HasSuffix(action, "LIST") || strings.HasSuffix(action, "READ") || strings.HasPrefix(action, "READ_BY_") || strings.HasSuffix(action, "DOWNLOAD") {
-					isReadOnly = true
-					break
-				}
-			}
-			if len(aepr.EndPoint.Privileges) > 0 && !isReadOnly {
+			if len(aepr.EndPoint.Privileges) > 0 && !slices.ContainsFunc(aepr.EndPoint.Privileges, isReadingPrivilege) {
 				aepr.WriteResponseAsErrorMessageNotLogged(http.StatusForbidden, "ORGANIZATION_SUSPENDED", "ORGANIZATION_IS_SUSPENDED_READ_ONLY")
 				return nil
 			}
 		}
+	}
+
+	if s.RefuseUntilPasswordChanged && len(aepr.EndPoint.Privileges) > 0 && mustChangePassword(sessionObject) {
+		aepr.WriteResponseAsErrorMessageNotLogged(http.StatusForbidden, "PASSWORD_CHANGE_REQUIRED", "NOT_ERROR:THE_USER_MUST_CHANGE_THE_PASSWORD_FIRST")
+		return nil
 	}
 
 	userEffectivePrivilegeIds, err := utils.GetVFromKV[utils.JSON](sessionObject, "user_effective_privilege_ids")
@@ -2594,60 +2699,7 @@ func (s *DxmSelf) SelfPasswordChange(aepr *api.DXAPIEndPointRequest) (err error)
 	userPasswordNew := string(lvPayloadNewPassword.Value)
 	userPasswordOld := string(lvPayloadOldPassword.Value)
 
-	if user_management.ModuleUserManagement.OnUserFormatPasswordValidation != nil {
-		err = user_management.ModuleUserManagement.OnUserFormatPasswordValidation(userPasswordNew)
-		if err != nil {
-			return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity,
-				"INVALID_PASSWORD_FORMAT",
-				"NOT_ERROR:INVALID_PASSWORD_FORMAT:DETAIL=%s", err.Error())
-		}
-	}
-
-	userId, err := utils.GetInt64FromKV(aepr.LocalData, "user_id")
-	if err != nil {
-		return err
-	}
-	var verificationResult bool
-
-	err = databases.Manager.GetOrCreate(user_management.ModuleUserManagement.DatabaseNameId).Tx(aepr.Context, &aepr.Log, sql.LevelReadCommitted, func(tx *databases.DXDatabaseTx) (err error) {
-		// Lock user row with FOR UPDATE — use tx, not aepr.Context
-		_, _, err = user_management.ModuleUserManagement.User.TxShouldSelectOne(tx, nil, utils.JSON{
-			"id": userId,
-		}, nil, nil, "FOR UPDATE")
-		if err != nil {
-			return err
-		}
-
-		// Verify old password using tx
-		verificationResult, err = withoutPasswordIsWrong(user_management.ModuleUserManagement.TxUserPasswordVerify(tx, userId, userPasswordOld))
-		if err != nil {
-			return err
-		}
-
-		if !verificationResult {
-			return aepr.WriteResponseAndNewErrorf(http.StatusUnauthorized, base.MsgInvalidCredential, base.LogMsgNotErrorInvalidCredential)
-		}
-
-		err = user_management.ModuleUserManagement.TxUserPasswordCreate(tx, userId, userPasswordNew)
-		if err != nil {
-			return err
-		}
-		aepr.Log.Infof("User password changed")
-
-		_, err = user_management.ModuleUserManagement.User.TxUpdateSimple(tx, utils.JSON{
-			"must_change_password": false,
-		}, utils.JSON{
-			"id": userId,
-		})
-		if err != nil {
-			return err
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	return nil
+	return changeOwnPassword(aepr, userPasswordNew, userPasswordOld)
 }
 
 func (s *DxmSelf) SelfPasswordChangeV2(aepr *api.DXAPIEndPointRequest) (err error) {
@@ -2660,23 +2712,31 @@ func (s *DxmSelf) SelfPasswordChangeV2(aepr *api.DXAPIEndPointRequest) (err erro
 		return err
 	}
 
-	if user_management.ModuleUserManagement.OnUserFormatPasswordValidation != nil {
-		err = user_management.ModuleUserManagement.OnUserFormatPasswordValidation(userPasswordNew)
-		if err != nil {
+	return changeOwnPassword(aepr, userPasswordNew, userPasswordOld)
+}
+
+const passwordChangeOperation = "changing the password of the signed-in user"
+
+// changeOwnPassword gives the signed-in user a new password and ends the other sessions of the user. The session of the
+// request goes on.
+func changeOwnPassword(aepr *api.DXAPIEndPointRequest, passwordNew string, passwordOld string) error {
+	um := &user_management.ModuleUserManagement
+	if um.OnUserFormatPasswordValidation != nil {
+		if err := um.OnUserFormatPasswordValidation(passwordNew); err != nil {
 			return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity,
 				"INVALID_PASSWORD_FORMAT",
 				"NOT_ERROR:INVALID_PASSWORD_FORMAT:DETAIL=%s", err.Error())
 		}
 	}
+
 	userId, err := utils.GetInt64FromKV(aepr.LocalData, "user_id")
 	if err != nil {
 		return err
 	}
-	var verificationResult bool
 
-	err = databases.Manager.GetOrCreate(user_management.ModuleUserManagement.DatabaseNameId).Tx(aepr.Context, &aepr.Log, sql.LevelReadCommitted, func(tx *databases.DXDatabaseTx) (err error) {
+	err = databases.Manager.GetOrCreate(um.DatabaseNameId).Tx(aepr.Context, &aepr.Log, sql.LevelReadCommitted, func(tx *databases.DXDatabaseTx) (err error) {
 		// Lock user row with FOR UPDATE — use tx, not aepr.Context
-		_, _, err = user_management.ModuleUserManagement.User.TxShouldSelectOne(tx, nil, utils.JSON{
+		_, _, err = um.User.TxShouldSelectOne(tx, nil, utils.JSON{
 			"id": userId,
 		}, nil, nil, "FOR UPDATE")
 		if err != nil {
@@ -2684,7 +2744,7 @@ func (s *DxmSelf) SelfPasswordChangeV2(aepr *api.DXAPIEndPointRequest) (err erro
 		}
 
 		// Verify old password using tx
-		verificationResult, err = withoutPasswordIsWrong(user_management.ModuleUserManagement.TxUserPasswordVerify(tx, userId, userPasswordOld))
+		verificationResult, err := withoutPasswordIsWrong(um.TxUserPasswordVerify(tx, userId, passwordOld))
 		if err != nil {
 			return err
 		}
@@ -2693,13 +2753,13 @@ func (s *DxmSelf) SelfPasswordChangeV2(aepr *api.DXAPIEndPointRequest) (err erro
 			return aepr.WriteResponseAndNewErrorf(http.StatusUnauthorized, base.MsgInvalidCredential, base.LogMsgNotErrorInvalidCredential)
 		}
 
-		err = user_management.ModuleUserManagement.TxUserPasswordCreate(tx, userId, userPasswordNew)
+		err = um.TxUserPasswordCreate(tx, userId, passwordNew)
 		if err != nil {
 			return err
 		}
 		aepr.Log.Infof("User password changed")
 
-		_, err = user_management.ModuleUserManagement.User.TxUpdateSimple(tx, utils.JSON{
+		_, err = um.User.TxUpdateSimple(tx, utils.JSON{
 			"must_change_password": false,
 		}, utils.JSON{
 			"id": userId,
@@ -2707,10 +2767,57 @@ func (s *DxmSelf) SelfPasswordChangeV2(aepr *api.DXAPIEndPointRequest) (err erro
 		if err != nil {
 			return err
 		}
+
+		passwordId, err := um.TxUserPasswordId(tx, userId)
+		if err != nil {
+			return err
+		}
+		if err = keepSessionOfRequest(aepr, passwordId); err == nil {
+			err = um.RaiseUserPrivilegeVersion(tx.Ctx, userId)
+		}
+		if err != nil {
+			return newSessionServerFault("ACCESS_CHANGE_NOT_SAVED", passwordChangeOperation,
+				"the server could not reach the live sessions, which would have gone on with the old password",
+				"nothing was changed; send the request again in a moment; "+nextWhenItKeepsFailing,
+				fmt.Sprintf("user %d: before the commit", userId), err)
+		}
 		return nil
 	})
 	if err != nil {
 		return err
+	}
+
+	// A session that was reloaded between the raise above and the commit saw the old password
+	if err = um.RaiseUserPrivilegeVersion(aepr.Context, userId); err != nil {
+		return newSessionServerFault("ACCESS_CHANGE_SAVED_SESSIONS_NOT_ENDED", passwordChangeOperation,
+			"the server could not reach the live sessions just after it saved the new password",
+			"the new password is saved, but another open session of the user may go on; change the password again in a moment, which ends it; "+nextWhenItKeepsFailing,
+			fmt.Sprintf("user %d: after the commit", userId), err)
+	}
+	return nil
+}
+
+// keepSessionOfRequest writes the id of the new password in the stored session of the request. It runs before the commit:
+// an id that is above the one in the database ends no session, also when the change is rolled back.
+func keepSessionOfRequest(aepr *api.DXAPIEndPointRequest, passwordId int64) error {
+	sessionKey, _ := aepr.LocalData["session_key"].(string)
+	if sessionKey == "" || user_management.ModuleUserManagement.SessionRedis == nil {
+		return nil
+	}
+	ttl, err := sessionTTL()
+	if err != nil {
+		return err
+	}
+	sessionObject, err := readStoredSession(aepr.Context, sessionKey, ttl)
+	if err != nil {
+		return errors.Wrap(err, sessionStoreStep("GetEx"))
+	}
+	if sessionObject == nil {
+		return nil // it ended meanwhile
+	}
+	sessionObject[sessionPasswordId] = passwordId
+	if _, err = replaceStoredSession(aepr.Context, sessionKey, sessionObject, ttl); err != nil {
+		return errors.Wrap(err, sessionStoreStep("SetXX"))
 	}
 	return nil
 }

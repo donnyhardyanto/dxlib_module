@@ -63,8 +63,9 @@ letters.
     )
 
 - `OnUserRoleMembershipAfterCreate` (`module/user_management/user_management_base.go`) fills it, in the transaction that
-  gives the role. It runs in `UserRoleMembershipCreate`, `UserCreate`, `UserCreateV2` and `UserCreateWithoutPassword`. It
-  does not run in `UserCreateBulk`, so a missing row must mean "no place".
+  gives the role. It runs in `UserRoleMembershipCreate`, `UserCreate`, `UserCreateV2`, `UserCreateWithoutPassword` and, for
+  each line of the file, `UserCreateBulk`. There it gets the request of the upload and not the columns of the line, so it
+  can only set one place for the whole file. A missing row must mean "no place".
 - **The service must check the place itself.** The module checks only that the user has the privilege. Take the memberships
   whose role has the privilege of the endpoint, and compare the places of these only. If not, a role for one place also
   works in the place of another role. The query `examplePlaceAllowed` of the example does this.
@@ -117,20 +118,24 @@ menu.
 | --- | --- | --- |
 | 1 | The header has a session key | 401 |
 | 2 | The session is in the store. Its lifetime starts again. | 401; 503 `SESSION_REFRESH_FAILED` when the store does not answer |
-| 3 | The rights did not change since the session was made. If they did, the user, the organization, the rights and the menu are read again. | 403 `USER_SUSPENDED` or `ORGANIZATION_DELETED`; 503 when they cannot be read |
+| 3 | The rights and the password did not change since the session was made. If the rights did, the user, the organization, the rights and the menu are read again. | 401 `SESSION_EXPIRED` after a new password; 403 `USER_SUSPENDED` or `ORGANIZATION_DELETED`; 503 when they cannot be read |
 | 4 | The organization is not suspended, or the endpoint only reads | 403 `ORGANIZATION_SUSPENDED` |
-| 5 | The system is not in maintenance, or the user has `GLOBAL.SET_MAINTENANCE_MODE` | 503 `SYSTEM_UNDER_MAINTENANCE` |
-| 6 | The user has one of the privileges of the endpoint. One is enough. | 403 |
-| 7 | The record is in the place of the user | The service checks this in its handler |
+| 5 | The user does not have to change the password, or the endpoint has no privilege. Only with `RefuseUntilPasswordChanged` (part 4). | 403 `PASSWORD_CHANGE_REQUIRED` |
+| 6 | The system is not in maintenance, or the user has `GLOBAL.SET_MAINTENANCE_MODE` | 503 `SYSTEM_UNDER_MAINTENANCE` |
+| 7 | The user has one of the privileges of the endpoint. One is enough. | 403 |
+| 8 | The record is in the place of the user | The service checks this in its handler |
 
 - **An endpoint with this check and without a privilege is open for each signed-in user. This is the design.** Use it for
   the own profile and the sign-out. A service that wants to refuse it checks its own list of endpoints at its start.
 - **An endpoint without this check is open for everyone**, also when it has privileges: they stop no request without the middleware. Give a
   sign-in endpoint no privilege: a user without it then gets 403 there.
-- **A suspended organization can only read.** Step 4 knows a privilege that reads by the last part of its name: it ends in
-  `LIST`, `READ` or `DOWNLOAD`, or starts with `READ_BY_`, in capitals only. **Limit of today:** `app-a.job.read` is in
-  small letters, so the users of a suspended organization get 403 there too. Write small letters; the check will change. An
-  endpoint without a privilege stays open for them, also when it writes.
+- **A suspended organization can only read.** Step 4 knows a privilege that reads by the last part of its name, after the
+  last dot. In small letters this part is `read`, `list` or `download`, or starts with `read_by_`: `app-a.job.read` reads,
+  and `app-a.message.mark_as_read` and `app-a.job.report_download` do not. In capitals it is enough that the part ends in
+  `LIST`, `READ` or `DOWNLOAD`, or starts with `READ_BY_`. One such privilege is enough for the endpoint. An endpoint
+  without a privilege stays open for them, also when it writes.
+- **A new password ends the other sessions of the user**, with 401 at their next request. After `SelfPasswordChange` and
+  `SelfPasswordChangeV2` the session that made the change goes on. `UserResetPassword` ends all of them.
 - **The organization of a record**: only the organization handlers compare it with the organization of the caller. The
   handlers for users, roles and privileges reach every row, so give their privileges to administrators only.
 
@@ -149,7 +154,7 @@ Code: `module/self/self.go`, `module/self/rate_limit_key.go`, and in `module/use
 | The address of the proxy | `system.rate_limit.trusted_proxies` | Behind a proxy all users share one limit. |
 | Rules for a new password | `OnUserFormatPasswordValidation` | Each password is accepted. |
 | The new password goes to the user | `OnUserResetPassword`; `OnUserAfterCreate` for `UserCreateBulk`, where its request is nil | Nobody knows the password that the module made. After `UserCreateWithoutPassword` there is none: `OnUserAfterCreate` then gets an empty text, and must not send it. |
-| The user changes a password that the module made | The client, or the service, looks at `must_change_password` | The user works on with it: the sign-in does not look at it. |
+| The user changes a password that the module made | `RefuseUntilPasswordChanged = true` in `DxmSelf`, and an endpoint without a privilege for the password change | The user works on with it, unless the client looks at `must_change_password`. With the setting and a privilege on the password change, the user cannot get out. |
 | The global store | `GlobalStoreRedis` of `DxmSelf` | Each sign-in and each request of a signed-in user stops with an error. |
 | The names of the maintenance mode | The four `...GlobalStoreSystem...` fields of `DxmSelf` | They are empty in `ModuleSelf`. The normal mode then reads as maintenance once a mode is set. |
 | No answer when the mode is not known | `RefuseWhenSystemModeUnknown = true` | Requests go on during maintenance when the global store does not answer. |
@@ -176,14 +181,13 @@ functions are in `module/user_management`: `user_management_base.go`, `user_mana
    `GLOBAL.SET_MAINTENANCE_MODE` in the list. A privilege that is not in the table is refused for everyone, also for a user
    with `EVERYTHING`.
 6. **Roles and the first superadmin.**
-   - Make a role without a privilege first. `UserCreateBulk` gives the role with the id 1 to a user whose line has no
-     `role_id`.
    - Make the role with `EVERYTHING`. `MenuSynchronize` gives no privilege to a role; `RolePrivilegeTxInsert` or SQL does.
    - Make the user with the `loginid` `superadmin`, a `fullname`, an organization and this role.
    - Set the vault of the app (`app.App.InitVault`), then call `AutoCreateUserSuperAdminPasswordIfNotExist`. It takes
      `SUPERADMIN_INITIAL_PASSWORD` from the vault. When the vault does not give one, it asks for a password on the terminal.
      A user with a password keeps it.
-7. **Endpoints.** Give each one the middleware and its privilege. The sign-in has `MiddlewareRequestRateLimitCheck`
+7. **Endpoints.** Give each one the middleware and its privilege. The change of the own password has the middleware and no
+   privilege (`RefuseUntilPasswordChanged`, part 4). The sign-in has `MiddlewareRequestRateLimitCheck`
    and the name of a rate limit group in place of these. The limit counts each request of an address, also a good sign-in,
    and then answers 429.
 8. **Start, sign in as superadmin, and make the users** (`UserCreateV2`, or `UserCreateWithoutPassword` for a user of
@@ -197,14 +201,12 @@ Code: `module/user_management/user_management_schema_postgresql.sql` (tables and
 
 1. **Look for a schema `user_management` that exists.** The text of `PostgreSQLSchema` leaves its tables as they are, so
    rename the old schema first. Keep it, with its rows, until step 8.
-2. **Make the new tables**, the root organization and the role without a privilege (steps 1 to 4 and the first point of
-   step 6 of part 5). Both get the id 1.
+2. **Make the new tables** and the root organization (steps 1 to 4 of part 5). It gets the id 1.
 3. **Copy the rows** in this order: organizations, users, roles, privileges, then the links. Keep the `uid` when other tables
    use it. When you keep the `id` too, set the counter of the `id` column past the highest one, because PostgreSQL does not
    do this for an `id` that a row brings.
    - The old organization with the id 1 needs another `id`, also in each row that names it, unless it is the root of all
      organizations: then it takes the place of the one of step 2. The members of the id 1 reach every organization.
-   - The old role with the id 1 needs another `id` too, or `UserCreateBulk` gives it to each user without a `role_id`.
 4. **Correct what the database refuses**: a double `uid`, `loginid`, `identity_number`, role `nameid` or name, privilege
    `nameid`, organization code or name, or link; a status other than the three; a link to a row that is not
    there; and an empty value in a column with `NOT NULL`, for example the `type` of an organization.
@@ -228,8 +230,10 @@ Code: `module/self/self.go`, `module/account_lockout`, and in `module/user_manag
 - It does not stop a service that has an endpoint without a privilege (part 3).
 - It does not run the SQL text, and it does not change the tables of an older service.
 - `module/self` locks no account after wrong passwords. `module/account_lockout` can; the service calls it.
-- `module/self` ends no other session of a user whose password changes, and its sessions have no last moment: each request
-  starts the lifetime again.
+- The sessions of `module/self` have no last moment: each request starts the lifetime again.
+- `module/self` does not know which password an `OnAuthenticateUser` of the service checked, so a sign-in at the same time
+  as a password change can get a session with the old password. A service that calls `TxUserPasswordCreate` for an existing
+  user calls `RaiseUserPrivilegeVersion` too, or the sessions with the old password go on.
 - It has no handler of its own that takes a privilege away from a role, gives a role to an organization, or adds an
   organization to a user. The functions of the tables can, for example `RolePrivilege.RequestHardDelete`, but they skip the
   checks of part 4 and tell no live session. A service that uses them, or writes the tables itself, calls

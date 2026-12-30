@@ -113,11 +113,9 @@ SELECT EXISTS (
     JOIN app_a.role_place a ON a.user_role_membership_id = m.id
     WHERE m.user_id = $1 AND NOT m.is_deleted AND p.privilege_nameid IN ($2, 'EVERYTHING') AND a.place = $3)`
 
-// exampleRoles is steps 4 and 6: the root organization, the roles and the first superadmin. The first role has no
-// privilege, because UserCreateBulk gives the role with the id 1 to a user whose line has no role_id.
+// exampleRoles is steps 4 and 6: the root organization, the roles and the first superadmin.
 var exampleRoles = []string{
 	`INSERT INTO user_management.organization (code, name, type) VALUES ('ROOT', 'Root', 'ROOT')`,
-	`INSERT INTO user_management.role (nameid, name) VALUES ('MEMBER', 'Member')`,
 	`INSERT INTO user_management.role (nameid, name) VALUES ('SUPERADMIN', 'Superadmin'), ('JOB_READER', 'Job reader'), ('JOB_MAKER', 'Job maker')`,
 	`INSERT INTO user_management.role_privilege (role_id, privilege_id)
 		SELECT r.id, p.id FROM (VALUES ('SUPERADMIN', 'EVERYTHING'), ('JOB_READER', 'app-a.job.read'), ('JOB_MAKER', 'app-a.job.create')) AS l (role, privilege)
@@ -174,6 +172,7 @@ func startExampleService(t *testing.T) (string, *databases.DXDatabase) {
 		ValueGlobalStoreSystemModeMaintenance: base.GlobalStoreSystemModeMaintenance,
 		ValueGlobalStoreSystemModeNormal:      base.GlobalStoreSystemModeNormal,
 		RefuseWhenSystemModeUnknown:           true,
+		RefuseUntilPasswordChanged:            true,
 	}
 	s.Init(d.NameId)
 
@@ -220,6 +219,9 @@ func startExampleService(t *testing.T) (string, *databases.DXDatabase) {
 		s.SelfLoginV2, nil, nil, []api.DXAPIEndPointExecuteFunc{s.MiddlewareRequestRateLimitCheck}, nil, 0, "sign-in")
 	post("/sign-out", nil, s.SelfLogout, signedIn)
 	post("/profile", nil, s.SelfProfile, signedIn) // no privilege: open for each signed-in user
+	// No privilege here either: a user who must change the password gets 403 on each endpoint that has one
+	post("/password/change", []api.DXAPIEndPointParameter{text("user_login_password_new", true), text("user_login_password_old", true)},
+		s.SelfPasswordChangeV2, signedIn)
 	post("/user/create", []api.DXAPIEndPointParameter{text("loginid", true), text("email", true), text("fullname", true), text("phonenumber", true),
 		text("password", true), number("organization_id"), number("role_id"), text("place", false)}, um.UserCreateV2, signedIn, "app-a.user.create")
 	post("/user/create-without-password", []api.DXAPIEndPointParameter{text("loginid", true), text("email", true), text("fullname", true), text("phonenumber", true),

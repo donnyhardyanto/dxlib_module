@@ -177,20 +177,29 @@ func (um *DxmUserManagement) userIsActive(dtx *databases.DXDatabaseTx, userId in
 	return user["status"] == UserStatusActive, nil
 }
 
-// isGrantRefusal says whether err is the refusal of refuseGiveRole.
-func isGrantRefusal(err error) bool {
-	var apiErr *api.DXAPIError
-	return errors.As(err, &apiErr) && apiErr.Code == ReasonPrivilegeNotHeldByCaller
-}
+// ReasonRoleIdMissing is the reason code of UserCreateBulk (422) for a line without a role_id.
+const ReasonRoleIdMissing = "ROLE_ID_MISSING"
 
-// bulkGrantRefusal is the refusal of one line of a bulk file: the same answer, which also names the line.
-func bulkGrantRefusal(err error, line int) error {
+const nextRoleId = "put the id of a role in the column role_id"
+
+// bulkLineRefusal is the refusal of one line of a bulk file that has a reason code of its own: the same answer, which
+// also names the line. It is nil for each other error.
+func bulkLineRefusal(err error, line int) error {
 	var apiErr *api.DXAPIError
 	if !errors.As(err, &apiErr) {
-		return err
+		return nil
+	}
+	var next string
+	switch apiErr.Code {
+	case ReasonPrivilegeNotHeldByCaller:
+		next = "ask a user who has these privileges to send them, or choose a role without them"
+	case ReasonRoleIdMissing:
+		next = nextRoleId + ", and send this line and the lines after it again"
+	default:
+		return nil
 	}
 	return api.NewAPIError(apiErr.StatusCode, apiErr.Code, fmt.Sprintf("%s, line %d of the file", apiErr.Operation, line), apiErr.Cause,
-		"the users of the lines before this one are created, this line and the lines after it are not; ask a user who has these privileges to send them, or choose a role without them")
+		"the users of the lines before this one are created, this line and the lines after it are not; "+next)
 }
 
 // roleMembership is a role that a user has.

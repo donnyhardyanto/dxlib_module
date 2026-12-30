@@ -106,8 +106,8 @@ func (um *DxmUserManagement) parseAndCreateUsersFromCSV(buf *bytes.Buffer, aepr 
 
 		// Create user
 		err = um.doUserCreate(aepr, userData)
-		if isGrantRefusal(err) {
-			return bulkGrantRefusal(err, lineNum)
+		if refusal := bulkLineRefusal(err, lineNum); refusal != nil {
+			return refusal
 		}
 		if err != nil {
 			return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity, "",
@@ -181,8 +181,8 @@ func (um *DxmUserManagement) parseAndCreateUsersFromXLSX(buf *bytes.Buffer, aepr
 			}
 
 			if err = um.doUserCreate(aepr, userData); err != nil {
-				if isGrantRefusal(err) {
-					return bulkGrantRefusal(err, rowIdx+2)
+				if refusal := bulkLineRefusal(err, rowIdx+2); refusal != nil {
+					return refusal
 				}
 				// Check for specific PostgreSQL errors
 				if strings.Contains(err.Error(), "invalid input syntax for type double precision") {
@@ -293,14 +293,14 @@ func (um *DxmUserManagement) doUserCreate(aepr *api.DXAPIEndPointRequest, userDa
 		return errors.Errorf("organization_id or organization_name is required")
 	}
 
-	// Get role ID (default to a basic role if not specified)
-	var roleId int64 = 1 // Default role ID, you might want to make this configurable
-	rId, isRoleIdSet, err := bulkUserColumnAsInt64(userData, "role_id")
+	// Get role ID. There is no default: a role that nobody asked for can have each privilege
+	roleId, isRoleIdSet, err := bulkUserColumnAsInt64(userData, "role_id")
 	if err != nil {
 		return err
 	}
-	if isRoleIdSet {
-		roleId = rId
+	if !isRoleIdSet {
+		return api.NewAPIError(http.StatusUnprocessableEntity, ReasonRoleIdMissing, "creating the user "+loginid+" from a file",
+			errors.New("the line has no role_id"), nextRoleId)
 	}
 
 	if reason, err := um.organizationOrRoleNotFound(aepr, organizationId, roleId); err != nil {
@@ -385,7 +385,7 @@ func (um *DxmUserManagement) doUserCreate(aepr *api.DXAPIEndPointRequest, userDa
 		}
 
 		// Create role membership
-		_, err = um.UserRoleMembership.TxInsertReturningId(tx, map[string]any{
+		userRoleMembershipId, err := um.UserRoleMembership.TxInsertReturningId(tx, map[string]any{
 			"user_id":         userId,
 			"organization_id": organizationId,
 			"role_id":         roleId,
@@ -409,6 +409,19 @@ func (um *DxmUserManagement) doUserCreate(aepr *api.DXAPIEndPointRequest, userDa
 				return err
 			}
 			err = um.OnUserAfterCreate(nil, tx, user, defaultPassword) // Pass nil for aepr since we don't have it in this context
+			if err != nil {
+				return err
+			}
+		}
+
+		if um.OnUserRoleMembershipAfterCreate != nil {
+			_, userRoleMembership, err := um.UserRoleMembership.TxSelectOne(tx, nil, utils.JSON{
+				"id": userRoleMembershipId,
+			}, nil, nil, nil)
+			if err != nil {
+				return err
+			}
+			err = um.OnUserRoleMembershipAfterCreate(aepr, tx, userRoleMembership, organizationId)
 			if err != nil {
 				return err
 			}
@@ -1412,6 +1425,9 @@ func (um *DxmUserManagement) UserUndelete(aepr *api.DXAPIEndPointRequest) (err e
 	return nil
 }
 
+// TxUserPasswordCreate stores a new password of the user. The live sessions of module/self that were made with an earlier
+// password end when RaiseUserPrivilegeVersion runs after it: the handlers of this module do that, and a service that
+// calls this function for an existing user does it too, before the commit and after it.
 func (um *DxmUserManagement) TxUserPasswordCreate(tx *databases.DXDatabaseTx, userId int64, password string) (err error) {
 	hashedPasswordAsHexString, err := um.passwordHashCreate(password)
 	if err != nil {
@@ -1425,6 +1441,33 @@ func (um *DxmUserManagement) TxUserPasswordCreate(tx *databases.DXDatabaseTx, us
 		return err
 	}
 	return nil
+}
+
+// UserPasswordId is the id of the row with the password of the user, or 0 for a user without one. A new password has a
+// higher id. A password whose hash is made again with another method keeps its id.
+func (um *DxmUserManagement) UserPasswordId(ctx context.Context, l *dxlibLog.DXLog, userId int64) (id int64, err error) {
+	if um.UserPassword == nil {
+		return 0, nil
+	}
+	if err = um.UserPassword.EnsureDatabase(); err != nil {
+		return 0, err
+	}
+	// In a transaction, because a select of this table without one asks for the key of the passwords. A service without
+	// passwords has no key, and the id needs none.
+	err = um.UserPassword.Database.Tx(ctx, l, sql.LevelReadCommitted, func(tx *databases.DXDatabaseTx) (err error) {
+		id, err = um.TxUserPasswordId(tx, userId)
+		return err
+	})
+	return id, err
+}
+
+// TxUserPasswordId is UserPasswordId in a transaction. After TxUserPasswordCreate it is the id of the new password.
+func (um *DxmUserManagement) TxUserPasswordId(tx *databases.DXDatabaseTx, userId int64) (int64, error) {
+	_, row, err := um.UserPassword.TxSelectOne(tx, []string{"id"}, utils.JSON{"user_id": userId}, nil, db.DXDatabaseTableFieldsOrderBy{"id": "DESC"}, nil)
+	if err != nil || row == nil {
+		return 0, err
+	}
+	return utils.GetInt64FromKV(row, "id")
 }
 
 func hashBlock(saltValue []byte, saltMethod byte, data []byte) ([]byte, error) {
@@ -1807,6 +1850,8 @@ func generateRandomString(n int) string {
 	return rand.RandomString(n)
 }
 
+// UserResetPassword gives a user a random password, which OnUserResetPassword sends to the user, and ends all sessions of
+// the user.
 func (um *DxmUserManagement) UserResetPassword(aepr *api.DXAPIEndPointRequest) (err error) {
 	_, userId, err := aepr.GetParameterValueAsInt64("user_id")
 	if err != nil {
@@ -1837,6 +1882,11 @@ func (um *DxmUserManagement) UserResetPassword(aepr *api.DXAPIEndPointRequest) (
 			return err
 		}
 
+		// Before the hook, which can send the password: a change that is not saved must not be sent
+		if err = um.RaiseUserPrivilegeVersion(tx.Ctx, userId); err != nil {
+			return accessRemovalRefused(err)
+		}
+
 		if um.OnUserResetPassword != nil {
 			err = um.OnUserResetPassword(aepr, tx, user, userPasswordNew)
 			if err != nil {
@@ -1846,6 +1896,13 @@ func (um *DxmUserManagement) UserResetPassword(aepr *api.DXAPIEndPointRequest) (
 
 		return nil
 	})
+	if err != nil {
+		return err
+	}
 
-	return err
+	// A session that was reloaded between the raise above and the commit saw the old password
+	if err = um.RaiseUserPrivilegeVersion(aepr.Context, userId); err != nil {
+		return accessRemovalNotEnded(err, reloadByReset)
+	}
+	return nil
 }

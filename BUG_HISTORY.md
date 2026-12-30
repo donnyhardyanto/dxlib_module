@@ -2,6 +2,54 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-083: a new password ended no session of the user
+
+- **Reported**: 2026-12-30, by a reading of module/self and module/user_management.
+- **Cause**: `SelfPasswordChange`, `SelfPasswordChangeV2` and `UserResetPassword` stored the new password and did nothing with the live
+  sessions, so a person with a stolen session key kept the access.
+- **Fixed**: 2026-12-30. A session holds the id of the password that it was made with, in `user_password_id`. The three handlers raise the
+  privilege version of the user before the commit and after it, and the reload of a session with a lower id than the one of now ends the
+  session, with 401. The session that made an own change gets the new id and goes on. A sign-in that checked the old password just before
+  the change gets no session. Tests: `TestANewPasswordEndsTheOtherSessionsOfTheUser`, `TestANewPasswordKeepsTheSessionThatMadeIt`,
+  `TestASessionWithoutAPasswordIdEndsWithANewPassword`, `TestSelfLoginTokenRefusesASessionOfAnEarlierPassword`,
+  `TestASignInWithTheOldPasswordDuringAChangeGetsNoSession`, `TestANewPasswordIsRefusedWhenTheSessionsCannotEnd`.
+- **Limit**: with `OnAuthenticateUser` the module does not know which password the service checked, so a sign-in during the change can get
+  a session. A session from before the upgrade has no id, and ends at the first change of the user's rights too.
+
+## BUG-082: a user from a file without a role_id got the role with the id 1
+
+- **Reported**: 2026-12-30, by a reading of module/user_management.
+- **Cause**: `doUserCreate`, which `UserCreateBulk` calls for each line, had the default role 1. Where the role of the superadmin was made
+  first, the user got each privilege. `CallerMustHoldGivenPrivileges` stopped it only for a caller without these privileges.
+- **Fixed**: 2026-12-30. The line is refused with 422 `ROLE_ID_MISSING` and its number, for CSV and XLSX. The users of the lines before it
+  stay. Test: `TestPostgresBulkUserWithoutARoleIdIsRefused`.
+
+## BUG-081: nothing made a user change a password that the module made
+
+- **Reported**: 2026-12-30, by a reading of module/self.
+- **Cause**: `UserResetPassword` and `UserCreateBulk` set `must_change_password`, and `module/self` did not look at it. Only the client could.
+- **Fixed**: 2026-12-30. `RefuseUntilPasswordChanged` of `DxmSelf` is new and off. With it, `MiddlewareUserLoggedAndPrivilegeCheck` answers 403
+  `PASSWORD_CHANGE_REQUIRED` on an endpoint with a privilege until the password is changed. Tests:
+  `TestAUserWhoMustChangeThePasswordCannotWorkBefore`, `TestTheRefusalUntilThePasswordChangeIsASetting`,
+  `TestTheMarkOfAPasswordChangeDoesNotComeFromOnAuthenticateUser`.
+
+## BUG-080: UserCreateBulk did not call the hook of a new role membership
+
+- **Reported**: 2026-12-30, by a reading of module/user_management.
+- **Cause**: `doUserCreate` gave the role and did not call `OnUserRoleMembershipAfterCreate`, as `UserCreate` and `UserCreateV2` do. A user from a
+  file had a role and no row in the table of the service.
+- **Fixed**: 2026-12-30. The hook runs for each line, in its transaction. Its error stops the upload there, and that user is not saved.
+  Test: `TestPostgresBulkUserRunsTheRoleMembershipHook`.
+- **Limit**: the hook does not get the columns of the line.
+
+## BUG-079: a suspended organization could not read with a privilege in small letters
+
+- **Reported**: 2026-12-30, by a reading of module/self.
+- **Cause**: `MiddlewareUserLoggedAndPrivilegeCheck` knew a privilege that only reads by `LIST`, `READ`, `DOWNLOAD` and `READ_BY_` in capitals, so
+  `app-a.job.read` was answered 403 `ORGANIZATION_SUSPENDED`.
+- **Fixed**: 2026-12-30. In small letters the whole last part must be `read`, `list` or `download`, or start with `read_by_`, so that
+  `app-a.message.mark_as_read` does not count. Capitals work as before. Test: `TestASuspendedOrganizationReadsWithEachFormOfAPrivilegeName`.
+
 ## BUG-078: two runs of tools/test-postgres.sh on one computer could not go at once
 
 - **Reported**: 2026-12-29. Two runs at the same time on a Linux machine: one stopped with exit 126, `Failed to bind port 15432

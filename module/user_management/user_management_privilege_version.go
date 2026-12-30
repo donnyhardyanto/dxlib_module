@@ -161,6 +161,7 @@ const (
 	reloadByEdit      = "edit the user"
 	reloadByDelete    = "restore the user and delete the user again"
 	reloadByRoleUsers = "edit each user who had the role"
+	reloadByReset     = "reset the password again"
 )
 
 const nextWhenAccessRemovalKeepsFailing = "if it keeps failing, send the error_log_ref to the service's operator, who can find the full error in the log"

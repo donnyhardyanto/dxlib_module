@@ -27,9 +27,12 @@ import (
 type countingStore struct{ *memoryStore }
 
 func (c countingStore) Incr(_ context.Context, key string) *goredis.IntCmd {
-	n, err := strconv.ParseInt(c.values[key], 10, 64)
-	if err != nil {
-		return goredis.NewIntResult(0, err)
+	var n int64 // a key that is not there counts as 0
+	if value, ok := c.values[key]; ok {
+		var err error
+		if n, err = strconv.ParseInt(value, 10, 64); err != nil {
+			return goredis.NewIntResult(0, err)
+		}
 	}
 	c.values[key] = strconv.FormatInt(n+1, 10)
 	return goredis.NewIntResult(n+1, nil)
