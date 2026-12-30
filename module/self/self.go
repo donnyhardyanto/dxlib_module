@@ -2717,8 +2717,8 @@ func (s *DxmSelf) SelfPasswordChangeV2(aepr *api.DXAPIEndPointRequest) (err erro
 
 const passwordChangeOperation = "changing the password of the signed-in user"
 
-// changeOwnPassword gives the signed-in user a new password and ends the other sessions of the user. The session of the
-// request goes on.
+// changeOwnPassword gives the signed-in user a new password and ends the other sessions of module/self of the user. The
+// session of the request goes on.
 func changeOwnPassword(aepr *api.DXAPIEndPointRequest, passwordNew string, passwordOld string) error {
 	um := &user_management.ModuleUserManagement
 	if um.OnUserFormatPasswordValidation != nil {

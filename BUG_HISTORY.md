@@ -2,7 +2,7 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
-## BUG-083: a new password ended no session of the user
+## BUG-083: a new password ended no session of module/self
 
 - **Reported**: 2026-12-30, by a reading of module/self and module/user_management.
 - **Cause**: `SelfPasswordChange`, `SelfPasswordChangeV2` and `UserResetPassword` stored the new password and did nothing with the live
@@ -14,7 +14,8 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
   `TestASessionWithoutAPasswordIdEndsWithANewPassword`, `TestSelfLoginTokenRefusesASessionOfAnEarlierPassword`,
   `TestASignInWithTheOldPasswordDuringAChangeGetsNoSession`, `TestANewPasswordIsRefusedWhenTheSessionsCannotEnd`.
 - **Limit**: with `OnAuthenticateUser` the module does not know which password the service checked, so a sign-in during the change can get
-  a session. A session from before the upgrade has no id, and ends at the first change of the user's rights too.
+  a session. A session from before the upgrade has no id: it ends at the first change of the user's rights too, and `SelfLoginToken` keeps it
+  when the password changes while that request runs. The sessions of `module/session` are not covered; `RevokeAll` of its store ends them.
 
 ## BUG-082: a user from a file without a role_id got the role with the id 1
 

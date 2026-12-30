@@ -1851,7 +1851,7 @@ func generateRandomString(n int) string {
 }
 
 // UserResetPassword gives a user a random password, which OnUserResetPassword sends to the user, and ends all sessions of
-// the user.
+// module/self of the user. A session of module/session goes on: RevokeAll of its Store ends it.
 func (um *DxmUserManagement) UserResetPassword(aepr *api.DXAPIEndPointRequest) (err error) {
 	_, userId, err := aepr.GetParameterValueAsInt64("user_id")
 	if err != nil {

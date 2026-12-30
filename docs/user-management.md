@@ -134,8 +134,10 @@ menu.
   and `app-a.message.mark_as_read` and `app-a.job.report_download` do not. In capitals it is enough that the part ends in
   `LIST`, `READ` or `DOWNLOAD`, or starts with `READ_BY_`. One such privilege is enough for the endpoint. An endpoint
   without a privilege stays open for them, also when it writes.
-- **A new password ends the other sessions of the user**, with 401 at their next request. After `SelfPasswordChange` and
-  `SelfPasswordChangeV2` the session that made the change goes on. `UserResetPassword` ends all of them.
+- **A new password ends the other sessions of `module/self` of the user**, with 401 at their next request. After
+  `SelfPasswordChange` and `SelfPasswordChangeV2` the session that made the change goes on. `UserResetPassword` ends all of
+  them. It ends no session of `module/session`: a service that has these too calls `RevokeAll` of its `session.Store` with
+  the `uid` of the user.
 - **The organization of a record**: only the organization handlers compare it with the organization of the caller. The
   handlers for users, roles and privileges reach every row, so give their privileges to administrators only.
 
