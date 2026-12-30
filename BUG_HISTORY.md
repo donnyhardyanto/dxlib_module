@@ -2,6 +2,14 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-078: two runs of tools/test-postgres.sh on one computer could not go at once
+
+- **Reported**: 2026-12-29. Two runs at the same time on a Linux machine: one stopped with exit 126, `Failed to bind port 15432
+  (Address already in use)`.
+- **Cause**: the script gave its PostgreSQL container the fixed port 15432 of the host, unless `POSTGRES_TEST_PORT` named another one.
+- **Fixed**: 2026-12-30. Podman takes a free port for each run, and the script reads it with `podman port`. `POSTGRES_TEST_PORT` still sets
+  a fixed port. Test: two runs of the script started at once in one job, on macOS and on Linux; one of the two failed before the fix.
+
 ## BUG-077: TestRedisConnectionBacksOffAndLeavesNothingRunning failed now and then, a failed Valkey attempt left a redial for 1 s
 
 - **Reported**: 2026-12-30. One run on a Linux machine: `goroutines grew from 4 to 6 over 12 failed attempts`. The next full run and 40
