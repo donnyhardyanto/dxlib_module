@@ -47,6 +47,7 @@ Every change a consumer can notice, newest version first. A change on `main` tha
 
 | Version | Before | Now | Who is affected | What to do |
 | --- | --- | --- | --- | --- |
+| Unreleased | The design of user management was in no one place. | [docs/user-management.md](docs/user-management.md) is new: the model, the ways to sign in, the check of a request, the rules to switch on, the steps for a new service and for one with its own user tables, and the menu. No code changes. | Nobody. | Read it before you start a service. |
 | Unreleased | `user_management` read the table `menu_item` for the menu of a session, and had no function that fills it. Each service wrote SQL for it. | `MenuSynchronize` writes the privileges and the menu that a service lists in its code. `MenuItemCreate`, `MenuItemEdit`, `MenuItemMove`, `MenuItemDelete` and `MenuItemList` are the handlers of a menu page. The text of `PostgreSQLSchema()` has a new unique index, `menu_item_nameid_key`: two menu items that are not deleted cannot have the same `nameid`. | Nobody, until a service uses the functions. The index: a service that runs the text again. | See "Menu". Before you run the text again, look for a double `nameid`; the text fails on one, and that section has the query. |
 | Unreleased | When the global store did not answer, `self` took the system as not in maintenance, and the log said nothing (BUG-057). | A warning `SYSTEM_MODE_UNKNOWN` is in the log, at most once a minute. `RefuseWhenSystemModeUnknown` of `DxmSelf` is new and off. When it is on, each request of a signed-in user, each sign-in and `SelfSystemModeIsMaintenance` answer 503 `SYSTEM_MODE_UNKNOWN` then, also for a user who can set the mode. | A service whose global store fails or was never connected sees the warning. The 503: nobody, until a service sets it. | See "Maintenance mode when the global store fails". |
 | Unreleased | An edit in `user_management` did not see a field of `new` in capitals, such as `PARENT_ID` or `STATUS`, so it went around the checks of scope, circle and status (BUG-061). | `OrganizationEdit`, `OrganizationEditByUidHandler` and `UserEdit` read the names that they check in any letter case, also with the table name in front. Two fields for one column are answered 400 `FIELD_SENT_TWICE`. | A service whose `new` is a passthrough object, with clients that send such names. | Send column names in small letters, each one time. |
@@ -137,6 +138,10 @@ dxlib's log writes to standard output and the dump script wants `{` alone on the
 line off standard output while printing: write the table to a file and print that file afterwards.
 
 ## Tables of user management (`module/user_management`)
+
+[docs/user-management.md](docs/user-management.md) is the standard for a service that takes its users, roles, privileges and
+menu from this module: the design, and the steps to start a service or to move one. This section and the next two have the
+details.
 
 The database schema `user_management` has the same tables, names and columns in every service. A service never adds,
 renames or removes a table or a column there; it makes its own tables in a schema of its own.

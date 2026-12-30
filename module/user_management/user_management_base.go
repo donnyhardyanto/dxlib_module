@@ -1,5 +1,5 @@
 // Package user_management holds the users, organizations, roles, privileges, menu and messages of a service, and the
-// handlers that change them.
+// handlers that change them. docs/user-management.md has the design and the steps for a service that uses them.
 //
 // Its tables are in the database schema user_management, which has the same tables, names and columns in every service.
 // DxmUserManagement.PostgreSQLSchema gives the SQL that makes them on PostgreSQL. A service adds no table and no column
