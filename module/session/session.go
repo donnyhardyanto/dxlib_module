@@ -80,7 +80,7 @@ func (s *Session) CheckCSRF(given string) bool {
 // LoginInfo describes a successful authentication that should become a session.
 type LoginInfo struct {
 	UserUUID string
-	// AuthMethod names how the user proved who they are ("password", "passkey"); lower case letters, digits, _ and -.
+	// AuthMethod names how the user proved who they are ("password", "passkey", "oidc"); lower case letters, digits, _ and -.
 	AuthMethod string
 	Profile    Profile
 	// ClientAddress and UserAgent go to the audit record. Their SHA-256 is kept in the session as well, so that

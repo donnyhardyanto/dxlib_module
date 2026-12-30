@@ -47,6 +47,7 @@ Every change a consumer can notice, newest version first. A change on `main` tha
 
 | Version | Before | Now | Who is affected | What to do |
 | --- | --- | --- | --- | --- |
+| Unreleased | The module signed a user in with a password or a passkey only. | `module/oidc_sign_in` is new: the sign-in with an OpenID Connect provider, for example Google. The module now needs `github.com/coreos/go-oidc/v3` (Apache-2.0) and, directly, `golang.org/x/oauth2` (BSD-3-Clause). | A service that wants this sign-in; the others see no change. | See "Sign in with OpenID Connect". |
 | Unreleased | The module took OpenTelemetry v1.47.0. Its trace and metric exporters could lose a batch for one malformed text, wait without end on a bad `Retry-After` of the collector, and write a malformed header setting to the log (GHSA-49pp-h3pg-v763, GHSA-fjhj-hvgg-j937, GHSA-g3pw-h497-xqr9). With `OTEL_EXPORTER_OTLP_INSECURE=true` they sent plain text to an `https://` endpoint. | OpenTelemetry is v1.48.0, which fixes these. The scheme of `OTEL_EXPORTER_OTLP_ENDPOINT` wins over `OTEL_EXPORTER_OTLP_INSECURE`: an `https://` endpoint always gets TLS. | A service that has OpenTelemetry on and sets an `https://` endpoint together with `OTEL_EXPORTER_OTLP_INSECURE=true`. | Write `http://` in the endpoint when the collector takes plain text. |
 | Unreleased | `user_management` let a caller give any role and add any privilege to a role, also a right that the caller does not have. | `CallerMustHoldGivenPrivileges` of `DxmUserManagement` is new and off. When it is on, `UserRoleMembershipCreate`, `UserCreate`, `UserCreateV2`, `UserCreateBulk` and `RolePrivilegeCreate` answer 403 `PRIVILEGE_NOT_HELD_BY_CALLER` to a caller who does not have each privilege that is given. | Nobody, until a service sets it. | See "Rules for giving and taking roles". |
 | Unreleased | `user_management` let the last active user of an important role lose it, so that nobody could manage the service any more. | `ProtectedRoleNameIds` of `DxmUserManagement` is new and empty. A change that takes a role in it away from its last active user is answered 409 `LAST_PROTECTED_ROLE_HOLDER`, and a change of its nameid 409 `PROTECTED_ROLE_NAMEID`. | Nobody, until a service sets it. | See "Rules for giving and taking roles". |
@@ -177,7 +178,7 @@ Five of the tables are not used by `Init`:
 
 - `user_identity_provider`: a service outside this one that signs users in: its `issuer_address`, and the names of the
   claims that hold the user and the organization. Never put a secret in it.
-- `user_identity`: which user a person at a provider is.
+- `user_identity`: which user a person at a provider is. `module/oidc_sign_in` reads both tables and adds the first link.
 - `user_photo`: the table of `module/user_photo`; pass `"user_management.user_photo"` to its `NewDBStore`. `user_uuid` is
   the `uid` of the user, but without a foreign key, because the types differ.
 - `user_photo_file`: the photos, for a service that keeps them in the database. No store uses it yet.
@@ -185,9 +186,9 @@ Five of the tables are not used by `Init`:
   `session.SessionID` gives it. Never store the token.
 
 **A sign-in must never use a deleted row of `user_identity_provider` or `user_identity`**: read both with
-`is_deleted = false`, or a link that was removed still signs the person in. Nothing in this module writes these two
-tables, `user_photo_file` or `user_session_detail` yet, and nothing removes session rows past `expires_at`; the service
-does.
+`is_deleted = false`, or a link that was removed still signs the person in. `module/oidc_sign_in` does. Nothing in this
+module writes `user_identity_provider`, `user_photo_file` or `user_session_detail` yet, and nothing removes session rows
+past `expires_at`; the service does.
 
 ## Rules for giving and taking roles (`module/user_management`)
 
@@ -538,6 +539,84 @@ schema, that table and a role with only those grants for each test:
 
 `tools/test-valkey.sh` runs the passkey tests that need Valkey. Without `DXLIB_MODULE_TEST_POSTGRES` or
 `DXLIB_MODULE_TEST_VALKEY` set, `go test ./...` skips them.
+
+## Sign in with OpenID Connect (`module/oidc_sign_in`)
+
+Sign-in with an OpenID Connect provider, for example Google, on `github.com/coreos/go-oidc/v3` (Apache-2.0) and
+`golang.org/x/oauth2` (BSD-3-Clause). One `SignIn` serves one provider:
+
+    store, err := oidc_sign_in.NewDBStore(database)
+    google, err := oidc_sign_in.New(oidc_sign_in.Config{
+        Provider:             "GOOGLE",             // nameid in user_identity_provider
+        ClientID:             clientID,
+        ClientSecret:         readSecret,           // func(ctx) (string, error), called for each sign-in
+        RedirectURL:          "https://app.example.test/sign-in/callback",
+        KeyPrefix:            "myapp:oidc:",
+        RequiredOrganization: "example.test",       // optional; for Google the hosted domain (hd)
+    }, valkeyConnection, store, sessions, accounts, auditSink)
+
+    INSERT INTO user_management.user_identity_provider
+        (nameid, name, issuer_address, user_claim_name, organization_claim_name)
+    VALUES ('GOOGLE', 'Google', 'https://accounts.google.com', 'sub', 'hd');
+
+- **Start**: `BeginSignIn(ctx, returnPath)` gives an address and a cookie. Set the cookie and redirect to the address.
+  `returnPath` is a path of the own site; anything else is `ErrReturnPath` (answer 400).
+- **Finish**: the endpoint at `RedirectURL` calls `FinishSignIn(ctx, request, Client)`. On success, set the session
+  cookie and call `WriteContinue(w, result.ReturnPath)`. On any error, call `WriteRefused(w)`.
+- **`WriteContinue` is a page, not a redirect**: a browser does not send a `SameSite=Strict` session cookie along a
+  redirect that began at the provider.
+- **`WriteRefused` takes no reason**: the browser gets the same answer for an unknown user, a user who is not active and a
+  user with another identity. The error (it wraps `ErrRefused`), the log and the audit record hold the real reason. None
+  of them holds the client secret, the code or a token.
+- **Rate-limit the endpoint of `BeginSignIn`** for each client address: anyone may call it, and each call keeps a record in
+  Valkey for `StateTTL`.
+- **State**: the state, the nonce and the PKCE verifier (S256) are 256 random bits each. They live in Valkey under
+  `<KeyPrefix>s:<hex SHA-256 of the state>` for `StateTTL` (default and longest 10 minutes). The record is taken (read and
+  deleted in one step) before any check, so a state works once, also when a later check fails. The cookie
+  `__Host-oidc_sign_in` binds it to the browser. One browser runs one sign-in at a time.
+- **ID token**: signature with RS256 or ES256 by the keys of the provider, issuer, audience, `azp`, expiry and nonce. With
+  `RequiredOrganization`, the organization claim of the token must match; a value in the request does not count.
+- **The user** is found by the provider and the claim `user_claim_name`. Use `sub`. A claim that can change, such as
+  `email`, is refused. Then `Accounts.LoginProfile` gives the profile, or an error that refuses the sign-in. The session
+  has the auth method `oidc`.
+
+**The first link by email.** The email address is used only when neither the user nor the identity has a link at this
+provider. All of these must be true:
+
+- The provider says that the address is verified. Google does so only for an address of gmail.com or a token with `hd`;
+  another address makes no link.
+- Exactly one user who is not deleted has the address, compared without the case of A to Z, and this user is active.
+- The user has no password: no live row in `user_password`, and `Accounts.HasPassword` says no.
+  `UserCreate`, `UserCreateV2` and `UserCreateBulk` of `module/user_management` always store a password, so their users do
+  not link by email. A user who has only a passkey has no password and does.
+  `Config.LinkUsersWithPassword` lifts this rule. Then whoever controls the mailbox gets into the account without its
+  password.
+- No link of the user or of the identity was removed before. A removed link does not come back by email.
+
+In the other cases an administrator adds the link: a row in `user_identity` with the user, the provider and the value of
+the claim (`provider_user_id`). No handler of this module writes that row; the service does. The audit record `credential_registered` is written before a link is stored. The address in
+`user.email` decides who gets the account, so let only an administrator write it, or verify a change of it: an endpoint of
+`self` `SelfProfileEdit` with the parameter `email` lets each user write their own.
+
+The Valkey user of the states needs, under its own prefix:
+
+    ACL SETUSER <user> on ><password> resetkeys ~<KeyPrefix>* resetchannels -@all +ping +select +eval +evalsha
+      +script|load +set +get +del
+
+`DBStore` makes one link at a time in each process, and `Accounts.HasPassword` and the audit sink run inside its
+transaction. When they use the same connection pool, the pool needs two connections or more. `Config.OperationTimeout`
+(default 5 seconds) bounds the link.
+
+`DBStore` uses the tables of "Tables of user management". Its role needs:
+
+    GRANT USAGE ON SCHEMA user_management TO <service role>;
+    GRANT SELECT ON user_management.user_identity_provider TO <service role>;
+    GRANT SELECT (id, uid, email, status, is_deleted) ON user_management.user TO <service role>;
+    GRANT SELECT (user_id, is_deleted) ON user_management.user_password TO <service role>;
+    GRANT SELECT, INSERT ON user_management.user_identity TO <service role>;
+
+`MemoryStore` is for tests. Most tests run against a provider that they start themselves, without a container.
+`tools/test-postgres.sh` and `tools/test-valkey.sh` run the ones that need PostgreSQL and Valkey.
 
 ## Passwords (`module/password`)
 

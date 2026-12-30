@@ -5,6 +5,7 @@ go 1.27.3
 require (
 	firebase.google.com/go/v4 v4.23.0
 	github.com/HugoSmits86/nativewebp v1.3.0
+	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/donnyhardyanto/dxlib v1.141.0
 	github.com/fxamacker/cbor/v2 v2.10.0
 	github.com/go-redis/redis/v8 v8.11.5
@@ -18,6 +19,7 @@ require (
 	go.opentelemetry.io/otel/trace v1.48.0
 	golang.org/x/crypto v0.60.0
 	golang.org/x/image v0.48.0
+	golang.org/x/oauth2 v0.38.0
 	golang.org/x/text v0.44.0
 	google.golang.org/api v0.315.0
 )
@@ -114,7 +116,6 @@ require (
 	go.opentelemetry.io/proto/slim/otlp v1.11.1 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/net v0.64.0 // indirect
-	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
