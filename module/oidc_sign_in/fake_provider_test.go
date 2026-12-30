@@ -38,6 +38,11 @@ const (
 	testClientID = "client-1"
 	testSecret   = "s3cret/+value of the client"
 	testRedirect = "https://app.example.test/sign-in/callback"
+
+	// The issuer of a Microsoft tenant: with it the fake provider and the rig follow Microsoft's rules.
+	msTenant = "11111111-2222-4333-8444-55555555aaaa"
+	msIssuer = "https://login.microsoftonline.com/" + msTenant + "/v2.0"
+	msOID    = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 )
 
 var (
@@ -78,7 +83,7 @@ func signToken(alg, kid string, key any, claims map[string]any) string {
 	return text + "." + b64(sig)
 }
 
-type grant struct{ nonce, challenge, redirect string }
+type grant struct{ nonce, challenge, redirect, scope string }
 
 type fakeProvider struct {
 	t      *testing.T
@@ -103,7 +108,8 @@ type fakeProvider struct {
 func newFakeProvider(t *testing.T, issuer string) *fakeProvider {
 	f := &fakeProvider{t: t, issuer: issuer, grants: map[string]grant{}}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+	path := must(url.Parse(issuer)).Path
+	mux.HandleFunc("GET "+path+"/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
 		m := map[string]any{"issuer": issuer, "authorization_endpoint": issuer + "/authorize", "token_endpoint": issuer + "/token",
 			"jwks_uri": issuer + "/keys", "id_token_signing_alg_values_supported": []string{"RS256", "ES256", "HS256", "none"}}
 		if f.metadata != nil {
@@ -111,7 +117,7 @@ func newFakeProvider(t *testing.T, issuer string) *fakeProvider {
 		}
 		_ = json.NewEncoder(w).Encode(m)
 	})
-	mux.HandleFunc("GET /keys", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET "+path+"/keys", func(w http.ResponseWriter, _ *http.Request) {
 		pub, err := ecKey.PublicKey.Bytes()
 		if err != nil {
 			t.Error(err)
@@ -122,7 +128,7 @@ func newFakeProvider(t *testing.T, issuer string) *fakeProvider {
 			{"kty": "EC", "use": "sig", "kid": "ec", "alg": "ES256", "crv": "P-256", "x": b64(pub[1:33]), "y": b64(pub[33:])},
 		}})
 	})
-	mux.HandleFunc("POST /token", f.token)
+	mux.HandleFunc("POST "+path+"/token", f.token)
 	f.server = httptest.NewTLSServer(mux)
 	t.Cleanup(f.server.Close)
 	return f
@@ -170,6 +176,13 @@ func (f *fakeProvider) token(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	claims := map[string]any{"iss": f.issuer, "aud": testClientID, "sub": "subject-1", "iat": now.Unix(), "exp": now.Add(time.Hour).Unix(),
 		"nonce": g.nonce, "email": "Alice@Example.test", "email_verified": true}
+	if f.issuer == msIssuer {
+		delete(claims, "email_verified")
+		maps.Copy(claims, map[string]any{"sub": "pairwise-1", "tid": msTenant, "ver": "2.0"})
+		if strings.Contains(g.scope, "profile") {
+			maps.Copy(claims, map[string]any{"oid": msOID, "preferred_username": "alice.login@example.test"})
+		}
+	}
 	if f.claims != nil {
 		f.claims(claims)
 	}
@@ -191,8 +204,12 @@ func (f *fakeProvider) authorize(address string) url.Values {
 		f.t.Fatal(err)
 	}
 	q := u.Query()
+	scope := "openid email"
+	if f.issuer == msIssuer {
+		scope = "openid email profile"
+	}
 	if got := u.Scheme + "://" + u.Host + u.Path; got != f.issuer+"/authorize" || q.Get("response_type") != "code" || q.Get("client_id") != testClientID ||
-		q.Get("code_challenge_method") != "S256" || q.Get("redirect_uri") != testRedirect || q.Get("scope") != "openid email" {
+		q.Get("code_challenge_method") != "S256" || q.Get("redirect_uri") != testRedirect || q.Get("scope") != scope {
 		f.t.Fatalf("the address at the provider is wrong: %s", address)
 	}
 	if strings.Contains(address, url.QueryEscape(testSecret)) {
@@ -201,14 +218,14 @@ func (f *fakeProvider) authorize(address string) url.Values {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	code := "code/" + uuid.NewString()
-	f.grants[code] = grant{nonce: q.Get("nonce"), challenge: q.Get("code_challenge"), redirect: q.Get("redirect_uri")}
+	f.grants[code] = grant{nonce: q.Get("nonce"), challenge: q.Get("code_challenge"), redirect: q.Get("redirect_uri"), scope: q.Get("scope")}
 	f.seen = append(f.seen, code, q.Get("state"), q.Get("nonce"))
 	return url.Values{"code": {code}, "state": {q.Get("state")}}
 }
 
 // RoundTrip sends each request for the issuer to the server of the test.
 func (f *fakeProvider) RoundTrip(r *http.Request) (*http.Response, error) {
-	if r.URL.Scheme+"://"+r.URL.Host != f.issuer {
+	if r.URL.Scheme != "https" || r.URL.Host != must(url.Parse(f.issuer)).Host {
 		return nil, fmt.Errorf("the test has no host %s", r.URL.Host)
 	}
 	c := r.Clone(r.Context())
@@ -307,12 +324,18 @@ type rig struct {
 	signIn   *SignIn
 	log      *lockedBuffer
 	alice    string
-	clock    time.Duration
+	// subject is the user in the tokens of the provider.
+	subject string
+	clock   time.Duration
 }
 
 func testConfig(f *fakeProvider) Config {
-	return Config{Provider: "TEST", ClientID: testClientID, ClientSecret: func(context.Context) (string, error) { return testSecret, nil },
+	c := Config{Provider: "TEST", ClientID: testClientID, ClientSecret: func(context.Context) (string, error) { return testSecret, nil },
 		RedirectURL: testRedirect, KeyPrefix: "test:oidc:", Transport: f}
+	if f.issuer == msIssuer {
+		c.Microsoft = &Microsoft{Tenant: msTenant}
+	}
+	return c
 }
 
 // noConnection stands for Valkey where a test keeps the states in memory.
@@ -325,9 +348,13 @@ func (noConnection) Eval(context.Context, string, string, []string, ...interface
 func newRig(t *testing.T, issuer string, change func(*Config)) *rig {
 	t.Helper()
 	r := &rig{t: t, provider: newFakeProvider(t, issuer), accounts: &fakeAccounts{hasPassword: map[string]bool{}}, sessions: &fakeSessions{},
-		audit: &auth_audit.Memory{}, log: &lockedBuffer{}, alice: uuid.NewString()}
+		audit: &auth_audit.Memory{}, log: &lockedBuffer{}, alice: uuid.NewString(), subject: "subject-1"}
 	r.store = &MemoryStore{Providers: []Provider{{ID: 7, NameID: "TEST", Issuer: issuer, UserClaim: "sub", OrganizationClaim: "hd"}},
 		Users: []MemoryUser{{UUID: r.alice, Email: "alice@example.test", Active: true}}}
+	if issuer == msIssuer {
+		r.subject = msOID
+		r.store.Providers[0].UserClaim, r.store.Providers[0].OrganizationClaim = "oid", "tid"
+	}
 	cfg := testConfig(r.provider)
 	if change != nil {
 		change(&cfg)

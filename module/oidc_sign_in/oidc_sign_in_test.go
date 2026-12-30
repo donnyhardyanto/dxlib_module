@@ -16,167 +16,187 @@ import (
 	"github.com/donnyhardyanto/dxlib_module/v2/module/auth_audit"
 )
 
+// forBothProviders runs a test for a provider that follows the standard, as Google does, and for Microsoft.
+func forBothProviders(t *testing.T, test func(t *testing.T, issuer string)) {
+	for name, issuer := range map[string]string{"standard": testIssuer, "Microsoft": msIssuer} {
+		t.Run(name, func(t *testing.T) { test(t, issuer) })
+	}
+}
+
 func TestFirstSignInLinksAndTheNextOneDoesNotNeedTheEmail(t *testing.T) {
-	r := newRig(t, testIssuer, nil)
-	res, err := r.signInAll()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Token != "session-token" || res.Session.UserUUID != r.alice || res.Session.AuthMethod != "oidc" || res.ReturnPath != "/home" {
-		t.Fatalf("result %+v", res)
-	}
-	if l := r.sessions.made[0]; l.ClientAddress != "192.0.2.7" || l.UserAgent != "test" || l.AuditDetail["provider_user_id"] != "subject-1" {
-		t.Fatalf("login info %+v", l)
-	}
-	if len(r.store.Identities) != 1 || r.store.Identities[0].UserUUID != r.alice || r.store.Identities[0].Subject != "subject-1" {
-		t.Fatalf("identities %+v", r.store.Identities)
-	}
-	if ev := r.audit.OfKind(auth_audit.CredentialRegistered); len(ev) != 1 || ev[0].UserUUID != r.alice || ev[0].Detail["provider"] != "TEST" {
-		t.Fatalf("link audit %+v", ev)
-	}
-	// Another address, not verified, and a user who has a password now: the link alone decides.
-	r.accounts.hasPassword[r.alice] = true
-	r.provider.claims = func(c map[string]any) { c["email"], c["email_verified"] = "other@example.test", false }
-	if res, err = r.signInAll(); err != nil || res.Session.UserUUID != r.alice {
-		t.Fatalf("the second sign-in: %v", err)
-	}
-	if len(r.store.Identities) != 1 {
-		t.Fatalf("identities %+v", r.store.Identities)
-	}
+	forBothProviders(t, func(t *testing.T, issuer string) {
+		r := newRig(t, issuer, nil)
+		res, err := r.signInAll()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Token != "session-token" || res.Session.UserUUID != r.alice || res.Session.AuthMethod != "oidc" || res.ReturnPath != "/home" {
+			t.Fatalf("result %+v", res)
+		}
+		if l := r.sessions.made[0]; l.ClientAddress != "192.0.2.7" || l.UserAgent != "test" || l.AuditDetail["provider_user_id"] != r.subject {
+			t.Fatalf("login info %+v", l)
+		}
+		if len(r.store.Identities) != 1 || r.store.Identities[0].UserUUID != r.alice || r.store.Identities[0].Subject != r.subject {
+			t.Fatalf("identities %+v", r.store.Identities)
+		}
+		if ev := r.audit.OfKind(auth_audit.CredentialRegistered); len(ev) != 1 || ev[0].UserUUID != r.alice || ev[0].Detail["provider"] != "TEST" {
+			t.Fatalf("link audit %+v", ev)
+		}
+		// Another address, not verified, and a user who has a password now: the link alone decides.
+		r.accounts.hasPassword[r.alice] = true
+		r.provider.claims = func(c map[string]any) { c["email"], c["email_verified"] = "other@example.test", false }
+		if res, err = r.signInAll(); err != nil || res.Session.UserUUID != r.alice {
+			t.Fatalf("the second sign-in: %v", err)
+		}
+		if len(r.store.Identities) != 1 {
+			t.Fatalf("identities %+v", r.store.Identities)
+		}
+	})
 }
 
 func TestSignInWithES256AndWithTheSecretInTheForm(t *testing.T) {
-	r := newRig(t, testIssuer, nil)
-	r.provider.sign = func(c map[string]any) string { return signToken("ES256", "ec", ecKey, c) }
-	r.provider.metadata = set("token_endpoint_auth_methods_supported", []string{"client_secret_post"})
-	if _, err := r.signInAll(); err != nil {
-		t.Fatal(err)
-	}
-	if r.provider.codesUsed != 1 {
-		t.Fatalf("the code was sent %d times", r.provider.codesUsed)
-	}
+	forBothProviders(t, func(t *testing.T, issuer string) {
+		r := newRig(t, issuer, nil)
+		r.provider.sign = func(c map[string]any) string { return signToken("ES256", "ec", ecKey, c) }
+		r.provider.metadata = set("token_endpoint_auth_methods_supported", []string{"client_secret_post"})
+		if _, err := r.signInAll(); err != nil {
+			t.Fatal(err)
+		}
+		if r.provider.codesUsed != 1 {
+			t.Fatalf("the code was sent %d times", r.provider.codesUsed)
+		}
+	})
 }
 
 func TestTokensThatAreRefused(t *testing.T) {
-	past := time.Now().Add(-time.Minute).Unix()
-	rs := func(key any) func(map[string]any) string {
-		return func(c map[string]any) string { return signToken("RS256", "rsa", key, c) }
-	}
-	for name, x := range map[string]struct {
-		claims func(map[string]any)
-		sign   func(map[string]any) string
-		reason string
-	}{
-		"wrong nonce":           {claims: set("nonce", "another"), reason: "another nonce"},
-		"no nonce":              {claims: drop("nonce"), reason: "another nonce"},
-		"wrong audience":        {claims: set("aud", "client-2"), reason: "expected audience"},
-		"another party":         {claims: set("azp", "client-2"), reason: "(azp)"},
-		"two audiences, no azp": {claims: set("aud", []string{testClientID, "client-2"}), reason: "(azp)"},
-		"wrong issuer":          {claims: set("iss", "https://other.example.test"), reason: "issued by a different provider"},
-		"expired":               {claims: set("exp", past), reason: "token is expired"},
-		"no expiry":             {claims: drop("exp"), reason: "token is expired"},
-		"another key":           {sign: rs(otherKey), reason: "failed to verify signature"},
-		"alg none":              {sign: func(c map[string]any) string { return signToken("none", "", nil, c) }, reason: "did not verify"},
-		"alg HS256":             {sign: func(c map[string]any) string { return signToken("HS256", "rsa", []byte(testSecret), c) }, reason: "did not verify"},
-		"not a token":           {sign: func(map[string]any) string { return "not-a-header.not-a-payload.not-a-signature" }, reason: "malformed jwt"},
-		"no subject":            {claims: drop("sub"), reason: `no usable claim "sub"`},
-		"email not verified":    {claims: set("email_verified", false), reason: "did not verify the email"},
-		"email_verified absent": {claims: drop("email_verified"), reason: "did not verify the email"},
-		"no email":              {claims: drop("email"), reason: "no usable email"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			r := newRig(t, testIssuer, nil)
-			r.provider.claims, r.provider.sign = x.claims, x.sign
-			_, err := r.signInAll()
-			r.mustRefuse(err, x.reason)
-			if !errors.Is(err, ErrRefused) || len(r.store.Identities) != 0 {
-				t.Fatalf("%v, identities %+v", err, r.store.Identities)
+	forBothProviders(t, func(t *testing.T, issuer string) {
+		past := time.Now().Add(-time.Minute).Unix()
+		rs := func(key any) func(map[string]any) string {
+			return func(c map[string]any) string { return signToken("RS256", "rsa", key, c) }
+		}
+		for name, x := range map[string]struct {
+			claims func(map[string]any)
+			sign   func(map[string]any) string
+			reason string
+			// standardOnly: TestMicrosoftTokens has Microsoft's own rule for this claim.
+			standardOnly bool
+		}{
+			"wrong nonce":           {claims: set("nonce", "another"), reason: "another nonce"},
+			"no nonce":              {claims: drop("nonce"), reason: "another nonce"},
+			"wrong audience":        {claims: set("aud", "client-2"), reason: "expected audience"},
+			"another party":         {claims: set("azp", "client-2"), reason: "(azp)"},
+			"two audiences, no azp": {claims: set("aud", []string{testClientID, "client-2"}), reason: "(azp)"},
+			"wrong issuer":          {claims: set("iss", "https://other.example.test"), reason: "issued by a different provider"},
+			"expired":               {claims: set("exp", past), reason: "token is expired"},
+			"no expiry":             {claims: drop("exp"), reason: "token is expired"},
+			"another key":           {sign: rs(otherKey), reason: "failed to verify signature"},
+			"alg none":              {sign: func(c map[string]any) string { return signToken("none", "", nil, c) }, reason: "did not verify"},
+			"alg HS256":             {sign: func(c map[string]any) string { return signToken("HS256", "rsa", []byte(testSecret), c) }, reason: "did not verify"},
+			"not a token":           {sign: func(map[string]any) string { return "not-a-header.not-a-payload.not-a-signature" }, reason: "malformed jwt"},
+			"email not verified":    {claims: set("email_verified", false), reason: "did not verify the email"},
+			"no subject":            {claims: drop("sub"), reason: `no usable claim "sub"`, standardOnly: true},
+			"email_verified absent": {claims: drop("email_verified"), reason: "did not verify the email", standardOnly: true},
+			"no email":              {claims: drop("email"), reason: "no usable email", standardOnly: true},
+		} {
+			if x.standardOnly && issuer != testIssuer {
+				continue
 			}
-		})
-	}
+			t.Run(name, func(t *testing.T) {
+				r := newRig(t, issuer, nil)
+				r.provider.claims, r.provider.sign = x.claims, x.sign
+				_, err := r.signInAll()
+				r.mustRefuse(err, x.reason)
+				if !errors.Is(err, ErrRefused) || len(r.store.Identities) != 0 {
+					t.Fatalf("%v, identities %+v", err, r.store.Identities)
+				}
+			})
+		}
+	})
 }
 
 func TestStatesThatAreRefused(t *testing.T) {
-	t.Run("wrong state", func(t *testing.T) {
-		r := newRig(t, testIssuer, nil)
-		st := r.begin("")
-		q := r.provider.authorize(st.URL)
-		q.Set("state", must(newRandom()))
-		_, err := r.finish(callback(q, st.Cookie))
-		r.mustRefuse(err, "unknown, already used or expired")
-	})
-	t.Run("malformed, missing and double state", func(t *testing.T) {
-		r := newRig(t, testIssuer, nil)
-		st := r.begin("")
-		for reason, states := range map[string][]string{"malformed": {"x"}, "no single state": nil, "has no single state": {must(newRandom()), must(newRandom())}} {
+	forBothProviders(t, func(t *testing.T, issuer string) {
+		t.Run("wrong state", func(t *testing.T) {
+			r := newRig(t, issuer, nil)
+			st := r.begin("")
 			q := r.provider.authorize(st.URL)
-			q["state"] = states
+			q.Set("state", must(newRandom()))
 			_, err := r.finish(callback(q, st.Cookie))
-			r.mustRefuse(err, reason)
-		}
-	})
-	t.Run("used two times", func(t *testing.T) {
-		r := newRig(t, testIssuer, nil)
-		st := r.begin("")
-		q := r.provider.authorize(st.URL)
-		if _, err := r.finish(callback(q, st.Cookie)); err != nil {
-			t.Fatal(err)
-		}
-		r.sessions.made = nil
-		_, err := r.finish(callback(q, st.Cookie))
-		r.mustRefuse(err, "unknown, already used or expired")
-	})
-	t.Run("another browser, and then its own", func(t *testing.T) {
-		r := newRig(t, testIssuer, nil)
-		st := r.begin("")
-		q := r.provider.authorize(st.URL)
-		_, err := r.finish(callback(q, r.begin("").Cookie))
-		r.mustRefuse(err, "another browser")
-		// The state is gone although the check after it failed.
-		_, err = r.finish(callback(q, st.Cookie))
-		r.mustRefuse(err, "unknown, already used or expired")
-		if r.provider.codesUsed != 0 {
-			t.Fatal("the code was sent to the provider")
-		}
-	})
-	t.Run("no cookie", func(t *testing.T) {
-		r := newRig(t, testIssuer, nil)
-		_, err := r.finish(callback(r.provider.authorize(r.begin("").URL)))
-		r.mustRefuse(err, "no sign-in cookie")
-	})
-	t.Run("expired", func(t *testing.T) {
-		r := newRig(t, testIssuer, nil)
-		st := r.begin("")
-		q := r.provider.authorize(st.URL)
-		r.clock = DefaultStateTTL + time.Second
-		_, err := r.finish(callback(q, st.Cookie))
-		r.mustRefuse(err, "unknown, already used or expired")
-	})
-	t.Run("an error of the provider uses the state", func(t *testing.T) {
-		r := newRig(t, testIssuer, nil)
-		st := r.begin("")
-		q := r.provider.authorize(st.URL)
-		_, err := r.finish(callback(url.Values{"state": q["state"], "error": {"access_denied"}}, st.Cookie))
-		r.mustRefuse(err, "the provider answered access_denied")
-		_, err = r.finish(callback(q, st.Cookie))
-		r.mustRefuse(err, "unknown, already used or expired")
-	})
-	t.Run("an error that is no code is not repeated", func(t *testing.T) {
-		r := newRig(t, testIssuer, nil)
-		st := r.begin("")
-		_, err := r.finish(callback(url.Values{"state": r.provider.authorize(st.URL)["state"], "error": {"x\nforged log line"}}, st.Cookie))
-		r.mustRefuse(err, "not readable")
-		if strings.Contains(err.Error(), "forged") {
-			t.Fatal(err)
-		}
-	})
-	t.Run("a POST", func(t *testing.T) {
-		r := newRig(t, testIssuer, nil)
-		st := r.begin("")
-		req := callback(r.provider.authorize(st.URL), st.Cookie)
-		req.Method = http.MethodPost
-		_, err := r.finish(req)
-		r.mustRefuse(err, "not GET")
+			r.mustRefuse(err, "unknown, already used or expired")
+		})
+		t.Run("malformed, missing and double state", func(t *testing.T) {
+			r := newRig(t, issuer, nil)
+			st := r.begin("")
+			for reason, states := range map[string][]string{"malformed": {"x"}, "no single state": nil, "has no single state": {must(newRandom()), must(newRandom())}} {
+				q := r.provider.authorize(st.URL)
+				q["state"] = states
+				_, err := r.finish(callback(q, st.Cookie))
+				r.mustRefuse(err, reason)
+			}
+		})
+		t.Run("used two times", func(t *testing.T) {
+			r := newRig(t, issuer, nil)
+			st := r.begin("")
+			q := r.provider.authorize(st.URL)
+			if _, err := r.finish(callback(q, st.Cookie)); err != nil {
+				t.Fatal(err)
+			}
+			r.sessions.made = nil
+			_, err := r.finish(callback(q, st.Cookie))
+			r.mustRefuse(err, "unknown, already used or expired")
+		})
+		t.Run("another browser, and then its own", func(t *testing.T) {
+			r := newRig(t, issuer, nil)
+			st := r.begin("")
+			q := r.provider.authorize(st.URL)
+			_, err := r.finish(callback(q, r.begin("").Cookie))
+			r.mustRefuse(err, "another browser")
+			// The state is gone although the check after it failed.
+			_, err = r.finish(callback(q, st.Cookie))
+			r.mustRefuse(err, "unknown, already used or expired")
+			if r.provider.codesUsed != 0 {
+				t.Fatal("the code was sent to the provider")
+			}
+		})
+		t.Run("no cookie", func(t *testing.T) {
+			r := newRig(t, issuer, nil)
+			_, err := r.finish(callback(r.provider.authorize(r.begin("").URL)))
+			r.mustRefuse(err, "no sign-in cookie")
+		})
+		t.Run("expired", func(t *testing.T) {
+			r := newRig(t, issuer, nil)
+			st := r.begin("")
+			q := r.provider.authorize(st.URL)
+			r.clock = DefaultStateTTL + time.Second
+			_, err := r.finish(callback(q, st.Cookie))
+			r.mustRefuse(err, "unknown, already used or expired")
+		})
+		t.Run("an error of the provider uses the state", func(t *testing.T) {
+			r := newRig(t, issuer, nil)
+			st := r.begin("")
+			q := r.provider.authorize(st.URL)
+			_, err := r.finish(callback(url.Values{"state": q["state"], "error": {"access_denied"}}, st.Cookie))
+			r.mustRefuse(err, "the provider answered access_denied")
+			_, err = r.finish(callback(q, st.Cookie))
+			r.mustRefuse(err, "unknown, already used or expired")
+		})
+		t.Run("an error that is no code is not repeated", func(t *testing.T) {
+			r := newRig(t, issuer, nil)
+			st := r.begin("")
+			_, err := r.finish(callback(url.Values{"state": r.provider.authorize(st.URL)["state"], "error": {"x\nforged log line"}}, st.Cookie))
+			r.mustRefuse(err, "not readable")
+			if strings.Contains(err.Error(), "forged") {
+				t.Fatal(err)
+			}
+		})
+		t.Run("a POST", func(t *testing.T) {
+			r := newRig(t, issuer, nil)
+			st := r.begin("")
+			req := callback(r.provider.authorize(st.URL), st.Cookie)
+			req.Method = http.MethodPost
+			_, err := r.finish(req)
+			r.mustRefuse(err, "not GET")
+		})
 	})
 }
 
@@ -216,56 +236,58 @@ func TestTheRequiredOrganizationIsCheckedInTheToken(t *testing.T) {
 }
 
 func TestUsersThatAreRefusedGetOneAnswer(t *testing.T) {
-	bob := uuid.NewString()
-	answers := map[string]string{}
-	for name, x := range map[string]struct {
-		change func(*rig)
-		cause  error
-		user   bool // the audit record names the user
-	}{
-		"unknown":          {func(r *rig) { r.store.Users = nil }, ErrUnknownUser, false},
-		"not active":       {func(r *rig) { r.store.Users[0].Active = false }, ErrNotActive, true},
-		"linked, inactive": {func(r *rig) { r.link(r.alice, "subject-1", false); r.store.Users[0].Active = false }, ErrNotActive, true},
-		"another subject":  {func(r *rig) { r.link(r.alice, "subject-0", false) }, ErrOtherSubject, true},
-		"link removed":     {func(r *rig) { r.link(r.alice, "subject-1", true) }, ErrLinkRemoved, true},
-		"subject removed":  {func(r *rig) { r.link(bob, "subject-1", true) }, ErrLinkRemoved, true},
-		"two users": {func(r *rig) {
-			r.store.Users = append(r.store.Users, MemoryUser{UUID: bob, Email: "ALICE@example.test"})
-		}, ErrEmailNotUnique, false},
-		"password in the store":   {func(r *rig) { r.store.Users[0].HasPassword = true }, ErrHasPassword, true},
-		"password in the service": {func(r *rig) { r.accounts.hasPassword[r.alice] = true }, ErrHasPassword, true},
-	} {
-		t.Run(name, func(t *testing.T) {
-			r := newRig(t, testIssuer, nil)
-			x.change(r)
-			links := len(r.store.Identities)
-			// The endpoint of a service, as README describes it.
-			var err error
-			st := r.begin("/home")
-			w := httptest.NewRecorder()
-			http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				var res *Result
-				if res, err = r.finish(req); err != nil {
-					_ = r.signIn.WriteRefused(w)
-					return
+	forBothProviders(t, func(t *testing.T, issuer string) {
+		bob := uuid.NewString()
+		answers := map[string]string{}
+		for name, x := range map[string]struct {
+			change func(*rig)
+			cause  error
+			user   bool // the audit record names the user
+		}{
+			"unknown":          {func(r *rig) { r.store.Users = nil }, ErrUnknownUser, false},
+			"not active":       {func(r *rig) { r.store.Users[0].Active = false }, ErrNotActive, true},
+			"linked, inactive": {func(r *rig) { r.link(r.alice, r.subject, false); r.store.Users[0].Active = false }, ErrNotActive, true},
+			"another subject":  {func(r *rig) { r.link(r.alice, "subject-0", false) }, ErrOtherSubject, true},
+			"link removed":     {func(r *rig) { r.link(r.alice, r.subject, true) }, ErrLinkRemoved, true},
+			"subject removed":  {func(r *rig) { r.link(bob, r.subject, true) }, ErrLinkRemoved, true},
+			"two users": {func(r *rig) {
+				r.store.Users = append(r.store.Users, MemoryUser{UUID: bob, Email: "ALICE@example.test"})
+			}, ErrEmailNotUnique, false},
+			"password in the store":   {func(r *rig) { r.store.Users[0].HasPassword = true }, ErrHasPassword, true},
+			"password in the service": {func(r *rig) { r.accounts.hasPassword[r.alice] = true }, ErrHasPassword, true},
+		} {
+			t.Run(name, func(t *testing.T) {
+				r := newRig(t, issuer, nil)
+				x.change(r)
+				links := len(r.store.Identities)
+				// The endpoint of a service, as README describes it.
+				var err error
+				st := r.begin("/home")
+				w := httptest.NewRecorder()
+				http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					var res *Result
+					if res, err = r.finish(req); err != nil {
+						_ = r.signIn.WriteRefused(w)
+						return
+					}
+					_ = r.signIn.WriteContinue(w, res.ReturnPath)
+				}).ServeHTTP(w, callback(r.provider.authorize(st.URL), st.Cookie))
+				r.mustRefuse(err, x.cause.Error())
+				if !errors.Is(err, x.cause) || len(r.store.Identities) != links {
+					t.Fatalf("%v, identities %+v", err, r.store.Identities)
 				}
-				_ = r.signIn.WriteContinue(w, res.ReturnPath)
-			}).ServeHTTP(w, callback(r.provider.authorize(st.URL), st.Cookie))
-			r.mustRefuse(err, x.cause.Error())
-			if !errors.Is(err, x.cause) || len(r.store.Identities) != links {
-				t.Fatalf("%v, identities %+v", err, r.store.Identities)
-			}
-			if ev := r.audit.OfKind(auth_audit.LoginFailed)[0]; (ev.UserUUID == r.alice) != x.user {
-				t.Fatalf("the audit record names the user %q", ev.UserUUID)
-			}
-			answers[name] = string(must(httputil.DumpResponse(w.Result(), true))) // status, headers and body
-		})
-	}
-	for name, a := range answers {
-		if a != answers["unknown"] || !strings.Contains(a, " 401 ") {
-			t.Fatalf("the answers differ: %s %q, unknown %q", name, a, answers["unknown"])
+				if ev := r.audit.OfKind(auth_audit.LoginFailed)[0]; (ev.UserUUID == r.alice) != x.user {
+					t.Fatalf("the audit record names the user %q", ev.UserUUID)
+				}
+				answers[name] = string(must(httputil.DumpResponse(w.Result(), true))) // status, headers and body
+			})
 		}
-	}
+		for name, a := range answers {
+			if a != answers["unknown"] || !strings.Contains(a, " 401 ") {
+				t.Fatalf("the answers differ: %s %q, unknown %q", name, a, answers["unknown"])
+			}
+		}
+	})
 }
 
 func (r *rig) link(user, subject string, removed bool) {
@@ -273,93 +295,101 @@ func (r *rig) link(user, subject string, removed bool) {
 }
 
 func TestLinkUsersWithPassword(t *testing.T) {
-	r := newRig(t, testIssuer, func(c *Config) { c.LinkUsersWithPassword = true })
-	r.store.Users[0].HasPassword = true
-	if _, err := r.signInAll(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestFailuresRefuseTheLinkOrTheSignIn(t *testing.T) {
-	boom := errors.New("the disk is full")
-	t.Run("audit of the link", func(t *testing.T) {
-		r := newRig(t, testIssuer, nil)
-		r.audit.Fail = boom
-		_, err := r.signInAll()
-		if !errors.Is(err, ErrRefused) || !errors.Is(err, boom) || len(r.store.Identities) != 0 {
-			t.Fatalf("%v, identities %+v", err, r.store.Identities)
-		}
-	})
-	t.Run("HasPassword", func(t *testing.T) {
-		r := newRig(t, testIssuer, nil)
-		r.accounts.fail = boom
-		_, err := r.signInAll()
-		r.mustRefuse(err, "disk is full")
-	})
-	t.Run("LoginProfile", func(t *testing.T) {
-		r := newRig(t, testIssuer, nil)
-		r.accounts.refuse = errors.New("the account is locked")
-		_, err := r.signInAll()
-		r.mustRefuse(err, "the account is locked")
-	})
-	t.Run("session store", func(t *testing.T) {
-		r := newRig(t, testIssuer, nil)
-		r.sessions.fail = boom
-		if _, err := r.signInAll(); !errors.Is(err, boom) {
+	forBothProviders(t, func(t *testing.T, issuer string) {
+		r := newRig(t, issuer, func(c *Config) { c.LinkUsersWithPassword = true })
+		r.store.Users[0].HasPassword = true
+		if _, err := r.signInAll(); err != nil {
 			t.Fatal(err)
 		}
 	})
-	t.Run("provider removed after the start", func(t *testing.T) {
-		r := newRig(t, testIssuer, nil)
-		st := r.begin("")
-		r.store.Providers = nil
-		_, err := r.finish(callback(r.provider.authorize(st.URL), st.Cookie))
-		r.mustRefuse(err, ErrUnknownProvider.Error())
-	})
-	t.Run("state of another provider with the same prefix", func(t *testing.T) {
-		r := newRig(t, testIssuer, nil)
-		st := r.begin("")
-		q := r.provider.authorize(st.URL)
-		r.store.Providers = append(r.store.Providers, Provider{ID: 8, NameID: "OTHER", Issuer: testIssuer, UserClaim: "sub"})
-		r.signIn.cfg.Provider = "OTHER"
-		_, err := r.finish(callback(q, st.Cookie))
-		r.mustRefuse(err, `started with the provider "TEST"`)
+}
+
+func TestFailuresRefuseTheLinkOrTheSignIn(t *testing.T) {
+	forBothProviders(t, func(t *testing.T, issuer string) {
+		boom := errors.New("the disk is full")
+		t.Run("audit of the link", func(t *testing.T) {
+			r := newRig(t, issuer, nil)
+			r.audit.Fail = boom
+			_, err := r.signInAll()
+			if !errors.Is(err, ErrRefused) || !errors.Is(err, boom) || len(r.store.Identities) != 0 {
+				t.Fatalf("%v, identities %+v", err, r.store.Identities)
+			}
+		})
+		t.Run("HasPassword", func(t *testing.T) {
+			r := newRig(t, issuer, nil)
+			r.accounts.fail = boom
+			_, err := r.signInAll()
+			r.mustRefuse(err, "disk is full")
+		})
+		t.Run("LoginProfile", func(t *testing.T) {
+			r := newRig(t, issuer, nil)
+			r.accounts.refuse = errors.New("the account is locked")
+			_, err := r.signInAll()
+			r.mustRefuse(err, "the account is locked")
+		})
+		t.Run("session store", func(t *testing.T) {
+			r := newRig(t, issuer, nil)
+			r.sessions.fail = boom
+			if _, err := r.signInAll(); !errors.Is(err, boom) {
+				t.Fatal(err)
+			}
+		})
+		t.Run("provider removed after the start", func(t *testing.T) {
+			r := newRig(t, issuer, nil)
+			st := r.begin("")
+			r.store.Providers = nil
+			_, err := r.finish(callback(r.provider.authorize(st.URL), st.Cookie))
+			r.mustRefuse(err, ErrUnknownProvider.Error())
+		})
+		t.Run("state of another provider with the same prefix", func(t *testing.T) {
+			r := newRig(t, issuer, nil)
+			st := r.begin("")
+			q := r.provider.authorize(st.URL)
+			other := r.store.Providers[0]
+			other.ID, other.NameID = 8, "OTHER"
+			r.store.Providers = append(r.store.Providers, other)
+			r.signIn.cfg.Provider = "OTHER"
+			_, err := r.finish(callback(q, st.Cookie))
+			r.mustRefuse(err, `started with the provider "TEST"`)
+		})
 	})
 }
 
 // The fake provider repeats the secret, the code and the verifier in its answer; finish checks that none gets out.
 func TestTheAnswerOfTheTokenEndpointIsNotRepeated(t *testing.T) {
-	for name, x := range map[string]struct {
-		status int
-		body   string
-		reason string
-	}{
-		"error":      {500, "broken", "HTTP 500"},
-		"redirect":   {302, "", "HTTP 302"},
-		"not JSON":   {200, "hello", "could not be exchanged"},
-		"form error": {400, "error=invalid_grant&", "HTTP 400"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			r := newRig(t, testIssuer, nil)
-			r.provider.tokenStatus, r.provider.tokenBody = x.status, x.body
+	forBothProviders(t, func(t *testing.T, issuer string) {
+		for name, x := range map[string]struct {
+			status int
+			body   string
+			reason string
+		}{
+			"error":      {500, "broken", "HTTP 500"},
+			"redirect":   {302, "", "HTTP 302"},
+			"not JSON":   {200, "hello", "could not be exchanged"},
+			"form error": {400, "error=invalid_grant&", "HTTP 400"},
+		} {
+			t.Run(name, func(t *testing.T) {
+				r := newRig(t, issuer, nil)
+				r.provider.tokenStatus, r.provider.tokenBody = x.status, x.body
+				_, err := r.signInAll()
+				r.mustRefuse(err, x.reason)
+				if strings.Contains(err.Error(), "verifier=") {
+					t.Fatal(err)
+				}
+			})
+		}
+		t.Run("the secret cannot be read", func(t *testing.T) {
+			r := newRig(t, issuer, func(c *Config) {
+				c.ClientSecret = func(context.Context) (string, error) { return "", errors.New("the vault is sealed") }
+			})
 			_, err := r.signInAll()
-			r.mustRefuse(err, x.reason)
-			if strings.Contains(err.Error(), "verifier=") {
-				t.Fatal(err)
-			}
+			r.mustRefuse(err, "the vault is sealed")
 		})
-	}
-	t.Run("the secret cannot be read", func(t *testing.T) {
-		r := newRig(t, testIssuer, func(c *Config) {
-			c.ClientSecret = func(context.Context) (string, error) { return "", errors.New("the vault is sealed") }
+		t.Run("the secret is empty", func(t *testing.T) {
+			r := newRig(t, issuer, func(c *Config) { c.ClientSecret = func(context.Context) (string, error) { return "", nil } })
+			_, err := r.signInAll()
+			r.mustRefuse(err, "the client secret is empty")
 		})
-		_, err := r.signInAll()
-		r.mustRefuse(err, "the vault is sealed")
-	})
-	t.Run("the secret is empty", func(t *testing.T) {
-		r := newRig(t, testIssuer, func(c *Config) { c.ClientSecret = func(context.Context) (string, error) { return "", nil } })
-		_, err := r.signInAll()
-		r.mustRefuse(err, "the client secret is empty")
 	})
 }
 

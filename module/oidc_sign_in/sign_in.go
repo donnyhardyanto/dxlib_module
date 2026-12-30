@@ -71,6 +71,11 @@ func (s *SignIn) provider(ctx context.Context) (Provider, *metadata, error) {
 	if err != nil {
 		return p, nil, fmt.Errorf("reading the provider %q: %w", s.cfg.Provider, err)
 	}
+	if s.cfg.Microsoft != nil {
+		if err := s.cfg.Microsoft.checkProvider(p); err != nil {
+			return p, nil, err
+		}
+	}
 	if changeableClaims[p.UserClaim] {
 		return p, nil, fmt.Errorf("the provider %s names the user by the claim %q, which can change or move to another person; use sub", p.NameID, p.UserClaim)
 	}

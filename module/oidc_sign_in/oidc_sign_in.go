@@ -10,9 +10,9 @@
 // FinishSignIn checks the ID token (signature with RS256 or ES256 by the provider's published keys, issuer, audience,
 // expiry, nonce, and the organization when Config.RequiredOrganization is set) and finds the user by the provider and
 // the user id in the token. An email address is used one time only: to link a user who has no identity at the provider
-// yet. For that link the provider must say that the email is verified, exactly one user must have it, and the user must
-// be active and have no password (Config.LinkUsersWithPassword lifts the last one). A link that was removed does not
-// come back by email. After the link the email decides nothing.
+// yet. For that link the provider must say that the email is verified (Microsoft: see below), exactly one user must have
+// it, and the user must be active and have no password (Config.LinkUsersWithPassword lifts the last one). A link that
+// was removed does not come back by email. After the link the email decides nothing.
 //
 // Every refusal wraps ErrRefused. Its text, the log and the audit record hold the real reason, and never the client
 // secret, the code or a token. The browser gets WriteRefused, which takes no reason, so it is the same for all of them.
@@ -22,6 +22,15 @@
 //
 // BeginSignIn is called before any sign-in, so anyone can call it, and each call keeps a record in Valkey for
 // Config.StateTTL: rate-limit the endpoint that calls it, per client address.
+//
+// Microsoft's rules, with Config.Microsoft, from "ID token claims reference" at
+// learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference (updated 2026-12-05, read 2026-12-30; acct
+// is from "Optional claims reference" next to it): tid is the tenant and oid the user, and neither changes; oid and
+// preferred_username need the scope profile; email and preferred_username can change and are not guaranteed to be
+// correct. So the issuer and tid must be of the one tenant in Config, and the user is linked by tid and oid. Microsoft does
+// not say for each account that the email is verified: for the first link, and only then, this package trusts the
+// administrator of that tenant for the address in email, or in preferred_username when there is no email. A guest of the
+// tenant (idp names another one, or acct is 1) gets no link by email, because another organization controls the address.
 //
 // The providers and the identities are kept by an IdentityStore: DBStore reads the tables user_identity_provider and
 // user_identity of the schema user_management; MemoryStore is for tests.
@@ -50,10 +59,11 @@ type Provider struct {
 	NameID string
 	// Issuer is the issuer exactly as the provider writes it, for example "https://accounts.google.com".
 	Issuer string
-	// UserClaim names the claim that holds the user, "sub" for most providers. A claim that a person or an
-	// administrator can change (email, preferred_username, upn) is refused.
+	// UserClaim names the claim that holds the user, "sub" for most providers and "oid" for Microsoft. A claim that a
+	// person or an administrator can change (email, preferred_username, upn) is refused.
 	UserClaim string
-	// OrganizationClaim names the claim that holds the organization, "hd" for Google. Empty when there is none.
+	// OrganizationClaim names the claim that holds the organization, "hd" for Google and "tid" for Microsoft. Empty when
+	// there is none.
 	OrganizationClaim string
 }
 
@@ -70,7 +80,7 @@ type Link struct {
 	Subject string
 	// Organization is the value of Provider.OrganizationClaim, or empty.
 	Organization string
-	// Email is the verified address the user is looked up with, one time.
+	// Email is the address the user is looked up with, one time. It passed the rules of the provider for a first link.
 	Email string
 }
 
@@ -140,6 +150,10 @@ type Config struct {
 	// RequiredOrganization, when set, refuses each token whose organization claim is missing or is another one. For
 	// Google it is the hosted domain, for example "example.test". The case of A to Z does not count.
 	RequiredOrganization string
+	// Microsoft, when set, makes the provider Microsoft 365 for one tenant. The stored provider must then have the issuer
+	// "https://login.microsoftonline.com/<tenant>/v2.0", the user claim "oid" and the organization claim "tid". Leave
+	// RequiredOrganization empty: it becomes the tenant.
+	Microsoft *Microsoft
 	// LinkUsersWithPassword lets the first sign-in link a user who has a password too. Off by default, because then
 	// whoever controls the mailbox at the provider gets into the account without its password.
 	LinkUsersWithPassword bool
@@ -180,6 +194,16 @@ func (c Config) withDefaults() (Config, error) {
 	}
 	if c.RequiredOrganization != strings.TrimSpace(c.RequiredOrganization) {
 		return c, fmt.Errorf("oidc_sign_in: Config.RequiredOrganization %q has space around it", c.RequiredOrganization)
+	}
+	if c.Microsoft != nil {
+		if c.RequiredOrganization != "" {
+			return c, fmt.Errorf("oidc_sign_in: Config.RequiredOrganization %q must be empty with Config.Microsoft, whose tenant is the required one", c.RequiredOrganization)
+		}
+		m, err := c.Microsoft.checked()
+		if err != nil {
+			return c, err
+		}
+		c.Microsoft, c.RequiredOrganization = m, m.Tenant
 	}
 	if c.StateTTL == 0 {
 		c.StateTTL = DefaultStateTTL

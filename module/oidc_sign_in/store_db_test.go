@@ -368,3 +368,25 @@ func TestPostgresOneSubjectForTwoUsersAtOnce(t *testing.T) {
 		t.Fatalf("%d links, want 1", n)
 	}
 }
+
+// The whole way with Microsoft: the row holds the tenant and the object id, and another person with the address is refused.
+func TestPostgresMicrosoftStoresTheTenantAndTheObjectID(t *testing.T) {
+	r := newPGRig(t)
+	r.exec(`UPDATE user_management.user_identity_provider SET issuer_address = $1, user_claim_name = 'oid', organization_claim_name = 'tid' WHERE nameid = 'TEST'`, msIssuer)
+	alice := r.user("alice", "alice@example.test")
+	g := newRig(t, msIssuer, nil)
+	g.signIn.store = r.store
+	for range 2 { // the first one links, the second one finds the link
+		if res, err := g.signInAll(); err != nil || res.Session.UserUUID != alice {
+			t.Fatal(err)
+		}
+	}
+	g.sessions.made = nil
+	g.provider.claims = set("oid", "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff")
+	_, err := g.signInAll()
+	g.mustRefuse(err, ErrOtherSubject.Error())
+	if all, right := r.count(`SELECT count(*) FROM user_management.user_identity`), r.count(`SELECT count(*) FROM user_management.user_identity
+		WHERE provider_user_id = $1 AND provider_organization = $2`, msOID, msTenant); all != 1 || right != 1 {
+		t.Fatalf("%d links, %d with tid and oid, want one", all, right)
+	}
+}

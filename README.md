@@ -47,6 +47,7 @@ Every change a consumer can notice, newest version first. A change on `main` tha
 
 | Version | Before | Now | Who is affected | What to do |
 | --- | --- | --- | --- | --- |
+| Unreleased | `module/oidc_sign_in` had no rules for Microsoft 365, so no user got a first link there. | `Config.Microsoft` is new and off: the sign-in with Microsoft 365 (Entra ID) for the accounts of one tenant, linked by `tid` and `oid`. | Nobody, until a service sets it. | See "Microsoft 365" under "Sign in with OpenID Connect". |
 | Unreleased | The module signed a user in with a password or a passkey only. | `module/oidc_sign_in` is new: the sign-in with an OpenID Connect provider, for example Google. The module now needs `github.com/coreos/go-oidc/v3` (Apache-2.0) and, directly, `golang.org/x/oauth2` (BSD-3-Clause). | A service that wants this sign-in; the others see no change. | See "Sign in with OpenID Connect". |
 | Unreleased | The module took OpenTelemetry v1.47.0. Its trace and metric exporters could lose a batch for one malformed text, wait without end on a bad `Retry-After` of the collector, and write a malformed header setting to the log (GHSA-49pp-h3pg-v763, GHSA-fjhj-hvgg-j937, GHSA-g3pw-h497-xqr9). With `OTEL_EXPORTER_OTLP_INSECURE=true` they sent plain text to an `https://` endpoint. | OpenTelemetry is v1.48.0, which fixes these. The scheme of `OTEL_EXPORTER_OTLP_ENDPOINT` wins over `OTEL_EXPORTER_OTLP_INSECURE`: an `https://` endpoint always gets TLS. | A service that has OpenTelemetry on and sets an `https://` endpoint together with `OTEL_EXPORTER_OTLP_INSECURE=true`. | Write `http://` in the endpoint when the collector takes plain text. |
 | Unreleased | `user_management` let a caller give any role and add any privilege to a role, also a right that the caller does not have. | `CallerMustHoldGivenPrivileges` of `DxmUserManagement` is new and off. When it is on, `UserRoleMembershipCreate`, `UserCreate`, `UserCreateV2`, `UserCreateBulk` and `RolePrivilegeCreate` answer 403 `PRIVILEGE_NOT_HELD_BY_CALLER` to a caller who does not have each privilege that is given. | Nobody, until a service sets it. | See "Rules for giving and taking roles". |
@@ -542,7 +543,7 @@ schema, that table and a role with only those grants for each test:
 
 ## Sign in with OpenID Connect (`module/oidc_sign_in`)
 
-Sign-in with an OpenID Connect provider, for example Google, on `github.com/coreos/go-oidc/v3` (Apache-2.0) and
+Sign-in with an OpenID Connect provider, for example Google or Microsoft 365, on `github.com/coreos/go-oidc/v3` (Apache-2.0) and
 `golang.org/x/oauth2` (BSD-3-Clause). One `SignIn` serves one provider:
 
     store, err := oidc_sign_in.NewDBStore(database)
@@ -576,7 +577,7 @@ Sign-in with an OpenID Connect provider, for example Google, on `github.com/core
   `__Host-oidc_sign_in` binds it to the browser. One browser runs one sign-in at a time.
 - **ID token**: signature with RS256 or ES256 by the keys of the provider, issuer, audience, `azp`, expiry and nonce. With
   `RequiredOrganization`, the organization claim of the token must match; a value in the request does not count.
-- **The user** is found by the provider and the claim `user_claim_name`. Use `sub`. A claim that can change, such as
+- **The user** is found by the provider and the claim `user_claim_name`. Use `sub` (`oid` for Microsoft 365). A claim that can change, such as
   `email`, is refused. Then `Accounts.LoginProfile` gives the profile, or an error that refuses the sign-in. The session
   has the auth method `oidc`.
 
@@ -584,7 +585,7 @@ Sign-in with an OpenID Connect provider, for example Google, on `github.com/core
 provider. All of these must be true:
 
 - The provider says that the address is verified. Google does so only for an address of gmail.com or a token with `hd`;
-  another address makes no link.
+  another address makes no link. Microsoft 365 has its own rule, below.
 - Exactly one user who is not deleted has the address, compared without the case of A to Z, and this user is active.
 - The user has no password: no live row in `user_password`, and `Accounts.HasPassword` says no.
   `UserCreate`, `UserCreateV2` and `UserCreateBulk` of `module/user_management` always store a password, so their users do
@@ -597,6 +598,31 @@ In the other cases an administrator adds the link: a row in `user_identity` with
 the claim (`provider_user_id`). No handler of this module writes that row; the service does. The audit record `credential_registered` is written before a link is stored. The address in
 `user.email` decides who gets the account, so let only an administrator write it, or verify a change of it: an endpoint of
 `self` `SelfProfileEdit` with the parameter `email` lets each user write their own.
+
+**Microsoft 365** (Entra ID). One `SignIn` serves one tenant:
+
+    Provider:  "MICROSOFT",
+    Microsoft: &oidc_sign_in.Microsoft{Tenant: "<tenant id>"}, // and no RequiredOrganization
+
+    INSERT INTO user_management.user_identity_provider
+        (nameid, name, issuer_address, user_claim_name, organization_claim_name)
+    VALUES ('MICROSOFT', 'Microsoft 365', 'https://login.microsoftonline.com/<tenant id>/v2.0', 'oid', 'tid');
+
+- **The tenant** is a UUID, in small letters in the row. `New` refuses `common`, `organizations`, `consumers`, anything
+  else that is not a UUID with hyphens, and the UUID that stands for all personal accounts. `BeginSignIn` refuses a row that
+  is not of this tenant or names other claims.
+- **Each sign-in**: the issuer and `tid` must be of the tenant. The user is found by `oid`; `user_identity` keeps `oid` in
+  `provider_user_id` and `tid` in `provider_organization`. The request asks for the scope `profile` too, because the token
+  has no `oid` without it.
+- **The first link** takes the address in `email`, or in `preferred_username` when the token has no `email`. Microsoft says
+  that both can change and are not guaranteed to be correct, and does not say for each account that the address is verified.
+  So this one time the service trusts the administrator of the tenant for it. With `email_verified` false there is no link.
+  The other rules above stay.
+- **A guest of the tenant** gets no link by email, because another organization controls the address: `idp` names another
+  tenant or provider, or the optional claim `acct` is not 0. An administrator adds the link, with the object id that the
+  guest has in this tenant, in small letters. Microsoft sends `idp` for a guest by itself; add `acct` to the ID token in the
+  app registration to have both.
+- Only the worldwide cloud (`login.microsoftonline.com`) is served, not the national ones.
 
 The Valkey user of the states needs, under its own prefix:
 

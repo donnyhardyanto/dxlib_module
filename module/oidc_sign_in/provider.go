@@ -187,8 +187,11 @@ func (s *SignIn) exchange(ctx context.Context, md *metadata, code, verifier stri
 }
 
 func (s *SignIn) oauth(md *metadata, secret string) *oauth2.Config {
-	return &oauth2.Config{ClientID: s.cfg.ClientID, ClientSecret: secret, Endpoint: md.endpoint, RedirectURL: s.cfg.RedirectURL,
-		Scopes: []string{oidc.ScopeOpenID, "email"}}
+	scopes := []string{oidc.ScopeOpenID, "email"}
+	if s.cfg.Microsoft != nil {
+		scopes = append(scopes, "profile") // without it the token has no oid
+	}
+	return &oauth2.Config{ClientID: s.cfg.ClientID, ClientSecret: secret, Endpoint: md.endpoint, RedirectURL: s.cfg.RedirectURL, Scopes: scopes}
 }
 
 // identity is what a checked ID token says about the person.
@@ -199,6 +202,8 @@ type identity struct {
 	EmailVerified bool
 	// HostedDomain is the hd claim, for Google's rule on email addresses.
 	HostedDomain string
+	// noLink, when set, is why this identity never gets a first link by email.
+	noLink error
 }
 
 // verify checks the ID token and reads the claims that the provider's row names.
@@ -251,6 +256,11 @@ func (s *SignIn) verify(ctx context.Context, md *metadata, p Provider, raw, nonc
 			return id, fmt.Errorf("the ID token is of the organization %q, and %q is required", truncate(id.Organization, 200), want)
 		}
 	}
+	if s.cfg.Microsoft != nil {
+		if err := s.cfg.Microsoft.readClaims(&id, claims); err != nil {
+			return id, err
+		}
+	}
 	return id, nil
 }
 
@@ -264,6 +274,9 @@ var changeableClaims = map[string]bool{"": true, "email": true, "preferred_usern
 
 // checkEmail says whether the address of the token may make a first link.
 func (id identity) checkEmail(issuer string) error {
+	if id.noLink != nil {
+		return id.noLink
+	}
 	if id.Email == "" || len(id.Email) > maxEmailLength {
 		return errors.New("no user is linked to this identity, and the ID token has no usable email address for a first link")
 	}
