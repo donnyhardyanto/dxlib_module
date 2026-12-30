@@ -16,9 +16,12 @@ import (
 
 	"github.com/donnyhardyanto/dxlib/base"
 	"github.com/donnyhardyanto/dxlib/databases"
-	"github.com/donnyhardyanto/dxlib/tables"
+	"github.com/donnyhardyanto/dxlib/log"
+	"github.com/donnyhardyanto/dxlib/utils"
 )
 
+// mariaDBCounters makes the table of the counters as dxlib names it on MariaDB: one name with the dot in it, in the
+// database that the script makes.
 func mariaDBCounters(t *testing.T) (*DxmFormNumberManagement, *databases.DXDatabase) {
 	t.Helper()
 	addr := os.Getenv("DXLIB_MODULE_TEST_MARIADB")
@@ -31,7 +34,7 @@ func mariaDBCounters(t *testing.T) (*DxmFormNumberManagement, *databases.DXDatab
 	d.Address = addr
 	d.UserName = "root"
 	d.UserPassword = os.Getenv("DXLIB_MODULE_TEST_MARIADB_ROOT_PASSWORD")
-	d.DatabaseName = "form_number_management"
+	d.DatabaseName = "dxlib_module_test"
 	d.IsConfigured = true
 	cs, err := d.GetConnectionString()
 	if err != nil {
@@ -42,9 +45,13 @@ func mariaDBCounters(t *testing.T) (*DxmFormNumberManagement, *databases.DXDatab
 	if err := d.Connect(); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		_, _ = d.Connection.Exec("DROP TABLE IF EXISTS `form_number_management.form_number_counters`")
+		_ = d.Disconnect()
+	})
 	for _, q := range []string{
-		"DROP TABLE IF EXISTS form_number_management.form_number_counters",
-		`CREATE TABLE form_number_management.form_number_counters (
+		"DROP TABLE IF EXISTS `form_number_management.form_number_counters`",
+		"CREATE TABLE `form_number_management.form_number_counters`" + ` (
 			id bigint AUTO_INCREMENT PRIMARY KEY,
 			nameid varchar(100) NOT NULL UNIQUE,
 			type varchar(20) NOT NULL DEFAULT 'CONTINUOUS',
@@ -60,10 +67,7 @@ func mariaDBCounters(t *testing.T) (*DxmFormNumberManagement, *databases.DXDatab
 		}
 	}
 	fnm := &DxmFormNumberManagement{}
-	fnm.DatabaseNameId = nameId
-	fnm.FormNumberCounter = tables.NewDXRawTableSimple(nameId,
-		"form_number_management.form_number_counters", "form_number_management.form_number_counters", "form_number_management.form_number_counters",
-		"id", "uid", "nameid", "data", nil, nil, nil, nil, nil)
+	fnm.Init(nameId)
 	return fnm, d
 }
 
@@ -72,7 +76,7 @@ func mariaDBCounters(t *testing.T) (*DxmFormNumberManagement, *databases.DXDatab
 // the new month when the CASE compared them.
 func TestMariaDBResetPerMonthStartsAgainInANewMonth(t *testing.T) {
 	fnm, d := mariaDBCounters(t)
-	if _, err := d.Connection.Exec(`INSERT INTO form_number_management.form_number_counters
+	if _, err := d.Connection.Exec("INSERT INTO `form_number_management.form_number_counters`" + `
 		(nameid, type, template, prefix, last_year, last_month, last_sequence)
 		VALUES ('monthly', 'RESET_PER_MONTH', '%s-%s-%04d', 'M', 2000, 1, 41)`); err != nil {
 		t.Fatal(err)
@@ -104,7 +108,7 @@ func TestMariaDBResetPerMonthStartsAgainInANewMonth(t *testing.T) {
 
 func TestMariaDBContinuousKeepsCounting(t *testing.T) {
 	fnm, d := mariaDBCounters(t)
-	if _, err := d.Connection.Exec(`INSERT INTO form_number_management.form_number_counters
+	if _, err := d.Connection.Exec("INSERT INTO `form_number_management.form_number_counters`" + `
 		(nameid, type, template, prefix, last_year, last_month, last_sequence)
 		VALUES ('running', 'CONTINUOUS', '%s-%06d', 'C', 2000, 1, 41)`); err != nil {
 		t.Fatal(err)
@@ -115,5 +119,13 @@ func TestMariaDBContinuousKeepsCounting(t *testing.T) {
 	}
 	if got != "C-000042" {
 		t.Fatalf("%q, want C-000042", got)
+	}
+	// dxlib reads the same table (BUG-086).
+	_, row, err := fnm.FormNumberCounter.SelectOne(context.Background(), &log.Log, []string{"last_sequence"}, utils.JSON{"nameid": "running"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row["last_sequence"] != int64(42) {
+		t.Fatalf("FormNumberCounter reads %v, want last_sequence 42", row)
 	}
 }

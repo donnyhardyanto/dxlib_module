@@ -25,7 +25,7 @@ func newMariaDBTestDatabase(t *testing.T) (nameId string, d *databases.DXDatabas
 	d = databases.Manager.NewDatabase(nameId, false, false)
 	d.DatabaseType = base.DXDatabaseTypeMariaDB
 	d.Address, d.UserName, d.UserPassword = addr, "root", os.Getenv("DXLIB_MODULE_TEST_MARIADB_ROOT_PASSWORD")
-	d.DatabaseName = "form_number_management"
+	d.DatabaseName = "dxlib_module_test"
 	d.IsConfigured = true
 	cs, err := d.GetConnectionString()
 	if err != nil {

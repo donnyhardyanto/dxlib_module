@@ -17,7 +17,7 @@ ROOT_PASSWORD=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 cd "$(dirname "$0")/.."
 
 $PODMAN run -d --rm --name "$NAME" -p "127.0.0.1:$PORT:3306" -e MARIADB_ROOT_PASSWORD="$ROOT_PASSWORD" \
-  -e MARIADB_DATABASE=form_number_management "$IMAGE" >/dev/null
+  -e MARIADB_DATABASE=dxlib_module_test "$IMAGE" >/dev/null
 trap '$PODMAN stop -t 2 "$NAME" >/dev/null 2>&1 || true' EXIT INT TERM
 
 ADDRESS=$($PODMAN port "$NAME" 3306/tcp) || true
