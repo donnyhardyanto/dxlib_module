@@ -52,7 +52,8 @@ func (s *schemaStore) as(callerId int64, h handler, params map[string]any) (int,
 	if callerId != 0 {
 		aepr.LocalData["user_id"] = callerId
 	}
-	return rec.Code, h(aepr)
+	err := h(aepr)
+	return rec.Code, err
 }
 
 func (s *schemaStore) allowed(what string, callerId int64, h handler, params map[string]any) {
@@ -284,11 +285,15 @@ func TestPostgresTheLastHolderOfAProtectedRoleStays(t *testing.T) {
 			s := guardStore(t)
 			h, params := c.handler(s.um), c.params(s)
 			s.um.ProtectedRoleNameIds = []string{"APPROVER", "ADMIN"}
+			next := nextGiveRole
+			if strings.HasPrefix(c.name, "RoleDelete") {
+				next = nextUnprotect
+			}
 			refused := func(what string) {
 				t.Helper()
 				before := s.state()
-				if text := s.guarded(what, 1, h, params, http.StatusConflict, ReasonLastProtectedRoleHolder); !strings.Contains(text, "ADMIN") {
-					t.Errorf("%s: the answer does not name the role: %s", what, text)
+				if text := s.guarded(what, 1, h, params, http.StatusConflict, ReasonLastProtectedRoleHolder); !strings.Contains(text, "ADMIN") || !strings.HasSuffix(text, next) {
+					t.Errorf("%s: the answer does not name the role or the right next step: %s", what, text)
 				}
 				if after := s.state(); after != before {
 					t.Errorf("%s: the refused change is in the database:\nbefore %s\nafter  %s", what, before, after)

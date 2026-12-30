@@ -327,7 +327,7 @@ func (um *DxmUserManagement) RoleDeleteByUid(aepr *api.DXAPIEndPointRequest) (er
 func (um *DxmUserManagement) roleDelete(aepr *api.DXAPIEndPointRequest, id int64) error {
 	t := um.Role
 	err := databases.Manager.GetOrCreate(um.DatabaseNameId).Tx(aepr.Context, &aepr.Log, sql.LevelReadCommitted, func(dtx *databases.DXDatabaseTx) error {
-		err := um.refuseLastHolderLoss(aepr, dtx, "deleting a role", fmt.Sprintf("role %d", id),
+		err := um.refuseLastHolderLoss(aepr, dtx, "deleting a role", fmt.Sprintf("role %d", id), whyRoleHasHolder, nextUnprotect,
 			func(roleId int64, _ roleMembership) bool { return roleId == id })
 		if err != nil {
 			return err

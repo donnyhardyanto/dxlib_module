@@ -154,12 +154,13 @@ type roleMembership struct{ id, userId int64 }
 
 // refuseLastHolderLoss returns a 409 when a change takes a role of ProtectedRoleNameIds away from its last active
 // holders. lost says which memberships of a role the change takes away or makes useless. Call it before the change and
-// before any other lock in dtx.
+// before any other lock in dtx. why says what is wrong with the protected role after its name, and next what the caller
+// can do.
 //
 // It locks the rows of all protected roles first, whoever the change is about, and counts in later statements: a second
 // change waits there, and then sees what the first one committed. A lock on the memberships would not do, because a
 // suspended user keeps them.
-func (um *DxmUserManagement) refuseLastHolderLoss(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, operation, target string, lost func(roleId int64, m roleMembership) bool) error {
+func (um *DxmUserManagement) refuseLastHolderLoss(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, operation, target, why, next string, lost func(roleId int64, m roleMembership) bool) error {
 	roles, err := um.lockProtectedRoles(aepr, dtx)
 	if err != nil {
 		return err
@@ -175,11 +176,17 @@ func (um *DxmUserManagement) refuseLastHolderLoss(aepr *api.DXAPIEndPointRequest
 		aepr.Log.Warnf("%s: refused %s: caller %s, target %s, role %d %s",
 			ReasonLastProtectedRoleHolder, operation, callerText(aepr), target, role.id, role.nameId)
 		return api.NewAPIError(http.StatusConflict, ReasonLastProtectedRoleHolder, operation,
-			errors.Errorf("no active user would have the protected role %s (id %d) any more", role.nameId, role.id),
-			"nothing was changed; give the role to another active user first, then send the request again. A protected role that an active user has cannot be deleted")
+			errors.Errorf("the protected role %s (id %d) %s", role.nameId, role.id, why), next)
 	}
 	return nil
 }
+
+const (
+	whyNoHolderLeft  = "would have no active user any more"
+	nextGiveRole     = "nothing was changed; give the role to another active user first, then send the request again"
+	whyRoleHasHolder = "still has an active user"
+	nextUnprotect    = "nothing was changed; ask the service's operator to take the role out of the protected roles first, or keep the role"
+)
 
 type protectedRole struct {
 	id     int64
@@ -262,13 +269,13 @@ func (um *DxmUserManagement) anyUserIsActive(dtx *databases.DXDatabaseTx, userId
 
 // refuseUserLoss is refuseLastHolderLoss for a change after which the user is not active.
 func (um *DxmUserManagement) refuseUserLoss(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, operation string, userId int64) error {
-	return um.refuseLastHolderLoss(aepr, dtx, operation, fmt.Sprintf("user %d", userId),
+	return um.refuseLastHolderLoss(aepr, dtx, operation, fmt.Sprintf("user %d", userId), whyNoHolderLeft, nextGiveRole,
 		func(_ int64, m roleMembership) bool { return m.userId == userId })
 }
 
 // refuseMembershipLoss is refuseLastHolderLoss for a change that takes one role membership away.
 func (um *DxmUserManagement) refuseMembershipLoss(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, membershipId, userId int64) error {
-	return um.refuseLastHolderLoss(aepr, dtx, "taking a role away from a user", fmt.Sprintf("user %d", userId),
+	return um.refuseLastHolderLoss(aepr, dtx, "taking a role away from a user", fmt.Sprintf("user %d", userId), whyNoHolderLeft, nextGiveRole,
 		func(_ int64, m roleMembership) bool { return m.id == membershipId })
 }
 
