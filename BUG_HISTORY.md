@@ -2,6 +2,16 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-084: two runs of five other test scripts on one computer could not go at once
+
+- **Reported**: 2026-12-30, by a reading of the scripts after BUG-078. Two runs of each script at the same time then showed it: one stopped
+  with exit 125 or 126, on Linux with `Failed to bind port` and `Address already in use`.
+- **Cause**: `tools/test-valkey.sh`, `test-mariadb.sh`, `test-openbao.sh`, `test-seaweedfs.sh` and `test-credentials.sh` gave their
+  containers fixed ports of the host, unless the port variables named other ones.
+- **Fixed**: 2026-12-30. Podman takes free ports for each run, and the scripts read them with `podman port`, as `test-postgres.sh` does. The
+  port variables still set fixed ports. The examples in the comments of the tests name no fixed port of these scripts any more. Test: two
+  runs of each script started at once, with all their tests, on macOS, and on Linux too except `test-credentials.sh`.
+
 ## BUG-083: a new password ended no session of module/self
 
 - **Reported**: 2026-12-30, by a reading of module/self and module/user_management.

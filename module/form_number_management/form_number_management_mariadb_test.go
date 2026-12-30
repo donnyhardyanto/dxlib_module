@@ -2,7 +2,7 @@ package form_number_management
 
 // Runs against a real MariaDB, as tools/test-mariadb.sh starts one:
 //
-//	DXLIB_MODULE_TEST_MARIADB=127.0.0.1:13306 DXLIB_MODULE_TEST_MARIADB_ROOT_PASSWORD=... go test ./module/form_number_management
+//	DXLIB_MODULE_TEST_MARIADB=127.0.0.1:<port> DXLIB_MODULE_TEST_MARIADB_ROOT_PASSWORD=... go test ./module/form_number_management
 //
 // Without the variables it is skipped.
 

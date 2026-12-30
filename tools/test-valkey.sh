@@ -11,6 +11,8 @@
 # PODMAN overrides the container command (it may be several words). By default it is "agentq podman" on macOS,
 # where containers run in agentq's Podman machine, and plain podman on Linux (a runner), where podman runs natively.
 # The container is removed afterwards.
+# Podman takes free ports of the host for each run, so that two runs can go at once; VALKEY_TEST_PORT (plain TCP) and
+# VALKEY_TEST_TLS_PORT (TLS) set fixed ones.
 #
 # Valkey listens twice: plain TCP (the admin connection and most tests) and TLS only, with client certificates
 # required (the TLS tests). A one-day CA, a server certificate for the name valkey.test (no IP SAN, so the tests must
@@ -27,8 +29,8 @@ if [ -z "${PODMAN:-}" ]; then
 fi
 IMAGE=docker.io/valkey/valkey:9.1.3
 NAME=dxlib-module-valkey-test-$$
-PORT=${VALKEY_TEST_PORT:-16379}
-TLS_PORT=${VALKEY_TEST_TLS_PORT:-16380}
+PORT=${VALKEY_TEST_PORT:-}
+TLS_PORT=${VALKEY_TEST_TLS_PORT:-}
 ADMIN_PASSWORD=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 
 cd "$(dirname "$0")/.."
@@ -71,6 +73,19 @@ trap '$PODMAN stop -t 2 "$NAME" >/dev/null 2>&1 || $PODMAN rm -f "$NAME" >/dev/n
 $PODMAN cp "$TLS_DIR" "$NAME:/tls"
 $PODMAN start "$NAME" >/dev/null
 
+# address <container port>: the address on the host that Podman gave to that port. It has one only after the start.
+address() {
+  found=$($PODMAN port "$NAME" "$1/tcp") || true
+  if [ -z "$found" ]; then
+    echo "test-valkey: '$PODMAN port $NAME $1/tcp' gave no address for Valkey container $NAME" >&2
+    $PODMAN logs "$NAME" >&2 || true
+    exit 1
+  fi
+  printf '%s\n' "$found"
+}
+ADDRESS=$(address 6379)
+TLS_ADDRESS=$(address 6380)
+
 i=0
 until $PODMAN exec "$NAME" valkey-cli -a "$ADMIN_PASSWORD" --no-auth-warning ping 2>/dev/null | grep -q PONG; do
   i=$((i + 1))
@@ -82,6 +97,6 @@ until $PODMAN exec "$NAME" valkey-cli -a "$ADMIN_PASSWORD" --no-auth-warning pin
   sleep 0.2
 done
 
-DXLIB_MODULE_TEST_VALKEY=127.0.0.1:$PORT DXLIB_MODULE_TEST_VALKEY_ADMIN_PASSWORD=$ADMIN_PASSWORD \
-DXLIB_MODULE_TEST_VALKEY_TLS=127.0.0.1:$TLS_PORT DXLIB_MODULE_TEST_VALKEY_TLS_DIR=$TLS_DIR \
+DXLIB_MODULE_TEST_VALKEY=$ADDRESS DXLIB_MODULE_TEST_VALKEY_ADMIN_PASSWORD=$ADMIN_PASSWORD \
+DXLIB_MODULE_TEST_VALKEY_TLS=$TLS_ADDRESS DXLIB_MODULE_TEST_VALKEY_TLS_DIR=$TLS_DIR \
   go test -count=1 "$@" ${VALKEY_TEST_PACKAGES:-./module/session/ ./module/credentials/ ./module/passkey/ ./module/oidc_sign_in/ ./module/user_photo/ ./module/device/ ./module/account_lockout/ ./module/self/}

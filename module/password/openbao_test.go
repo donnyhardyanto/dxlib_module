@@ -2,7 +2,7 @@ package password
 
 // These tests run against a real OpenBao dev server, as tools/test-openbao.sh starts one:
 //
-//	DXLIB_MODULE_TEST_OPENBAO=http://127.0.0.1:18200 DXLIB_MODULE_TEST_OPENBAO_ROOT_TOKEN=... go test ./module/password
+//	DXLIB_MODULE_TEST_OPENBAO=http://127.0.0.1:<port> DXLIB_MODULE_TEST_OPENBAO_ROOT_TOKEN=... go test ./module/password
 //
 // Each test mounts its own transit engine, makes the key, a policy with only the paths the package's doc names, and a
 // token holding that policy; OpenBaoTransit uses that token. Without the variables they are skipped.

@@ -2,7 +2,7 @@ package self
 
 // These tests run against a real Valkey, as tools/test-valkey.sh starts one:
 //
-//	DXLIB_MODULE_TEST_VALKEY=127.0.0.1:16379 DXLIB_MODULE_TEST_VALKEY_ADMIN_PASSWORD=... go test ./module/self
+//	DXLIB_MODULE_TEST_VALKEY=127.0.0.1:<port> DXLIB_MODULE_TEST_VALKEY_ADMIN_PASSWORD=... go test ./module/self
 //
 // Without the variables they are skipped.
 

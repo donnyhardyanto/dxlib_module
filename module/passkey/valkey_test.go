@@ -2,7 +2,7 @@ package passkey
 
 // These tests run against a real Valkey, as tools/test-valkey.sh starts one:
 //
-//	DXLIB_MODULE_TEST_VALKEY=127.0.0.1:16379 DXLIB_MODULE_TEST_VALKEY_ADMIN_PASSWORD=... go test ./module/passkey
+//	DXLIB_MODULE_TEST_VALKEY=127.0.0.1:<port> DXLIB_MODULE_TEST_VALKEY_ADMIN_PASSWORD=... go test ./module/passkey
 //
 // The challenges are kept by an ACL user limited to its own key prefix and to the commands README lists for
 // passkeys, and the sessions by another limited to the session store's. Without the variables they are skipped.

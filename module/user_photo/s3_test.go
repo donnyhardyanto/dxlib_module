@@ -2,7 +2,7 @@ package user_photo
 
 // These tests run against a real S3 API, as tools/test-seaweedfs.sh starts one (SeaweedFS):
 //
-//	DXLIB_MODULE_TEST_S3=127.0.0.1:18333 DXLIB_MODULE_TEST_S3_BUCKET=... DXLIB_MODULE_TEST_S3_KEY=... go test ./module/user_photo
+//	DXLIB_MODULE_TEST_S3=127.0.0.1:<port> DXLIB_MODULE_TEST_S3_BUCKET=... DXLIB_MODULE_TEST_S3_KEY=... go test ./module/user_photo
 //
 // The store signs with a photo identity allowed only Read, Write and List on the test bucket, handed over by the
 // credential provider; an admin identity creates the buckets. Without the variables they are skipped.

@@ -2,7 +2,7 @@ package passkey
 
 // These tests run against a real PostgreSQL, as tools/test-postgres.sh starts one:
 //
-//	DXLIB_MODULE_TEST_POSTGRES=127.0.0.1:15432 DXLIB_MODULE_TEST_POSTGRES_ADMIN_PASSWORD=... go test ./module/passkey
+//	DXLIB_MODULE_TEST_POSTGRES=127.0.0.1:<port> DXLIB_MODULE_TEST_POSTGRES_ADMIN_PASSWORD=... go test ./module/passkey
 //
 // Each test makes its own schema, the table README documents, and a role holding only SELECT, INSERT, UPDATE and
 // DELETE on it; the store connects as that role through dxlib. Without the variables they are skipped.

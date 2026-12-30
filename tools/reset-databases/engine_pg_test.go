@@ -2,7 +2,7 @@ package resetdatabases
 
 // These tests run the framework against a real PostgreSQL, as tools/test-postgres.sh starts one:
 //
-//	DXLIB_MODULE_TEST_POSTGRES=127.0.0.1:15432 DXLIB_MODULE_TEST_POSTGRES_ADMIN_PASSWORD=... go test ./tools/reset-databases
+//	DXLIB_MODULE_TEST_POSTGRES=127.0.0.1:<port> DXLIB_MODULE_TEST_POSTGRES_ADMIN_PASSWORD=... go test ./tools/reset-databases
 //
 // Each test makes its own database. Without the variables they are skipped.
 

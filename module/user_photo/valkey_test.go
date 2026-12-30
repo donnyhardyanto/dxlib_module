@@ -2,7 +2,7 @@ package user_photo
 
 // These tests run against a real Valkey, as tools/test-valkey.sh starts one:
 //
-//	DXLIB_MODULE_TEST_VALKEY=127.0.0.1:16379 DXLIB_MODULE_TEST_VALKEY_ADMIN_PASSWORD=... go test ./module/user_photo
+//	DXLIB_MODULE_TEST_VALKEY=127.0.0.1:<port> DXLIB_MODULE_TEST_VALKEY_ADMIN_PASSWORD=... go test ./module/user_photo
 //
 // The sessions are kept by an ACL user limited to the session store's prefix and commands. Without the variables
 // they are skipped.

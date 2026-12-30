@@ -2,7 +2,7 @@ package session
 
 // These tests run against a real Valkey. Start one and point the tests at it, as tools/test-valkey.sh does:
 //
-//	DXLIB_MODULE_TEST_VALKEY=127.0.0.1:16379 DXLIB_MODULE_TEST_VALKEY_ADMIN_PASSWORD=... go test ./module/session
+//	DXLIB_MODULE_TEST_VALKEY=127.0.0.1:<port> DXLIB_MODULE_TEST_VALKEY_ADMIN_PASSWORD=... go test ./module/session
 //
 // Each test makes its own ACL user limited to its own key prefix, so every store call below also proves the store
 // works under such an ACL. Without the variables the tests are skipped.

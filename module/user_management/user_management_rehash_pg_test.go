@@ -2,7 +2,7 @@ package user_management
 
 // These tests run against a real PostgreSQL, as tools/test-postgres.sh starts one:
 //
-//	DXLIB_MODULE_TEST_POSTGRES=127.0.0.1:15432 DXLIB_MODULE_TEST_POSTGRES_ADMIN_PASSWORD=... go test ./module/user_management
+//	DXLIB_MODULE_TEST_POSTGRES=127.0.0.1:<port> DXLIB_MODULE_TEST_POSTGRES_ADMIN_PASSWORD=... go test ./module/user_management
 //
 // Each test makes its own schema holding a plain user_password table (no column encryption: what is tested is
 // which rows the rehash writes, not how the value is stored). Without the variables they are skipped.

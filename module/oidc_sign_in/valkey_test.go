@@ -2,7 +2,7 @@ package oidc_sign_in
 
 // These tests run against a real Valkey, as tools/test-valkey.sh starts one:
 //
-//	DXLIB_MODULE_TEST_VALKEY=127.0.0.1:16379 DXLIB_MODULE_TEST_VALKEY_ADMIN_PASSWORD=... go test ./module/oidc_sign_in
+//	DXLIB_MODULE_TEST_VALKEY=127.0.0.1:<port> DXLIB_MODULE_TEST_VALKEY_ADMIN_PASSWORD=... go test ./module/oidc_sign_in
 //
 // The states are kept by an ACL user limited to its own key prefix and to the commands README lists for this package,
 // and the sessions by another limited to the session store's. Without the variables they are skipped.

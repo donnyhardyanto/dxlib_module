@@ -2,7 +2,7 @@ package oidc_sign_in
 
 // These tests run against a real PostgreSQL, as tools/test-postgres.sh starts one:
 //
-//	DXLIB_MODULE_TEST_POSTGRES=127.0.0.1:15432 DXLIB_MODULE_TEST_POSTGRES_ADMIN_PASSWORD=... go test ./module/oidc_sign_in
+//	DXLIB_MODULE_TEST_POSTGRES=127.0.0.1:<port> DXLIB_MODULE_TEST_POSTGRES_ADMIN_PASSWORD=... go test ./module/oidc_sign_in
 //
 // The name of the schema is fixed, so each test has a database of its own, with the tables of
 // user_management.PostgreSQLSchema. The store connects as a role that has only the grants README lists. Without the
