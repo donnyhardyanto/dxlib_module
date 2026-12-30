@@ -260,9 +260,10 @@ func (c *RedisConnection) probe(ctx context.Context, cred Credential, tlsConfig 
 	ctx, cancel := context.WithTimeout(ctx, orDefault(c.ProbeTimeout, 5*time.Second))
 	defer cancel()
 	cl := goredis.NewClient(&goredis.Options{Addr: c.Address, Username: cred.Username, Password: cred.Password, DB: c.DatabaseIndex,
-		TLSConfig: tlsConfig, PoolSize: 1, MaxRetries: -1, IdleCheckFrequency: -1})
-	// Close before classifying the error: after a failed dial go-redis starts a background redial that sleeps 1 s
-	// between tries until the pool is closed, and any delay here lets it dial and outlive the probe.
+		TLSConfig: tlsConfig, PoolSize: 2, MaxRetries: -1, IdleCheckFrequency: -1})
+	// PoolSize is 2 although one connection is made: go-redis starts a background redial once as many dials have
+	// failed as PoolSize, and it dials the server again and sleeps 1 s before it sees that the pool is closed. The
+	// probe dials once, so with 2 the redial never starts (BUG-077).
 	err := cl.Ping(ctx).Err()
 	_ = cl.Close()
 	if err == nil || IsAuthError(err) {

@@ -62,9 +62,40 @@ func TestRedisConnectionBacksOffAndLeavesNothingRunning(t *testing.T) {
 	if c.attempts < 10 {
 		t.Fatalf("only %d attempts made", c.attempts)
 	}
-	time.Sleep(50 * time.Millisecond)
+	// The limit stays below the 1 s that go-redis's background redial sleeps between two tries, so a redial left
+	// behind by an attempt is still found.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for runtime.NumGoroutine() > before+1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if after := runtime.NumGoroutine(); after > before+1 {
-		t.Fatalf("goroutines grew from %d to %d over %d failed attempts", before, after, c.attempts)
+		t.Fatalf("goroutines grew from %d to %d over %d failed attempts, and did not go down within 500 ms; running now:\n%s",
+			before, after, c.attempts, allStacks())
+	}
+}
+
+func allStacks() string {
+	buf := make([]byte, 4<<20)
+	return string(buf[:runtime.Stack(buf, true)])
+}
+
+// A failed trial connection does not make go-redis start its background redial, which would dial the server once
+// more and live up to 1 s longer than the attempt (BUG-077). One processor keeps a redial that was started from
+// running, and so from ending, before the stacks are read.
+func TestRedisFailedProbeStartsNoRedial(t *testing.T) {
+	addr := refusedAddress(t)
+	procs := runtime.GOMAXPROCS(1)
+	t.Cleanup(func() { runtime.GOMAXPROCS(procs) })
+	c := NewRedisConnection("x", addr, 0, "v", NewFixed(map[string]Credential{"v": {Username: "u", Password: "p", Version: "1"}}))
+	_, err := c.Command(context.Background(), "probe", "PING")
+	stacks := allStacks()
+	if err == nil || !strings.Contains(err.Error(), "connection refused") {
+		t.Fatalf("attempt on a closed port: %v", err)
+	}
+	for _, g := range strings.Split(stacks, "\n\n") {
+		if strings.Contains(g, "created by github.com/go-redis/redis/v8/internal/pool.(*ConnPool).dialConn") {
+			t.Fatalf("the failed attempt started go-redis's background redial:\n%s", g)
+		}
 	}
 }
 

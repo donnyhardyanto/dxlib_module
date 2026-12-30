@@ -2,6 +2,20 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-077: TestRedisConnectionBacksOffAndLeavesNothingRunning failed now and then, a failed Valkey attempt left a redial for 1 s
+
+- **Reported**: 2026-12-30. One run on a Linux machine: `goroutines grew from 4 to 6 over 12 failed attempts`. The next full run and 40
+  repeats passed.
+- **Cause**: `RedisConnection` tries a credential with a go-redis client of `PoolSize` 1. go-redis v8.11.5 starts a background redial
+  (`ConnPool.tryDial`) when as many dials have failed as `PoolSize`, so each failed attempt started one. When it ran before the client was
+  closed, it dialed the server once more and slept 1 s before it saw that the pool was closed. The test counted after 50 ms. In three
+  rounds of 640 failed attempts, 0, 1 and 2 left such a goroutine after 50 ms, and none after 1.25 s, so nothing was
+  left for good. An earlier change closed the client sooner, which made this rarer. The stacks of the reported run were not kept; its
+  count matches two such goroutines.
+- **Fixed**: 2026-12-30. The trial client has `PoolSize` 2. It dials once, so the redial does not start. The test waits up to 500 ms for the
+  count to go down, below the 1 s of the redial, and prints the stacks when it does not. Tests: `TestRedisFailedProbeStartsNoRedial`
+  (20 of 20 runs failed before the fix), `TestRedisConnectionBacksOffAndLeavesNothingRunning`.
+
 ## BUG-076: the filters of protected fields let a name with the table in front through
 
 - **Reported**: 2026-12-30, by the review of BUG-061.
