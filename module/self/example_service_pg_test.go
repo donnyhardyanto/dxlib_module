@@ -3,7 +3,7 @@ package self
 // A small service that follows the steps for a new service in docs/user-management.md. Keep the two the same.
 //
 // It runs against a real PostgreSQL, see privilege_refresh_pg_test.go. Without it the test is skipped. A map in memory
-// takes the place of Valkey, so the sign-in has no rate limit here; valkey_test.go tests that.
+// takes the place of Valkey, also for the rate limit of the sign-in; valkey_test.go tests the limit on a real one.
 
 import (
 	"bytes"
@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/donnyhardyanto/dxlib/api"
 	"github.com/donnyhardyanto/dxlib/app"
 	"github.com/donnyhardyanto/dxlib/databases"
+	"github.com/donnyhardyanto/dxlib/endpoint_rate_limiter"
 	"github.com/donnyhardyanto/dxlib/log"
 	"github.com/donnyhardyanto/dxlib/redis"
 	"github.com/donnyhardyanto/dxlib/secure_memory"
@@ -29,10 +31,48 @@ import (
 	"github.com/donnyhardyanto/dxlib/vault"
 	"github.com/donnyhardyanto/dxlib_module/v2/base"
 	"github.com/donnyhardyanto/dxlib_module/v2/module/user_management"
+	goredis "github.com/go-redis/redis/v8"
 	"github.com/google/uuid"
 )
 
-const exampleSuperadminPassword = "first password of the superadmin"
+const (
+	exampleSuperadminPassword = "first password of the superadmin"
+	exampleSignInAttempts     = 5
+)
+
+// exampleStore is a countingStore that also answers the commands of the rate limiter of dxlib. No key in it expires.
+type exampleStore struct{ countingStore }
+
+// EvalSha does what the script of the limiter does: keys are the attempts and the block of one address, and args[1] is
+// the number of attempts that pass.
+func (e exampleStore) EvalSha(_ context.Context, _ string, keys []string, args ...any) *goredis.Cmd {
+	if _, blocked := e.values[keys[1]]; blocked {
+		return goredis.NewCmdResult(int64(0), nil)
+	}
+	attempts, _ := strconv.Atoi(e.values[keys[0]])
+	attempts++
+	if attempts > args[1].(int) {
+		e.values[keys[1]] = "1"
+		delete(e.values, keys[0])
+		return goredis.NewCmdResult(int64(0), nil)
+	}
+	e.values[keys[0]] = strconv.Itoa(attempts)
+	return goredis.NewCmdResult(int64(1), nil)
+}
+
+func (e exampleStore) Exists(_ context.Context, keys ...string) *goredis.IntCmd {
+	var n int64
+	for _, key := range keys {
+		if _, ok := e.values[key]; ok {
+			n++
+		}
+	}
+	return goredis.NewIntResult(n, nil)
+}
+
+func (e exampleStore) TTL(context.Context, string) *goredis.DurationCmd {
+	return goredis.NewDurationResult(time.Minute, nil)
+}
 
 // exampleMenu is step 5: the privileges and the menu of the service, as a list in its code.
 var exampleMenu = user_management.MenuDefinition{
@@ -98,13 +138,18 @@ func startExampleService(t *testing.T) (string, *databases.DXDatabase) {
 		}
 	}
 
-	// Step 1: the configuration, the session store and the key of the passwords
+	// Step 1: the configuration, the session store, the rate limiter and the key of the passwords
 	setSystemConfiguration(t, utils.JSON{"sessions": utils.JSON{"session_ttl_in_seconds": 600}})
 	um := &user_management.ModuleUserManagement
 	saved := *um
 	t.Cleanup(func() { *um = saved })
-	store := countingStore{&memoryStore{values: map[string]string{}}}
+	store := exampleStore{countingStore{&memoryStore{values: map[string]string{}}}}
 	um.SessionRedis = &redis.DXRedis{NameId: "session", Connection: store, Connected: true}
+	savedLimiter := endpoint_rate_limiter.Manager.EndpointRateLimiter
+	t.Cleanup(func() { endpoint_rate_limiter.Manager.EndpointRateLimiter = savedLimiter })
+	endpoint_rate_limiter.Manager.Init("example-rate-limit", endpoint_rate_limiter.RateLimitConfig{
+		MaxAttempts: exampleSignInAttempts, TimeWindow: time.Minute, BlockDuration: time.Minute,
+	}, &redis.DXRedis{NameId: "rate-limit", Connection: store, Connected: true})
 	must(secure_memory.Manager.Store("example-password-key", []byte(uuid.NewString())))
 	t.Cleanup(func() { secure_memory.Manager.Delete("example-password-key") })
 
@@ -169,7 +214,9 @@ func startExampleService(t *testing.T) (string, *databases.DXDatabase) {
 		return api.DXAPIEndPointParameter{NameId: name, Type: types.APIParameterTypeInt64, IsMustExist: true}
 	}
 	signedIn := []api.DXAPIEndPointExecuteFunc{s.MiddlewareUserLoggedAndPrivilegeCheck}
-	post("/sign-in", []api.DXAPIEndPointParameter{text("user_login_id", true), text("user_login_password", true), text("organization_uid", false)}, s.SelfLoginV2, nil)
+	a.NewEndPoint("/sign-in", "", "/sign-in", http.MethodPost, api.EndPointTypeHTTPJSON, utilsHttp.RequestContentTypeApplicationJSON,
+		[]api.DXAPIEndPointParameter{text("user_login_id", true), text("user_login_password", true), text("organization_uid", false)},
+		s.SelfLoginV2, nil, nil, []api.DXAPIEndPointExecuteFunc{s.MiddlewareRequestRateLimitCheck}, nil, 0, "sign-in")
 	post("/sign-out", nil, s.SelfLogout, signedIn)
 	post("/profile", nil, s.SelfProfile, signedIn) // no privilege: open for each signed-in user
 	post("/user/create", []api.DXAPIEndPointParameter{text("loginid", true), text("email", true), text("fullname", true), text("phonenumber", true),
@@ -392,4 +439,13 @@ func TestExampleServiceOfTheDocument(t *testing.T) {
 
 	ann.want(http.StatusOK, "/sign-out", nil)
 	ann.want(http.StatusUnauthorized, "/profile", nil)
+
+	// The sign-in has a limit. It counts each request of the address, and three sign-ins came before. After the last
+	// attempt the right password is refused too.
+	wrong := utils.JSON{"user_login_id": "ann", "user_login_password": "wrong"}
+	for range exampleSignInAttempts - 3 {
+		nobody.want(http.StatusUnauthorized, "/sign-in", wrong)
+	}
+	nobody.want(http.StatusTooManyRequests, "/sign-in", wrong)
+	nobody.want(http.StatusTooManyRequests, "/sign-in", utils.JSON{"user_login_id": "ann", "user_login_password": "a password of ann"})
 }

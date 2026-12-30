@@ -141,7 +141,7 @@ Code: `module/self/self.go`, `module/self/rate_limit_key.go`, and in `module/use
 | A privilege for each endpoint that is not for all | `Privileges` of the endpoint | It is open for each signed-in user. |
 | A caller gives only the rights that the caller has | `CallerMustHoldGivenPrivileges = true` | A user who can give roles can give each right, also `EVERYTHING`. |
 | The last administrator stays | `ProtectedRoleNameIds` | The last user of the role can lose it, and nobody manages the service. |
-| A limit on the sign-in | `MiddlewareRequestRateLimitCheck` and a rate limit group on the sign-in endpoints | A password can be tried without a limit: `module/self` locks no account. |
+| A limit on the sign-in | `MiddlewareRequestRateLimitCheck` and a rate limit group on the sign-in endpoints, and the limiter of step 1 of part 5 | A password can be tried without a limit: `module/self` locks no account. |
 | The address of the proxy | `system.rate_limit.trusted_proxies` | Behind a proxy all users share one limit. |
 | Rules for a new password | `OnUserFormatPasswordValidation` | Each password is accepted. |
 | The new password goes to the user | `OnUserResetPassword`; `OnUserAfterCreate` for `UserCreateBulk`, where its request is nil | Nobody knows the password that the module made. |
@@ -152,13 +152,16 @@ Code: `module/self/self.go`, `module/self/rate_limit_key.go`, and in `module/use
 
 ## 5. Start a new service
 
-Code: `module/self/example_service_pg_test.go` does these steps. The functions are in `module/user_management`:
-`user_management_base.go`, `user_management_schema.go`, `user_management_menu_item.go`, `user_management_role_privilege.go`,
-`user_management_user.go`, `user_management_user_role_membership.go` and `user_management_startup.go`.
+Code: `module/self/example_service_pg_test.go` does these steps, with a map in memory in place of Valkey. The
+functions are in `module/user_management`: `user_management_base.go`, `user_management_schema.go`,
+`user_management_menu_item.go`, `user_management_role_privilege.go`, `user_management_user.go`,
+`user_management_user_role_membership.go` and `user_management_startup.go`.
 
 1. **Configuration.** Load the configuration `system` with `sessions.session_ttl_in_seconds`. Connect the database. Put the
    key for the passwords in `secure_memory`. Connect the stores: `SessionRedis` of `ModuleUserManagement` for the sessions,
-   `GlobalStoreRedis` of `DxmSelf` for the maintenance mode, and `PreKeyRedis` for the encrypted messages of part 2.
+   `GlobalStoreRedis` of `DxmSelf` for the maintenance mode, and `PreKeyRedis` for the encrypted messages of part 2. Start
+   the rate limiter: `endpoint_rate_limiter.Manager.Init` of dxlib, with its store and the number of attempts. The number 0
+   means no limit.
 2. **Settings, then `Init`.** Set the fields of `ModuleUserManagement` and `DxmSelf` of part 4, then call `Init` of both.
    `UserOrganizationMembershipType` must be set before. `Init` of `ModuleUserManagement` takes the `EncryptionKeyDef` with the
    name of the key of step 1. With nil, the service has no passwords.
@@ -176,7 +179,9 @@ Code: `module/self/example_service_pg_test.go` does these steps. The functions a
    - Set the vault of the app (`app.App.InitVault`), then call `AutoCreateUserSuperAdminPasswordIfNotExist`. It takes
      `SUPERADMIN_INITIAL_PASSWORD` from the vault. When the vault does not give one, it asks for a password on the terminal.
      A user with a password keeps it.
-7. **Endpoints.** Give each one the middleware and its privilege. The sign-in has the rate limit in place of these.
+7. **Endpoints.** Give each one the middleware and its privilege. The sign-in has `MiddlewareRequestRateLimitCheck`
+   and the name of a rate limit group in place of these. The limit counts each request of an address, also a good sign-in,
+   and then answers 429.
 8. **Start, sign in as superadmin, and make the users** (`UserCreateV2`). A role that `UserRoleMembershipCreate` gives must be
    a role of the organization: a row in `organization_role`. `UserCreate` and `UserCreateV2` do not ask for this row.
 
@@ -187,12 +192,16 @@ Code: `module/user_management/user_management_schema_postgresql.sql` (tables and
 
 1. **Look for a schema `user_management` that exists.** The text of `PostgreSQLSchema` leaves its tables as they are, so
    rename the old schema first. Keep it, with its rows, until step 8.
-2. **Make the new tables** and the root organization (steps 1 to 4 of part 5).
+2. **Make the new tables**, the root organization and the role without a privilege (steps 1 to 4 and the first point of
+   step 6 of part 5). Both get the id 1.
 3. **Copy the rows** in this order: organizations, users, roles, privileges, then the links. Keep the `uid` when other tables
    use it. When you keep the `id` too, set the counter of the `id` column past the highest one, because PostgreSQL does not
    do this for an `id` that a row brings.
-4. **Correct what the database refuses**: a double `loginid`, `identity_number`, role name or organization code or name, a
-   status other than the three, and a link to a row that is not there.
+   - The old organization with the id 1 needs another `id`, also in each row that names it, unless it is the root of all
+     organizations: then it takes the place of the one of step 2. The members of the id 1 reach every organization.
+   - The old role with the id 1 needs another `id` too, or `UserCreateBulk` gives it to each user without a `role_id`.
+4. **Correct what the database refuses**: a double `uid`, `loginid`, `identity_number`, role `nameid` or name, privilege
+   `nameid`, organization code or name, or link; a status other than the three; and a link to a row that is not there.
 5. **Passwords.** The module reads only its own form of a hash, encrypted in `user_password`. An old hash does not work
    there. Choose one:
    - `OnAuthenticateUser` of `DxmSelf` checks the old hash. The user must still have a row, the status `ACTIVE` and an
