@@ -47,6 +47,7 @@ Every change a consumer can notice, newest version first. A change on `main` tha
 
 | Version | Before | Now | Who is affected | What to do |
 | --- | --- | --- | --- | --- |
+| Unreleased | `user_management` read the table `menu_item` for the menu of a session, and had no function that fills it. Each service wrote SQL for it. | `MenuSynchronize` writes the privileges and the menu that a service lists in its code. `MenuItemCreate`, `MenuItemEdit`, `MenuItemMove`, `MenuItemDelete` and `MenuItemList` are the handlers of a menu page. The text of `PostgreSQLSchema()` has a new unique index, `menu_item_nameid_key`: two menu items that are not deleted cannot have the same `nameid`. | Nobody, until a service uses the functions. The index: a service that runs the text again. | See "Menu". Before you run the text again, look for a double `nameid`; the text fails on one, and that section has the query. |
 | Unreleased | When the global store did not answer, `self` took the system as not in maintenance, and the log said nothing (BUG-057). | A warning `SYSTEM_MODE_UNKNOWN` is in the log, at most once a minute. `RefuseWhenSystemModeUnknown` of `DxmSelf` is new and off. When it is on, each request of a signed-in user, each sign-in and `SelfSystemModeIsMaintenance` answer 503 `SYSTEM_MODE_UNKNOWN` then, also for a user who can set the mode. | A service whose global store fails or was never connected sees the warning. The 503: nobody, until a service sets it. | See "Maintenance mode when the global store fails". |
 | Unreleased | An edit in `user_management` did not see a field of `new` in capitals, such as `PARENT_ID` or `STATUS`, so it went around the checks of scope, circle and status (BUG-061). | `OrganizationEdit`, `OrganizationEditByUidHandler` and `UserEdit` read the names that they check in any letter case, also with the table name in front. Two fields for one column are answered 400 `FIELD_SENT_TWICE`. | A service whose `new` is a passthrough object, with clients that send such names. | Send column names in small letters, each one time. |
 | Unreleased | The filter of the fields that a request cannot set did not know a name with the table in front, such as `organization.is_deleted` or `user.status` in `new`. PostgreSQL refused such a name, with a 500 (BUG-076). | `rowfields.IsBuiltIn` and `Drop`, `user_management.IsBuiltInRowField` and `DropBuiltInRowFields`, and `SelfProfileEdit` compare the last part of the name. The field is ignored with a warning in the log, and the other fields are saved. This is so in the edits of an organization, a user, the own profile, and an app and a page of `module/webapp`. | A service whose `new` is a passthrough object, with clients that send such names, or that calls these functions with names that have a dot. | Send column names without the table. |
@@ -147,7 +148,8 @@ and 11 views. The module does not run it. The service does, in one transaction:
     um.Init(databaseNameId, passwordKeyDef) // nil for a service without passwords
     text, err := um.PostgreSQLSchema()
 
-The text can run again: it changes no row and no table that exists. It makes no rows. Make the root organization first,
+The text can run again: it changes no row and no table that exists. It fails, and changes nothing, when two menu items
+that are not deleted have the same `nameid` (see "Menu"). It makes no rows. Make the root organization first,
 so that it gets the id 1: its members reach every organization.
 
 Each view has a row for a deleted row of its table too. In `v_user`, the lists of organizations and roles and the columns
@@ -181,6 +183,7 @@ What the database refuses:
 - **Names that are taken**: `loginid` and `identity_number` of a user, `nameid` and `name` of a role, `nameid` of a
   privilege, `code` and `name` of an organization, `nameid` and `issuer_address` of an identity provider. A deleted row
   keeps its names. An empty identity number may repeat.
+- **A second menu item with the same `nameid`**. A deleted item does not count here, so its `nameid` is free again.
 - **A second live link**: the two membership tables, `organization_role`, `role_privilege` and `user_identity`. Deleted
   rows do not count here, so what was taken away can be given again.
 
@@ -239,6 +242,78 @@ Two rules are off until a service sets them, before it answers requests:
 
 Each refusal is a warning in the log, with the caller, the target and the role. A service that writes these tables itself,
 or calls the functions of a table such as `Role.RequestSoftDelete`, goes around both rules.
+
+## Menu (`module/user_management`)
+
+The menu is one tree in the table `menu_item`. A session has the items that its user can see in `menu_tree_root`. An item
+shows when the user has its privilege, or when an item below it shows. An item without a privilege is a group: it shows
+only for the items below it. The menu is no protection: each endpoint checks the privilege itself.
+
+**Apps.** There is no column for an app. Put the name of the app in front of the `nameid` of each privilege, for example
+`app-a.job.create`. A user whose roles have only privileges of `app-a` then sees no item of `app-b`. A user with
+`EVERYTHING` sees all apps. An item for all apps names a privilege without an app name.
+
+**At the start of a service**, `MenuSynchronize` writes the list of the service:
+
+    notInList, err := um.MenuSynchronize(ctx, &log.Log, user_management.MenuDefinition{
+        Privileges: []user_management.PrivilegeDefinition{
+            {NameId: "app-a.job.read", Name: "Read jobs"},
+        },
+        Items: []user_management.MenuItemDefinition{
+            {NameId: "app-a.jobs", Name: "Jobs", Items: []user_management.MenuItemDefinition{
+                {NameId: "app-a.jobs.list", Name: "All jobs", PrivilegeNameId: "app-a.job.read"},
+            }},
+        },
+        NameIdPrefix: "app-a.",
+    })
+
+- It writes what is missing or different, in one transaction. When nothing differs, it writes nothing. Two instances can
+  start at the same time.
+- The list wins. A listed item that a user changed, moved or deleted is again as in the list after the next start. A
+  deleted one comes back as a new row with another `id` and `uid`. The name and the description of a listed privilege
+  follow the list too.
+- An item without `ItemIndex` gets its position in the list, from 1.
+- It deletes nothing and gives no privilege to a role. `notInList` has the menu items and the privileges that are in the
+  database and not in the list. `NameIdPrefix` limits only this report; set it when more than one app has a menu in the
+  database.
+- It returns an error that names each fault, and writes nothing, when the list has an empty or double `nameid`, an empty
+  name or a `/` in the `nameid` of an item, when an item names a privilege that is not there, when the database has a
+  listed item two times, or when a listed privilege is marked as deleted. Such a privilege would give its rights back to
+  the roles that had it.
+
+**For a menu page**, these are handlers. `MenuItemEdit`, `MenuItemMove` and `MenuItemDelete` take the parameter `id`; the
+same names with `ByUid` take `uid`.
+
+| Handler | Parameters | Answer |
+| --- | --- | --- |
+| `MenuItemCreate` | `nameid`, `name`; as an option `parent_id` or `parent_uid`, `privilege_id` or `privilege_uid`, `item_index` | the `uid` |
+| `MenuItemEdit` | `new` with `name`, `privilege_id` or `privilege_uid` (null: no privilege), `item_index` | the saved item |
+| `MenuItemMove` | `new` with `parent_id` or `parent_uid` (null: the top level), as an option `item_index` | the saved item |
+| `MenuItemDelete` | none more | empty; the item is marked as deleted |
+| `MenuItemList` | none | all items that are not deleted, in the order of the menu, for any caller |
+
+| Refused | Answer |
+| --- | --- |
+| A parent that is deleted or does not exist | 422 `PARENT_MENU_ITEM_NOT_FOUND` |
+| A privilege that is deleted or does not exist | 422 `PRIVILEGE_NOT_FOUND` |
+| A `nameid` that another item has | 409 `MENU_ITEM_NAMEID_EXISTS` |
+| The delete of an item that has items below it | 409 `MENU_ITEM_HAS_CHILDREN` |
+| A move below the item itself or below an item under it | 400 `CIRCULAR_REFERENCE` |
+| Another `nameid` or another parent in an edit | 400 `MENU_ITEM_NAMEID_FIXED`, `MENU_ITEM_PARENT_FIXED` |
+| An empty `nameid` or name, or a `/` in the `nameid` | 400 `NAMEID_MISSING`, `NAME_MISSING`, `INVALID_NAMEID` |
+| An item that is deleted or does not exist | 404 `RECORD_NOT_FOUND` |
+
+`composite_nameid` is the path of `nameid`s with `/` between them, and `level` the number of items above the item. The
+functions above write both, also for the items below one that moves.
+
+**Live sessions** show a change of the menu after their next reload: when the rights of the user change, or at a new
+sign-in. A change of the menu alone makes no session reload.
+
+These functions need PostgreSQL, except `MenuItemList`. A service that writes `menu_item` itself, or calls
+`MenuItem.RequestSoftDelete`, goes around the checks. This query finds the double `nameid`s that stop the text of
+`PostgreSQLSchema()`:
+
+    SELECT nameid, count(*) FROM user_management.menu_item WHERE NOT is_deleted GROUP BY nameid HAVING count(*) > 1;
 
 ## Names a service sets for itself
 

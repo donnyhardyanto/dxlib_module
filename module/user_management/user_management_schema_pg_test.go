@@ -471,6 +471,11 @@ func TestPostgreSQLSchemaUniqueKeys(t *testing.T) {
 		s.refused(pgUniqueViolation, `INSERT INTO user_management.`+table+` (nameid, name) VALUES ('A', 'b')`)
 		s.refused(pgUniqueViolation, `INSERT INTO user_management.`+table+` (nameid, name) VALUES ('B', 'a')`)
 	}
+	// A menu item keeps its nameid until it is deleted
+	s.exec(`INSERT INTO user_management.menu_item (nameid, name) VALUES ('orders', 'Orders')`)
+	s.refused(pgUniqueViolation, `INSERT INTO user_management.menu_item (nameid, name) VALUES ('orders', 'Other')`)
+	s.exec(`UPDATE user_management.menu_item SET is_deleted = true`)
+	s.exec(`INSERT INTO user_management.menu_item (nameid, name) VALUES ('orders', 'Orders')`)
 }
 
 // A link that was taken away can be given again, through the module too; a second live one is stopped.

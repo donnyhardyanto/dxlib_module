@@ -19,6 +19,12 @@
 // A user, an organization, a role or a privilege that is marked as deleted gets no new link from a handler, and a deleted
 // role is no parent for another one. The edits of an organization and of a user read the names of the columns that they
 // check in any letter case. The edits of a role read their names in small letters only and ignore other fields.
+//
+// The menu is one tree in the database for all apps. An item shows to a user who has its privilege, so an item belongs to
+// an app through the nameid of that privilege, which has the name of the app in front (app-a.job.create). MenuItemCreate,
+// MenuItemEdit, MenuItemMove, MenuItemDelete and MenuItemList are the handlers of a menu page. MenuSynchronize writes the
+// privileges and the menu that a service lists in its code; the service calls it at its start. All of these but
+// MenuItemList need PostgreSQL.
 package user_management
 
 import (
