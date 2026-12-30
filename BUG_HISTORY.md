@@ -2,6 +2,20 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-086: on MariaDB two parts of the module named their tables in another way than dxlib
+
+- **Reported**: 2026-12-30, by a reading of the code after BUG-085.
+- **Cause**: MariaDB has no schemas, and dxlib names a table of a schema there with one name that has the dot in it, in the database of the
+  connection: `` `user_management.role` ``. `OrganizationIdsFragment`, `RoleNamesTextFragment` and `RoleNameidsTextFragment` of
+  `module/user_management`, and `Generate` of `module/form_number_management`, wrote `user_management.role` and
+  `form_number_management.form_number_counters` without the backticks. MariaDB then looks in a database with the name `user_management` or
+  `form_number_management`, and a service with one set of tables got error 1146. The tests did not show it: one made a database
+  `user_management` of its own, the others used a database with the name `form_number_management`.
+- **Fixed**: 2026-12-30. Both parts take the names from `QualifyTableNameForExec` of dxlib. Tests:
+  `TestMariaDBFragmentsLeaveOutWhatWasTakenAway`, `TestMariaDBContinuousKeepsCounting` and `TestMariaDBResetPerMonthStartsAgainInANewMonth` on
+  MariaDB, now with one set of tables in a database with another name; `TestMariaDBFragmentsNameTheTablesAsDxlibDoes` and
+  `TestMariaDBQueryNamesTheTableAsDxlibDoes` without a database.
+
 ## BUG-085: is_deleted was read as a Go bool only, which MariaDB and Oracle do not give
 
 - **Reported**: 2026-12-30, by a reading of the code after BUG-081.

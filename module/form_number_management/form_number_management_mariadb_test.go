@@ -16,6 +16,7 @@ import (
 
 	"github.com/donnyhardyanto/dxlib/base"
 	"github.com/donnyhardyanto/dxlib/databases"
+	"github.com/donnyhardyanto/dxlib/databases/db"
 	"github.com/donnyhardyanto/dxlib/log"
 	"github.com/donnyhardyanto/dxlib/utils"
 )
@@ -127,5 +128,13 @@ func TestMariaDBContinuousKeepsCounting(t *testing.T) {
 	}
 	if row["last_sequence"] != int64(42) {
 		t.Fatalf("FormNumberCounter reads %v, want last_sequence 42", row)
+	}
+}
+
+// BUG-086: the query names the table as dxlib does. This needs no MariaDB.
+func TestMariaDBQueryNamesTheTableAsDxlibDoes(t *testing.T) {
+	want := "INSERT INTO " + db.QualifyTableNameForExec(base.DXDatabaseTypeMariaDB, "form_number_management.form_number_counters") + " ("
+	if q := (&DxmFormNumberManagement{}).getMariaDBQuery(); !strings.Contains(q, want) {
+		t.Errorf("the query has no %q:\n%s", want, q)
 	}
 }
