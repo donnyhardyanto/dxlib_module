@@ -3,14 +3,18 @@ package user_management
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"sync"
 
 	"github.com/donnyhardyanto/dxlib/api"
 	"github.com/donnyhardyanto/dxlib/databases"
 	"github.com/donnyhardyanto/dxlib/log"
+	"github.com/donnyhardyanto/dxlib/tables"
 	"github.com/donnyhardyanto/dxlib/utils"
+	utilsJson "github.com/donnyhardyanto/dxlib/utils/json"
 )
 
 func (um *DxmUserManagement) RolePrivilegeCreate(aepr *api.DXAPIEndPointRequest) (err error) {
@@ -22,10 +26,14 @@ func (um *DxmUserManagement) RolePrivilegeCreate(aepr *api.DXAPIEndPointRequest)
 	if err != nil {
 		return err
 	}
-	_, err = um.RolePrivilege.DoCreate(aepr, map[string]any{
-		"role_id":      roleId,
-		"privilege_id": privilegeId,
-	})
+	if um.CallerMustHoldGivenPrivileges {
+		err = um.rolePrivilegeCreateHeld(aepr, roleId, privilegeId)
+	} else {
+		_, err = um.RolePrivilege.DoCreate(aepr, map[string]any{
+			"role_id":      roleId,
+			"privilege_id": privilegeId,
+		})
+	}
 	if err != nil {
 		return err
 	}
@@ -33,6 +41,56 @@ func (um *DxmUserManagement) RolePrivilegeCreate(aepr *api.DXAPIEndPointRequest)
 	if roleIdAsInt64, parseErr := strconv.ParseInt(roleId, 10, 64); parseErr == nil {
 		um.IncrementPrivilegeVersionForRole(aepr.Context, &aepr.Log, roleIdAsInt64)
 	}
+	return nil
+}
+
+// rolePrivilegeCreateHeld is DoCreate of RolePrivilege with the check of CallerMustHoldGivenPrivileges in the same
+// transaction. It answers as DoCreate does; keep the two the same when DoCreate changes.
+func (um *DxmUserManagement) rolePrivilegeCreateHeld(aepr *api.DXAPIEndPointRequest, roleIdText, privilegeIdText string) error {
+	const operation = "adding a privilege to a role"
+	t := um.RolePrivilege
+	roleId, roleErr := strconv.ParseInt(roleIdText, 10, 64)
+	privilegeId, privilegeErr := strconv.ParseInt(privilegeIdText, 10, 64)
+	if err := errors.Join(roleErr, privilegeErr); err != nil {
+		return api.NewAPIError(http.StatusUnprocessableEntity, "INVALID_ID", operation, err, "send role_id and privilege_id as whole numbers")
+	}
+	var uid string
+	err := databases.Manager.GetOrCreate(um.DatabaseNameId).Tx(aepr.Context, &aepr.Log, sql.LevelReadCommitted, func(dtx *databases.DXDatabaseTx) error {
+		// A deleted privilege is read too: a session does not leave it out
+		_, privilege, err := um.Privilege.TxGetById(dtx, privilegeId, "nameid")
+		if err != nil {
+			return err
+		}
+		if privilege == nil {
+			return api.NewAPIError(http.StatusUnprocessableEntity, "PRIVILEGE_NOT_FOUND", operation,
+				fmt.Errorf("there is no privilege with the id %d", privilegeId), "send the id of a privilege that exists")
+		}
+		nameId, err := utils.GetStringFromKV(privilege, "nameid")
+		if err != nil {
+			return err
+		}
+		if err = um.refuseGivenPrivileges(aepr, dtx, []string{nameId}, operation, "privilege "+nameId, roleId); err != nil {
+			return err
+		}
+		_, returning, err := t.TxInsertWithAudit(aepr, dtx, utils.JSON{"role_id": roleId, "privilege_id": privilegeId}, []string{t.FieldNameForRowUid})
+		switch {
+		case err == nil:
+		case databases.IsDuplicateKeyError(err):
+			return &tables.ErrInsertRefused{StatusCode: http.StatusConflict, Reason: tables.InsertRefusedReasonDuplicateKey, Table: t.GetFullTableName(), Err: err}
+		case databases.IsConstraintViolationError(err):
+			return &tables.ErrInsertRefused{StatusCode: http.StatusUnprocessableEntity, Reason: tables.InsertRefusedReasonConstraintViolation, Table: t.GetFullTableName(), Err: err}
+		default:
+			return err
+		}
+		uid, _ = returning[t.FieldNameForRowUid].(string)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	aepr.WriteResponseAsJSON(http.StatusOK, nil, utilsJson.Encapsulate(t.ResponseEnvelopeObjectName, utils.JSON{
+		t.FieldNameForRowUid: uid,
+	}))
 	return nil
 }
 

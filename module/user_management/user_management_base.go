@@ -10,6 +10,11 @@
 //
 // A service that keeps data of its own beside a role, in a table that links to role.id, sets OnRoleAfterCreate and
 // OnRoleAfterEdit. They run in the transaction that saves the role, so both are saved or neither is.
+//
+// Two rules are off until a service sets them. CallerMustHoldGivenPrivileges stops a caller from giving a right that the
+// caller does not have. ProtectedRoleNameIds keeps the last active user of an important role. The handlers check them; a
+// service that writes the tables itself, or calls the functions of a table such as Role.RequestSoftDelete, goes around
+// them.
 package user_management
 
 import (
@@ -108,6 +113,20 @@ type DxmUserManagement struct {
 	// edit that names no column of the role.
 	OnRoleAfterCreate func(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, role utils.JSON) (err error)
 	OnRoleAfterEdit   func(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, role utils.JSON) (err error)
+
+	// CallerMustHoldGivenPrivileges refuses with 403 PRIVILEGE_NOT_HELD_BY_CALLER a caller who gives a role that holds a
+	// privilege the caller does not have (UserRoleMembershipCreate, UserCreate, UserCreateV2, UserCreateBulk), or who adds
+	// such a privilege to a role (RolePrivilegeCreate). The rights are those in the database at that moment, for the
+	// user_id in LocalData; without one, or for a user who is not active, there are none. EVERYTHING counts as each
+	// privilege. The RolePrivilege...Insert functions, which a service calls at its start, have no caller and do not check.
+	CallerMustHoldGivenPrivileges bool
+
+	// ProtectedRoleNameIds are the nameids of roles that at least one active user of the service must keep. A change that
+	// takes such a role away from the last one is refused with 409 LAST_PROTECTED_ROLE_HOLDER
+	// (UserRoleMembershipSoftDelete, UserRoleMembershipHardDelete, UserSuspend, UserDelete, UserDeleteByUid, UserEdit,
+	// UserEditByUid, RoleDelete, RoleDeleteByUid), and a change of the nameid with 409 PROTECTED_ROLE_NAMEID (RoleEdit,
+	// RoleEditByUid). All organizations count together. The suspension or deletion of an organization is not checked.
+	ProtectedRoleNameIds []string
 }
 
 func (um *DxmUserManagement) SetPasswordHashMethod(method byte) {

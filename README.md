@@ -47,9 +47,12 @@ Every change a consumer can notice, newest version first. A change on `main` tha
 
 | Version | Before | Now | Who is affected | What to do |
 | --- | --- | --- | --- | --- |
+| Unreleased | `user_management` let a caller give any role and add any privilege to a role, also a right that the caller does not have. | `CallerMustHoldGivenPrivileges` of `DxmUserManagement` is new and off. When it is on, `UserRoleMembershipCreate`, `UserCreate`, `UserCreateV2`, `UserCreateBulk` and `RolePrivilegeCreate` answer 403 `PRIVILEGE_NOT_HELD_BY_CALLER` to a caller who does not have each privilege that is given. | Nobody, until a service sets it. | See "Rules for giving and taking roles". |
+| Unreleased | `user_management` let the last active user of an important role lose it, so that nobody could manage the service any more. | `ProtectedRoleNameIds` of `DxmUserManagement` is new and empty. A change that takes a role in it away from its last active user is answered 409 `LAST_PROTECTED_ROLE_HOLDER`, and a change of its nameid 409 `PROTECTED_ROLE_NAMEID`. | Nobody, until a service sets it. | See "Rules for giving and taking roles". |
+| Unreleased | `user_management` had no handler that deletes a role. A service called `Role.RequestSoftDelete` and raised the privilege versions itself. | `RoleDelete` (parameter `id`) and `RoleDeleteByUid` (parameter `uid`) mark a role as deleted and make the live sessions of its users reload. They answer 503 `ACCESS_CHANGE_NOT_SAVED` when the session store does not answer. | Nobody, until a service uses them. | Use them in place of `Role.RequestSoftDelete` and `Role.RequestSoftDeleteByUid`, which do not know the protected roles. |
 | Unreleased | `self` `SelfProfileEdit` wrote `loginid`, `status`, `must_change_password`, `loginid_sync_to`, `ldap_loginid`, `is_organic` and `is_avatar_exist` of `new` into the user's own row when the endpoint let them through (BUG-049). | These fields are dropped from `new`, in any letter case, and the names dropped are logged as a warning. The other fields are saved and the answer stays 200. Every other column is still written, the identity card columns and a service's own columns included. | A service whose `new` is a passthrough object or declares one of these fields. An endpoint that declares only other fields sees no change. | Declare in `new` only what a user may change. A service that lets users change their own login id does it in a handler of its own. |
 | Unreleased | `user_management` `PreKeyUnpack` and `PreKeyUnpackCaptcha` read the pre-key and never deleted it, so a copy of an encrypted message was accepted again, for up to five minutes after it was made, and one pre-key opened any number of new messages while it was in the store (BUG-048). | The first valid message deletes its pre-key. A second use, a copy included, gets `PREKEY_NOT_FOUND`, and so does the slower of two requests at the same time. When the delete fails, the message is refused with `PREKEY_NOT_DELETED`. A message that is not valid leaves the pre-key in place. | Clients of `SelfConfiguration` and `SelfPasswordChange`, which answer 422 to a second use and to a failed delete. Clients of `UserCreate`, which answers 404 `PREKEY_NOT_FOUND` to a second use, as it already did for an expired pre-key, and 500 to a failed delete. Services that call the two functions, for example in `api.OnE2EEPrekeyUnPack` for the sign-in handlers; a handler of your own that returns the error as it is answers like `UserCreate`. | A client gets a new pre-key for each message: also before it sends again after a network error, a wrong password, a refused new password or a wrong captcha. For `UserCreate` it gets a new pre-key and encrypts the password again after each refusal that follows the opening of the password: `INVALID_PASSWORD_FORMAT`, `USER_ALREADY_EXISTS`, or an error of the database or a callback. A request that is refused before that, for a missing mandatory parameter, the organization or the role, leaves the pre-key in place. The user of `PreKeyRedis` needs the right to run `DEL`. A service whose `api.OnE2EEPrekeyUnPack` reads the pre-key store itself is not covered: let it call these functions, or delete the pre-key there and go on only when the delete removed it. |
-| Unreleased | A role that was marked as deleted still gave its privileges at sign-in and at the reload of a session, because its memberships and its `role_privilege` rows stay (BUG-047). | `RegenerateSessionObject` skips a role that is deleted or has no row. It gives no privilege and is not in `user_role_memberships`. `permission_table.ReadGrants` leaves out a deleted role too. The links stay, so a role that is restored gives its privileges again. | Every service that deletes roles; users who hold a role that is deleted already lose its privileges at their next sign-in or reload. | A live session keeps the right until it is reloaded. Around `Role.RequestSoftDelete`, call `RaisePrivilegeVersionForRole` before it and refuse the request on an error, then call it again after it. In a transaction of your own, call it as the last step before the commit, roll back on an error, and call it again after the commit. Call it also after you restore a role. |
+| Unreleased | A role that was marked as deleted still gave its privileges at sign-in and at the reload of a session, because its memberships and its `role_privilege` rows stay (BUG-047). | `RegenerateSessionObject` skips a role that is deleted or has no row. It gives no privilege and is not in `user_role_memberships`. `permission_table.ReadGrants` leaves out a deleted role too. The links stay, so a role that is restored gives its privileges again. | Every service that deletes roles; users who hold a role that is deleted already lose its privileges at their next sign-in or reload. | A live session keeps the right until it is reloaded. `RoleDelete` ends that. Around `Role.RequestSoftDelete`, call `RaisePrivilegeVersionForRole` before it and refuse the request on an error, then call it again after it. In a transaction of your own, call it as the last step before the commit, roll back on an error, and call it again after the commit. Call it also after you restore a role. |
 | Unreleased | `OrganizationIdsFragment`, `RoleNamesTextFragment` and `RoleNameidsTextFragment` of `user_management` also listed an organization or a role that was taken away from the user (BUG-046). | They skip a membership that is marked as deleted, and an organization or a role that is itself marked as deleted. | Services that put these fragments in a view or a query of their own. | Make the view again with the new text: a view that exists keeps the old one. The organization fragment now reads `user_management.organization` too, so the owner of the view needs the right to read it. |
 | Unreleased | `user_management` had no callback for a role. A service with data of its own beside a role copied `RoleCreate` and the edit handlers to save both together. | `OnRoleAfterCreate` runs in `RoleCreate`, and `OnRoleAfterEdit` in `RoleEdit` and `RoleEditByUid`. Each gets the request, the open transaction and the saved role as `v_role` gives it. An error from it leaves no new role and no change, and goes to the caller. An edit that names no column of the role still sets its `last_modified_at` and user, and runs `OnRoleAfterEdit`. | Nobody, until a service sets one of them. | Set them before the service answers requests. Write your own table with the transaction you get. To refuse with a status of your own, return the error of `aepr.WriteResponseAndNewErrorf`. Never write a success answer: the handler does that after the commit. |
 | Unreleased | Each service wrote the tables of `user_management` by itself. | `DxmUserManagement.PostgreSQLSchema()` gives the SQL that makes them on PostgreSQL. The module does not run it. | A new service; an existing one sees no change. | See "Tables of user management". Do not run it on a database whose `user_management` tables have another origin: it leaves those tables as they are. |
@@ -184,6 +187,42 @@ Five of the tables are not used by `Init`:
 `is_deleted = false`, or a link that was removed still signs the person in. Nothing in this module writes these two
 tables, `user_photo_file` or `user_session_detail` yet, and nothing removes session rows past `expires_at`; the service
 does.
+
+## Rules for giving and taking roles (`module/user_management`)
+
+Two rules are off until a service sets them, before it answers requests:
+
+    um := &user_management.ModuleUserManagement
+    um.CallerMustHoldGivenPrivileges = true
+    um.ProtectedRoleNameIds = []string{"ADMINISTRATOR"}
+
+**`CallerMustHoldGivenPrivileges`**: a caller cannot give a right that the caller does not have.
+
+- It covers a role for a user (`UserRoleMembershipCreate`), the role of a new user (`UserCreate`, `UserCreateV2`,
+  `UserCreateBulk`) and a privilege for a role (`RolePrivilegeCreate`). The answer is 403
+  `PRIVILEGE_NOT_HELD_BY_CALLER` and names the missing privileges.
+- The rights of the caller are read from the database in the transaction of the write, not from the session: the
+  privileges of all roles of the user in every organization, without the deleted roles. A caller who is not active, or a
+  request without `user_id` in `LocalData`, has none.
+- `EVERYTHING` counts as each privilege. Only a caller who has it can give it.
+- `UserCreateBulk` stops at the refused line. The users of the lines before it stay.
+- Not covered: the `RolePrivilege...Insert` functions, which a service calls at its start without a caller, and
+  `UserActivate` and `UserUndelete`, after which a user has the earlier roles again.
+
+**`ProtectedRoleNameIds`**: at least one active user of the service keeps each of these roles.
+
+- 409 `LAST_PROTECTED_ROLE_HOLDER` is the answer of `UserRoleMembershipSoftDelete`, `UserRoleMembershipHardDelete`,
+  `UserSuspend`, `UserDelete`, `UserDeleteByUid`, and of `UserEdit` and `UserEditByUid` with a status other than `ACTIVE`,
+  when no active user would have the role after it. `RoleDelete` and `RoleDeleteByUid` give it when any active user has
+  the role.
+- All organizations count together. A role can lose its last user in one organization while a user in another one has it.
+- `RoleEdit` and `RoleEditByUid` answer 409 `PROTECTED_ROLE_NAMEID` to a change of the nameid.
+- The handlers lock the rows of the protected roles, so that two requests at the same time cannot take the last two users.
+- A nameid without a role protects nothing; each check then logs a warning.
+- Not covered: the suspension or deletion of an organization.
+
+Each refusal is a warning in the log, with the caller, the target and the role. A service that writes these tables itself,
+or calls the functions of a table such as `Role.RequestSoftDelete`, goes around both rules.
 
 ## Names a service sets for itself
 

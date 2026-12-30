@@ -123,7 +123,10 @@ func (um *DxmUserManagement) parseAndCreateUsersFromCSV(buf *bytes.Buffer, aepr 
 		}
 
 		// Create user
-		err = um.doUserCreate(aepr.Context, &aepr.Log, userData)
+		err = um.doUserCreate(aepr, userData)
+		if isGrantRefusal(err) {
+			return bulkGrantRefusal(err, lineNum)
+		}
 		if err != nil {
 			return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity, "",
 				"FAILED_TO_CREATE_USER_LINE_%d: %s", lineNum, err.Error())
@@ -195,7 +198,10 @@ func (um *DxmUserManagement) parseAndCreateUsersFromXLSX(buf *bytes.Buffer, aepr
 				continue
 			}
 
-			if err = um.doUserCreate(aepr.Context, &aepr.Log, userData); err != nil {
+			if err = um.doUserCreate(aepr, userData); err != nil {
+				if isGrantRefusal(err) {
+					return bulkGrantRefusal(err, rowIdx+2)
+				}
 				// Check for specific PostgreSQL errors
 				if strings.Contains(err.Error(), "invalid input syntax for type double precision") {
 					return aepr.WriteResponseAndNewErrorf(
@@ -250,7 +256,9 @@ func bulkUserColumnAsInt64(userData map[string]interface{}, column string) (valu
 }
 
 // Helper function to create a user with proper validation
-func (um *DxmUserManagement) doUserCreate(ctx context.Context, log *dxlibLog.DXLog, userData map[string]interface{}) error {
+func (um *DxmUserManagement) doUserCreate(aepr *api.DXAPIEndPointRequest, userData map[string]interface{}) error {
+	ctx, log := aepr.Context, &aepr.Log
+
 	// Validate required fields
 	loginid, ok := userData["loginid"].(string)
 	if !ok || loginid == "" {
@@ -364,6 +372,10 @@ func (um *DxmUserManagement) doUserCreate(ctx context.Context, log *dxlibLog.DXL
 		}
 		if existingUser != nil {
 			return errors.Errorf("user with loginid '%s' already exists", loginid)
+		}
+
+		if err = um.refuseGiveRole(aepr, tx, roleId, "new user "+loginid); err != nil {
+			return err
 		}
 
 		// Create user
@@ -577,6 +589,9 @@ func (um *DxmUserManagement) UserCreate(aepr *api.DXAPIEndPointRequest) (err err
 		}
 		if user != nil {
 			return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "USER_ALREADY_EXISTS", "USER_ALREADY_EXISTS:%v", loginId)
+		}
+		if err2 = um.refuseGiveRole(aepr, tx, roleId, "new user "+loginId); err2 != nil {
+			return err2
 		}
 		_, userReturning, err2 := um.User.TxInsertWithAudit(aepr, tx, p, []string{"id", "uid"})
 		if err2 != nil {
@@ -825,6 +840,12 @@ func (um *DxmUserManagement) UserCreateV2(aepr *api.DXAPIEndPointRequest) (err e
 			}
 		}
 
+		if hasOrganizationRole {
+			if err2 = um.refuseGiveRole(aepr, tx, roleId, "new user "+loginId); err2 != nil {
+				return err2
+			}
+		}
+
 		_, userReturning, err2 := um.User.TxInsertWithAudit(aepr, tx, p, []string{"id", "uid"})
 		if err2 != nil {
 			return err2
@@ -948,6 +969,11 @@ func (um *DxmUserManagement) DoUserEdit(aepr *api.DXAPIEndPointRequest, userId i
 	}
 
 	err = databases.Manager.GetOrCreate(um.DatabaseNameId).Tx(aepr.Context, &aepr.Log, sql.LevelReadCommitted, func(dtx *databases.DXDatabaseTx) (err2 error) {
+		if endsActiveStatus(newKeyValues) {
+			if err2 = um.refuseUserLoss(aepr, dtx, "suspending a user by an edit", userId); err2 != nil {
+				return err2
+			}
+		}
 		if len(newKeyValues) > 0 {
 			_, err2 = um.User.TxUpdateSimple(dtx, newKeyValues, utils.JSON{
 				t.FieldNameForRowId: userId,
@@ -1082,6 +1108,10 @@ func (um *DxmUserManagement) DoUserDelete(aepr *api.DXAPIEndPointRequest, userId
 			return errors.New("USER_IS_DELETED")
 		}
 		uid = user["uid"]
+
+		if err2 = um.refuseUserLoss(aepr, tx, "deleting a user", userId); err2 != nil {
+			return err2
+		}
 
 		// Guard: check if user can be deleted (e.g. no ongoing sub_tasks)
 		if um.OnUserBeforeDelete != nil {
@@ -1219,6 +1249,9 @@ func (um *DxmUserManagement) UserSuspend(aepr *api.DXAPIEndPointRequest) (err er
 		}
 		if userIsDeleted {
 			return errors.New("USER_IS_DELETED")
+		}
+		if err2 = um.refuseUserLoss(aepr, tx, "suspending a user", userId); err2 != nil {
+			return err2
 		}
 		_, err2 = um.User.TxUpdateSimple(tx, utils.JSON{
 			"status": UserStatusSuspended,

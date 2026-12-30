@@ -3,6 +3,7 @@ package user_management
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
 	"strings"
@@ -234,6 +235,9 @@ func (um *DxmUserManagement) RoleEditByUid(aepr *api.DXAPIEndPointRequest) (err 
 // the same when DoUpdateWithValidation changes. Only the removal of nil values is left out: data must hold none.
 func (um *DxmUserManagement) roleUpdate(aepr *api.DXAPIEndPointRequest, id int64, data utils.JSON) error {
 	t := um.Role
+	if err := um.refuseProtectedRoleRename(aepr, id, data); err != nil {
+		return err
+	}
 	if um.OnRoleAfterEdit == nil {
 		return t.DoUpdateWithValidation(aepr, id, data)
 	}
@@ -285,5 +289,77 @@ func (um *DxmUserManagement) roleUpdate(aepr *api.DXAPIEndPointRequest, id int64
 	aepr.WriteResponseAsJSON(http.StatusOK, nil, utilsJson.Encapsulate(t.ResponseEnvelopeObjectName, utils.JSON{
 		t.ResultObjectName: updatedRow,
 	}))
+	return nil
+}
+
+// RoleDelete marks the role with the parameter id as deleted, and makes the live sessions of its users reload. Its
+// memberships and privileges stay, and give no right while the role is deleted. A role of ProtectedRoleNameIds that an
+// active user has is refused. Role.RequestSoftDelete does neither.
+func (um *DxmUserManagement) RoleDelete(aepr *api.DXAPIEndPointRequest) (err error) {
+	_, id, err := aepr.GetParameterValueAsInt64(um.Role.FieldNameForRowId)
+	if err != nil {
+		return err
+	}
+	return um.roleDelete(aepr, id)
+}
+
+// RoleDeleteByUid is RoleDelete for the role with the parameter uid.
+func (um *DxmUserManagement) RoleDeleteByUid(aepr *api.DXAPIEndPointRequest) (err error) {
+	t := um.Role
+	_, uid, err := aepr.GetParameterValueAsString("uid")
+	if err != nil {
+		return err
+	}
+	_, row, err := t.GetByUidNotDeleted(aepr.Context, &aepr.Log, uid)
+	if err != nil {
+		return err
+	}
+	if row == nil {
+		return aepr.WriteResponseAndNewErrorf(http.StatusNotFound, "", "RECORD_NOT_FOUND:%s", uid)
+	}
+	id, err := utils.GetInt64FromKV(row, t.FieldNameForRowId)
+	if err != nil {
+		return err
+	}
+	return um.roleDelete(aepr, id)
+}
+
+func (um *DxmUserManagement) roleDelete(aepr *api.DXAPIEndPointRequest, id int64) error {
+	t := um.Role
+	err := databases.Manager.GetOrCreate(um.DatabaseNameId).Tx(aepr.Context, &aepr.Log, sql.LevelReadCommitted, func(dtx *databases.DXDatabaseTx) error {
+		err := um.refuseLastHolderLoss(aepr, dtx, "deleting a role", fmt.Sprintf("role %d", id),
+			func(roleId int64, _ roleMembership) bool { return roleId == id })
+		if err != nil {
+			return err
+		}
+		_, role, err := t.TxGetByIdNotDeleted(dtx, id, t.FieldNameForRowId)
+		if err != nil {
+			return err
+		}
+		if role == nil {
+			return aepr.WriteResponseAndNewErrorf(http.StatusNotFound, "", "RECORD_NOT_FOUND:%d", id)
+		}
+		// is_deleted comes after the audit fields, which drop it from data
+		data := utils.JSON{}
+		t.SetUpdateAuditFields(aepr, data)
+		data["is_deleted"] = true
+		if _, err = t.DXRawTable.TxUpdateById(dtx, id, data); err != nil {
+			return err
+		}
+		if err = um.RaisePrivilegeVersionForRole(dtx.Ctx, dtx.Log, id); err != nil {
+			return accessRemovalRefused(err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	// The live sessions of its users lose the role on their next request
+	if err = um.RaisePrivilegeVersionForRole(aepr.Context, &aepr.Log, id); err != nil {
+		return accessRemovalNotEnded(err, reloadByRoleUsers)
+	}
+
+	aepr.WriteResponseAsJSON(http.StatusOK, nil, nil)
 	return nil
 }

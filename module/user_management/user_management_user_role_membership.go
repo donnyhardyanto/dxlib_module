@@ -2,6 +2,7 @@ package user_management
 
 import (
 	"database/sql"
+	"fmt"
 	"net/http"
 
 	"github.com/donnyhardyanto/dxlib/api"
@@ -26,6 +27,10 @@ func (um *DxmUserManagement) UserRoleMembershipCreate(aepr *api.DXAPIEndPointReq
 	var userRoleMembershipId int64
 	var userRoleMembershipUid string
 	err = databases.Manager.GetOrCreate(um.DatabaseNameId).Tx(aepr.Context, &aepr.Log, sql.LevelReadCommitted, func(dtx *databases.DXDatabaseTx) error {
+		if err2 := um.refuseGiveRole(aepr, dtx, roleId, fmt.Sprintf("user %d", userId)); err2 != nil {
+			return err2
+		}
+
 		// Validate organization-role combination inside tx
 		_, _, err2 := um.OrganizationRoles.TxShouldSelectOne(dtx, nil, utils.JSON{
 			"organization_id": organizationId,
@@ -109,6 +114,10 @@ func (um *DxmUserManagement) UserRoleMembershipSoftDelete(aepr *api.DXAPIEndPoin
 			return err2
 		}
 
+		if err2 = um.refuseMembershipLoss(aepr, dtx, userRoleMembershipId, membershipUserId); err2 != nil {
+			return err2
+		}
+
 		if um.OnUserRoleMembershipBeforeSoftDelete != nil {
 			err2 = um.OnUserRoleMembershipBeforeSoftDelete(aepr, dtx, userRoleMembership)
 			if err2 != nil {
@@ -161,6 +170,10 @@ func (um *DxmUserManagement) UserRoleMembershipHardDelete(aepr *api.DXAPIEndPoin
 		}
 		membershipUserId, err2 = utils.GetInt64FromKV(userRoleMembership, "user_id")
 		if err2 != nil {
+			return err2
+		}
+
+		if err2 = um.refuseMembershipLoss(aepr, dtx, userRoleMembershipId, membershipUserId); err2 != nil {
 			return err2
 		}
 

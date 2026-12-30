@@ -150,8 +150,9 @@ func (um *DxmUserManagement) memberUserIds(ctx context.Context, l *dxlibLog.DXLo
 const accessRemovalOperation = "taking access away from a user who may be signed in"
 
 const (
-	reloadByEdit   = "edit the user"
-	reloadByDelete = "restore the user and delete the user again"
+	reloadByEdit      = "edit the user"
+	reloadByDelete    = "restore the user and delete the user again"
+	reloadByRoleUsers = "edit each user who had the role"
 )
 
 const nextWhenAccessRemovalKeepsFailing = "if it keeps failing, send the error_log_ref to the service's operator, who can find the full error in the log"
