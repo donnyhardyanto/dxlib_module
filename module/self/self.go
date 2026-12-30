@@ -47,6 +47,7 @@ import (
 	"github.com/donnyhardyanto/dxlib/utils/lv"
 	"github.com/donnyhardyanto/dxlib_module/v2/base"
 	"github.com/donnyhardyanto/dxlib_module/v2/lib"
+	"github.com/donnyhardyanto/dxlib_module/v2/module/internal/rowbool"
 	"github.com/donnyhardyanto/dxlib_module/v2/module/user_management"
 	"github.com/google/uuid"
 )
@@ -137,24 +138,10 @@ const sessionMustChangePassword = "user_must_change_password"
 
 const mustChangePasswordColumn = "must_change_password"
 
-// readMustChangePassword reads must_change_password of a user. dxlib gives a boolean column as a number or a text for a
-// database without a boolean type, and JSON makes a float64 of a number. NULL is false.
-func readMustChangePassword(user utils.JSON) (bool, error) {
-	value, isThere := user[mustChangePasswordColumn]
-	if isThere && value == nil {
-		return false, nil
-	}
-	if number, ok := value.(float64); ok {
-		return number != 0, nil
-	}
-	mustChange, err := utils.ConvertToBoolFromKV(user, mustChangePasswordColumn)
-	return mustChange, errors.Wrapf(err, "%s of the user does not say true or false", mustChangePasswordColumn)
-}
-
 // setMustChangePassword puts the mark of the user's row in the session. A row that does not say it is an error only with
 // RefuseUntilPasswordChanged; without it the session has no mark.
 func (s *DxmSelf) setMustChangePassword(sessionObject, userRow utils.JSON) error {
-	mustChange, err := readMustChangePassword(userRow)
+	mustChange, err := rowbool.Read(userRow, mustChangePasswordColumn)
 	if err == nil {
 		sessionObject[sessionMustChangePassword] = mustChange
 		return nil
@@ -174,7 +161,7 @@ func mustChangePassword(sessionObject utils.JSON) (bool, error) {
 	if _, isThere := user[mustChangePasswordColumn]; !isThere {
 		return false, nil
 	}
-	return readMustChangePassword(user)
+	return rowbool.Read(user, mustChangePasswordColumn)
 }
 
 // verifyPassword checks the password of a user who signs in. passwordId is read before the check, so it is never the id
@@ -2271,7 +2258,12 @@ func currentUserAndOrganization(aepr *api.DXAPIEndPointRequest, userId int64, or
 	if organization == nil {
 		return nil, nil, &endedAccess{http.StatusForbidden, "ORGANIZATION_NOT_FOUND", "ORGANIZATION_NOT_FOUND_ON_PRIVILEGE_REFRESH"}, "", nil
 	}
-	isDeleted, _ := organization["is_deleted"].(bool)
+	isDeleted := false
+	if _, isThere := organization["is_deleted"]; isThere { // without the column, the status says it
+		if isDeleted, err = rowbool.Read(organization, "is_deleted"); err != nil {
+			return nil, nil, nil, fmt.Sprintf("is_deleted of the organization %d", organizationId), err
+		}
+	}
 	organizationStatus, _ := utils.GetStringFromKV(organization, "status")
 	if isDeleted || organizationStatus == user_management.OrganizationStatusDeleted {
 		return nil, nil, &endedAccess{http.StatusForbidden, "ORGANIZATION_DELETED", "ORGANIZATION_IS_DELETED"}, "", nil

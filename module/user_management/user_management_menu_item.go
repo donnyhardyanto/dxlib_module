@@ -18,6 +18,7 @@ import (
 	"github.com/donnyhardyanto/dxlib/tables"
 	"github.com/donnyhardyanto/dxlib/utils"
 	utilsJson "github.com/donnyhardyanto/dxlib/utils/json"
+	"github.com/donnyhardyanto/dxlib_module/v2/module/internal/rowbool"
 )
 
 // The reason codes of the menu handlers.
@@ -75,9 +76,14 @@ func rowText(row utils.JSON, column string) string {
 	return s
 }
 
+// rowIsDeleted says whether a row is deleted. A row that was read without is_deleted is not; one whose is_deleted does not
+// say true or false is, so that nothing uses it.
 func rowIsDeleted(row utils.JSON) bool {
-	deleted, _ := row["is_deleted"].(bool)
-	return deleted
+	if _, isThere := row["is_deleted"]; !isThere {
+		return false
+	}
+	deleted, err := rowbool.Read(row, "is_deleted")
+	return deleted || err != nil
 }
 
 // idOrNull is the value of a column that links to a row; 0 is no link.

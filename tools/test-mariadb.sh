@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs the tests that need a real MariaDB (the form number counter of module/form_number_management and the
-# fragments of module/user_management) against a throwaway MariaDB container.
+# Runs the tests that need a real MariaDB (the form number counter of module/form_number_management, and the fragments
+# and the handlers of a user's state of module/user_management) against a throwaway MariaDB container.
 #
 #   tools/test-mariadb.sh [go test flags...]      e.g. tools/test-mariadb.sh -race -v
 #

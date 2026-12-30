@@ -292,7 +292,7 @@ func (um *DxmUserManagement) roleUpdate(aepr *api.DXAPIEndPointRequest, id int64
 	if row == nil {
 		return aepr.WriteResponseAndNewErrorf(http.StatusNotFound, "", "RECORD_NOT_FOUND:%d", id)
 	}
-	if isDeleted, ok := row["is_deleted"].(bool); ok && isDeleted {
+	if rowIsDeleted(row) {
 		return aepr.WriteResponseAndNewErrorf(http.StatusNotFound, "", "RECORD_NOT_FOUND:%d", id)
 	}
 

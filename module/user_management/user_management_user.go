@@ -24,6 +24,7 @@ import (
 	"github.com/donnyhardyanto/dxlib/utils/lv"
 	security "github.com/donnyhardyanto/dxlib/utils/security"
 	"github.com/donnyhardyanto/dxlib_module/v2/base"
+	"github.com/donnyhardyanto/dxlib_module/v2/module/internal/rowbool"
 	"github.com/tealeg/xlsx"
 )
 
@@ -1149,9 +1150,9 @@ func (um *DxmUserManagement) DoUserDelete(aepr *api.DXAPIEndPointRequest, userId
 		if user == nil {
 			return base.NewNotFoundError("USER_NOT_FOUND", "user", map[string]any{"id": userId})
 		}
-		userIsDeleted, ok := user["is_deleted"].(bool)
-		if !ok {
-			return errors.New("USER_IS_DELETED_NOT_FOUND")
+		userIsDeleted, err2 := rowbool.Read(user, "is_deleted")
+		if err2 != nil {
+			return errors.Wrap(err2, "USER_IS_DELETED_NOT_FOUND")
 		}
 		if userIsDeleted {
 			return errors.New("USER_IS_DELETED")
@@ -1292,9 +1293,9 @@ func (um *DxmUserManagement) UserSuspend(aepr *api.DXAPIEndPointRequest) (err er
 		if user == nil {
 			return base.NewNotFoundError("USER_NOT_FOUND", "user", map[string]any{"id": userId})
 		}
-		userIsDeleted, ok := user["is_deleted"].(bool)
-		if !ok {
-			return errors.New("USER_IS_DELETED_NOT_FOUND")
+		userIsDeleted, err2 := rowbool.Read(user, "is_deleted")
+		if err2 != nil {
+			return errors.Wrap(err2, "USER_IS_DELETED_NOT_FOUND")
 		}
 		if userIsDeleted {
 			return errors.New("USER_IS_DELETED")
@@ -1346,9 +1347,9 @@ func (um *DxmUserManagement) UserActivate(aepr *api.DXAPIEndPointRequest) (err e
 		if user == nil {
 			return base.NewNotFoundError("USER_NOT_FOUND", "user", map[string]any{"id": userId})
 		}
-		userIsDeleted, ok := user["is_deleted"].(bool)
-		if !ok {
-			return errors.New("USER_IS_DELETED_NOT_FOUND")
+		userIsDeleted, err2 := rowbool.Read(user, "is_deleted")
+		if err2 != nil {
+			return errors.Wrap(err2, "USER_IS_DELETED_NOT_FOUND")
 		}
 		if userIsDeleted {
 			return errors.New("USER_IS_DELETED")
@@ -1390,9 +1391,9 @@ func (um *DxmUserManagement) UserUndelete(aepr *api.DXAPIEndPointRequest) (err e
 		if user == nil {
 			return base.NewNotFoundError("USER_NOT_FOUND", "user", map[string]any{"id": userId})
 		}
-		userIsDeleted, ok := user["is_deleted"].(bool)
-		if !ok {
-			return errors.New("USER_IS_DELETED_NOT_FOUND")
+		userIsDeleted, err2 := rowbool.Read(user, "is_deleted")
+		if err2 != nil {
+			return errors.Wrap(err2, "USER_IS_DELETED_NOT_FOUND")
 		}
 		if !userIsDeleted {
 			return errors.New("USER_IS_NOT_DELETED")

@@ -2,6 +2,20 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-085: is_deleted was read as a Go bool only, which MariaDB and Oracle do not give
+
+- **Reported**: 2026-12-30, by a reading of the code after BUG-081.
+- **Cause**: dxlib gives a boolean column as a number on MariaDB and Oracle. There `UserDelete`, `UserSuspend`, `UserActivate` and
+  `UserUndelete` stopped with `USER_IS_DELETED_NOT_FOUND` for each user. `module/self` took a deleted organization as not deleted when its
+  status did not say `DELETED`. The menu handlers and the edit of a role had the same reading, without an effect: the menu handlers need
+  PostgreSQL, and the edit of a role does not find a deleted role.
+- **Fixed**: 2026-12-30. All of them read the column as a boolean, a number or a text; NULL is false. When `is_deleted` of an organization
+  says something else, the sign-in or the request gets 503, and the log names the column. Without the column, the status decides, as before.
+  Tests: `TestMariaDBUserStateHandlers` on MariaDB, `TestADeletedOrganizationForEachTypeOfABoolean`,
+  `TestADeletedMarkOfAnOrganizationThatCannotBeRead`, `TestAnOrganizationWithoutADeletedMark`, `TestRowIsDeletedReadsEachTypeOfABoolean`,
+  `TestTheMenuSeesADeletedPrivilegeAsANumber`.
+- **Limit**: the tests of the organization use a number and a text column on PostgreSQL. No test ran on Oracle.
+
 ## BUG-084: two runs of five other test scripts on one computer could not go at once
 
 - **Reported**: 2026-12-30, by a reading of the scripts after BUG-078. Two runs of each script at the same time then showed it: one stopped
