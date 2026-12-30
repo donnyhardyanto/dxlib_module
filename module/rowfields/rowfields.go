@@ -24,9 +24,10 @@ var builtInPrefixes = []string{"created_by_", "last_modified_by_", "deleted_"}
 
 // IsBuiltIn says whether name is a column the library sets itself (id, uid, is_deleted, created_at,
 // last_modified_at, created_by_*, last_modified_by_*, deleted_*), in any letter case: PostgreSQL folds an
-// unquoted name to lower case, and MariaDB and SQL Server ignore its case, so IS_DELETED reaches is_deleted.
+// unquoted name to lower case, and MariaDB and SQL Server ignore its case, so IS_DELETED reaches is_deleted. A name with
+// the table in front, such as organization.is_deleted, is judged by its last part, the column.
 func IsBuiltIn(name string) bool {
-	name = strings.ToLower(name)
+	name = strings.ToLower(name[strings.LastIndex(name, ".")+1:])
 	if builtInNames[name] {
 		return true
 	}

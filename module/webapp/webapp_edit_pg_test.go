@@ -104,6 +104,7 @@ func TestEditIgnoresBuiltInFields(t *testing.T) {
 				"created_by_user_nameid":       "forged-creator",
 				"last_modified_by_user_id":     "forged-id",
 				"Last_Modified_By_User_Nameid": "forged-modifier",
+				c.table + ".is_deleted":        true,
 			}}
 			if err := c.handler(aepr); err != nil {
 				t.Fatalf("edit failed: %v (status %d) %s", err, rec.Code, rec.Body.String())

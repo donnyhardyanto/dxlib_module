@@ -2,6 +2,18 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-076: the filters of protected fields let a name with the table in front through
+
+- **Reported**: 2026-12-30, by the review of BUG-061.
+- **Cause**: `rowfields.IsBuiltIn` (and so `Drop` and `user_management.DropBuiltInRowFields`) and the filter of the account columns in
+  `SelfProfileEdit` compared the whole name, so `organization.is_deleted` or `user.status` in `new` was not dropped. PostgreSQL refuses such
+  a name in an UPDATE, and the request got a 500. No database was found where the name reaches the column; SQL Server and Oracle
+  were not tested.
+- **Fixed**: 2026-12-30. The last part of the name is compared, so the field is dropped, with a warning in the log. Tests: `rowfields`
+  `TestIsBuiltInIgnoresCase` and `TestDrop`, `user_management` `TestDropBuiltInRowFields`, `self`
+  `TestSelfProfileEditFieldsAUserCanChange`, `webapp` `TestEditIgnoresBuiltInFields`.
+- **Limit**: on PostgreSQL `address.id` can also name the part `id` of a column of a composite type. It is dropped too.
+
 ## BUG-075: a caller could restore a user with more rights than the caller has
 
 - **Reported**: 2026-12-30, by a reading of module/user_management.

@@ -6,7 +6,8 @@ import (
 )
 
 // IsBuiltInRowField says whether name is a column the library sets itself (id, uid, is_deleted, created_at,
-// last_modified_at, created_by_*, last_modified_by_*, deleted_*), in any letter case. It is rowfields.IsBuiltIn.
+// last_modified_at, created_by_*, last_modified_by_*, deleted_*), in any letter case, also with the table name in front. It is
+// rowfields.IsBuiltIn.
 func IsBuiltInRowField(name string) bool {
 	return rowfields.IsBuiltIn(name)
 }

@@ -2883,11 +2883,11 @@ var accountFieldNames = map[string]bool{
 }
 
 // dropAccountFields removes the accountFieldNames from data, in any letter case since the database ignores the case of
-// a name, and returns the names removed, as sent, sorted.
+// a name, and also with the name of the table in front, and returns the names removed, as sent, sorted.
 func dropAccountFields(data utils.JSON) []string {
 	var dropped []string
 	for k := range data {
-		if accountFieldNames[strings.ToLower(k)] {
+		if accountFieldNames[strings.ToLower(k[strings.LastIndex(k, ".")+1:])] {
 			dropped = append(dropped, k)
 			delete(data, k)
 		}

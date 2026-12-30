@@ -164,6 +164,10 @@ func changedColumns(before, after map[string]any) []string {
 func TestSelfProfileEditFieldsAUserCanChange(t *testing.T) {
 	passthrough := api.DXAPIEndPointParameter{NameId: "new", Type: dxlibTypes.APIParameterTypeJSONPassthrough, IsMustExist: true}
 	upperCase := utils.JSON{}
+	withTable := utils.JSON{"fullname": "Other Name", "user.is_deleted": true, "User.Uid": "other-uid"}
+	for _, name := range profileEditAccountColumns {
+		withTable["user."+name] = profileEditSent[name]
+	}
 	profileColumns := []string{}
 	for name, value := range profileEditSent {
 		upperCase[strings.ToUpper(name)] = value
@@ -191,6 +195,7 @@ func TestSelfProfileEditFieldsAUserCanChange(t *testing.T) {
 			}}, profileEditSent, []string{"fullname"}},
 		{"the endpoint passes all fields through", passthrough, profileEditSent, profileColumns},
 		{"the endpoint passes all fields through, upper case names", passthrough, upperCase, profileColumns},
+		{"the endpoint passes all fields through, the table name in front", passthrough, withTable, []string{"fullname"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			readRow := newProfileEditUser(t)
