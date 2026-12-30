@@ -2,6 +2,19 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-049: a user could change the columns of the own account through the profile edit
+
+- **Reported**: 2026-12-29, by a reading of module/self.
+- **Cause**: `SelfProfileEdit` of `module/self/self.go` dropped from `new` only the columns that the library sets itself
+  (BUG-017) and wrote the rest. When a service took `new` as a passthrough object, or declared one of these columns, a
+  signed-in user could change the own `loginid`, `status`, `must_change_password`, `loginid_sync_to`, `ldap_loginid`,
+  `is_organic` and `is_avatar_exist`. An endpoint that declares only other fields was never open to this.
+- **Fixed**: 2026-12-30. `SelfProfileEdit` drops these seven columns, in any letter case, saves the rest and logs the names
+  dropped as a warning. The edit by an administrator (`UserEdit`, `UserEditByUid`) still writes them. Test:
+  `TestSelfProfileEditFieldsAUserCanChange`.
+- **Limit**: every other column is written, `identity_number`, `identity_type`, `address_on_identity_card` and the columns
+  of the service included. An endpoint must declare only what a user may change.
+
 ## BUG-048: a pre-key opened more than one message
 
 - **Reported**: 2026-12-29, by a reading of module/user_management.

@@ -2770,6 +2770,35 @@ func (s *DxmSelf) SelfProfile(aepr *api.DXAPIEndPointRequest) (err error) {
 	return nil
 }
 
+// accountFieldNames are the columns of a user that say who the account is and whether it can be used. An administrator
+// changes them (UserEdit, UserSuspend, UserActivate), or the library itself, never the user through the own profile.
+var accountFieldNames = map[string]bool{
+	"loginid":              true,
+	"status":               true,
+	"must_change_password": true,
+	"loginid_sync_to":      true,
+	"ldap_loginid":         true,
+	"is_organic":           true,
+	"is_avatar_exist":      true,
+}
+
+// dropAccountFields removes the accountFieldNames from data, in any letter case since the database ignores the case of
+// a name, and returns the names removed, as sent, sorted.
+func dropAccountFields(data utils.JSON) []string {
+	var dropped []string
+	for k := range data {
+		if accountFieldNames[strings.ToLower(k)] {
+			dropped = append(dropped, k)
+			delete(data, k)
+		}
+	}
+	sort.Strings(dropped)
+	return dropped
+}
+
+// SelfProfileEdit writes the fields of new to the row of the signed-in user. It ignores the columns that the library
+// sets itself and the columns of the account (accountFieldNames), with a warning in the log, whatever the endpoint
+// declares or passes through. Every other column is written: an endpoint declares only what a user may change.
 func (s *DxmSelf) SelfProfileEdit(aepr *api.DXAPIEndPointRequest) (err error) {
 	userId, err := utils.GetInt64FromKV(aepr.LocalData, "user_id")
 	if err != nil {
@@ -2781,6 +2810,9 @@ func (s *DxmSelf) SelfProfileEdit(aepr *api.DXAPIEndPointRequest) (err error) {
 	}
 	if dropped := user_management.DropBuiltInRowFields(newValues); len(dropped) > 0 {
 		aepr.Log.Warnf("SelfProfileEdit: ignored the built-in fields %v sent in new", dropped)
+	}
+	if dropped := dropAccountFields(newValues); len(dropped) > 0 {
+		aepr.Log.Warnf("SelfProfileEdit: ignored the account fields %v sent in new: a user cannot change them through the own profile", dropped)
 	}
 	err = user_management.ModuleUserManagement.User.DoEdit(aepr, userId, newValues)
 	if err != nil {
