@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -106,44 +107,125 @@ func TestAUserWhoMustChangeThePasswordCannotWorkBefore(t *testing.T) {
 }
 
 // RefuseUntilPasswordChanged is off by default. It holds for a session that is reloaded, for the one that is stored then,
-// and for one of an earlier version of this module, which has the mark only in its user.
+// and for one of an earlier version of this module, which has the mark only in its user. A database without a boolean type
+// gives the column as a number or a text.
 func TestTheRefusalUntilThePasswordChangeIsASetting(t *testing.T) {
-	for _, isOn := range []bool{false, true} {
-		t.Run(strconv.FormatBool(isOn), func(t *testing.T) {
-			s, store := newPrivilegeRefresh(t, "'en'")
-			if s.RefuseUntilPasswordChanged {
-				t.Fatal("the setting is on by default")
-			}
-			s.RefuseUntilPasswordChanged = isOn
-			execSQL(t, "ALTER TABLE %s.user ADD must_change_password boolean DEFAULT true")
-			request := func(what string, isRefused bool, privileges ...string) {
-				t.Helper()
-				aepr, rec := signedInRequest(privileges...)
-				err := s.MiddlewareUserLoggedAndPrivilegeCheck(aepr)
-				status := http.StatusOK
-				if isRefused {
-					status = http.StatusForbidden
+	for _, column := range []struct {
+		definition string
+		isMarked   bool
+	}{
+		{"boolean DEFAULT true", true},
+		{"boolean DEFAULT false", false},
+		{"boolean", false}, // NULL
+		{"bigint DEFAULT 1", true},
+		{"bigint DEFAULT 0", false},
+		{"text DEFAULT '1'", true},
+		{"text DEFAULT '0'", false},
+	} {
+		for _, isOn := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, setting %t", column.definition, isOn), func(t *testing.T) {
+				s, store := newPrivilegeRefresh(t, "'en'")
+				if s.RefuseUntilPasswordChanged {
+					t.Fatal("the setting is on by default")
 				}
-				if err != nil || rec.Code != status || strings.Contains(rec.Body.String(), "PASSWORD_CHANGE_REQUIRED") != isRefused {
-					t.Errorf("%s: error %v, status %d, answer %s, want %d", what, err, rec.Code, rec.Body.String(), status)
+				s.RefuseUntilPasswordChanged = isOn
+				execSQL(t, "ALTER TABLE %s.user ADD must_change_password "+column.definition)
+				request := func(what string, isRefused bool, privileges ...string) {
+					t.Helper()
+					aepr, rec := signedInRequest(privileges...)
+					err := s.MiddlewareUserLoggedAndPrivilegeCheck(aepr)
+					status := http.StatusOK
+					if isRefused {
+						status = http.StatusForbidden
+					}
+					if err != nil || rec.Code != status || strings.Contains(rec.Body.String(), "PASSWORD_CHANGE_REQUIRED") != isRefused {
+						t.Errorf("%s: error %v, status %d, answer %s, want %d", what, err, rec.Code, rec.Body.String(), status)
+					}
 				}
-			}
-			request("the reload", isOn, refreshTestKept)
-			request("the stored session", isOn, refreshTestKept)
-			request("an endpoint without a privilege", false)
+				isRefused := isOn && column.isMarked
+				request("the reload", isRefused, refreshTestKept)
+				request("the stored session", isRefused, refreshTestKept)
+				request("an endpoint without a privilege", false)
 
+				session := store.session(t)
+				if session[sessionMustChangePassword] != column.isMarked {
+					t.Errorf("%s of the session is %v, want %t", sessionMustChangePassword, session[sessionMustChangePassword], column.isMarked)
+				}
+				delete(session, sessionMustChangePassword)
+				storeRefreshTestSession(t, store, session)
+				request("a session of an earlier version", isRefused, refreshTestKept)
+			})
+		}
+	}
+}
+
+func storeRefreshTestSession(t *testing.T, store *memoryStore, session utils.JSON) {
+	t.Helper()
+	text, err := json.Marshal(session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.values[refreshTestSessionKey] = string(text)
+}
+
+// With RefuseUntilPasswordChanged, a user's row that does not say whether the password must change gives no session and no
+// access, and the error for the log names the column. Without the setting nothing changes.
+func TestAMarkOfAPasswordChangeThatCannotBeRead(t *testing.T) {
+	savedPack := api.OnE2EEPrekeyPack
+	t.Cleanup(func() { api.OnE2EEPrekeyPack = savedPack })
+	api.OnE2EEPrekeyPack = func(*api.DXAPIEndPointRequest, string, []byte, []byte, ...*lv.LV) (string, error) {
+		return "00", nil
+	}
+	const unreadable = "ALTER TABLE %s.user ADD must_change_password text DEFAULT 'unknown'"
+	check := func(t *testing.T, isOn bool, rec *httptest.ResponseRecorder, err error, reason string) {
+		t.Helper()
+		if !isOn {
+			if err != nil || rec.Code != http.StatusOK {
+				t.Errorf("without the setting: error %v, status %d, answer %s, want 200", err, rec.Code, rec.Body.String())
+			}
+			return
+		}
+		if err == nil || !strings.Contains(err.Error(), "must_change_password") {
+			t.Errorf("the error does not name the column: %v", err)
+		}
+		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), reason) {
+			t.Errorf("status %d, answer %s, want 503 %s", rec.Code, rec.Body.String(), reason)
+		}
+	}
+	for _, isOn := range []bool{false, true} {
+		for name, change := range map[string]string{"no column": "", "a text that is no boolean": unreadable} {
+			t.Run(fmt.Sprintf("the reload, %s, setting %t", name, isOn), func(t *testing.T) {
+				s, _ := newPrivilegeRefresh(t, "'en'")
+				s.RefuseUntilPasswordChanged = isOn
+				if change != "" {
+					execSQL(t, change)
+				}
+				aepr, rec := signedInRequest(refreshTestKept)
+				err := s.MiddlewareUserLoggedAndPrivilegeCheck(aepr)
+				check(t, isOn, rec, err, "SESSION_REFRESH_FAILED")
+			})
+		}
+		t.Run(fmt.Sprintf("a stored session, setting %t", isOn), func(t *testing.T) {
+			s, store := newPrivilegeRefresh(t, "'en'")
+			s.RefuseUntilPasswordChanged = isOn
 			session := store.session(t)
-			if _, ok := session[sessionMustChangePassword]; !ok {
-				t.Fatalf("the session has no %s", sessionMustChangePassword)
-			}
-			delete(session, sessionMustChangePassword)
-			text, err := json.Marshal(session)
-			if err != nil {
-				t.Fatal(err)
-			}
-			store.values[refreshTestSessionKey] = string(text)
-			request("a session of an earlier version", isOn, refreshTestKept)
+			session["privilege_version"] = 2
+			session["user"].(utils.JSON)["must_change_password"] = "unknown"
+			storeRefreshTestSession(t, store, session)
+			aepr, rec := signedInRequest(refreshTestKept)
+			err := s.MiddlewareUserLoggedAndPrivilegeCheck(aepr)
+			check(t, isOn, rec, err, "SESSION_REFRESH_FAILED")
 		})
+		for _, handler := range signInHandlers() {
+			t.Run(fmt.Sprintf("%s, setting %t", handler.name, isOn), func(t *testing.T) {
+				s, _ := newPrivilegeRefresh(t, "'en'")
+				s.RefuseUntilPasswordChanged = isOn
+				s.OnAuthenticateUser = authenticateTestUser
+				execSQL(t, unreadable)
+				rec, err := handler.call(t, s)
+				check(t, isOn, rec, err, handler.reason)
+			})
+		}
 	}
 }
 
@@ -166,7 +248,7 @@ func TestTheMarkOfAPasswordChangeDoesNotComeFromOnAuthenticateUser(t *testing.T)
 			if err := json.Unmarshal([]byte(store.values[store.lastWritten]), &session); err != nil {
 				t.Fatal(err)
 			}
-			if !mustChangePassword(session) {
+			if session[sessionMustChangePassword] != true {
 				t.Error("the session does not say that the user must change the password")
 			}
 		})

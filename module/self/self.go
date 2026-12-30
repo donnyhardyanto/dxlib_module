@@ -72,7 +72,8 @@ type DxmSelf struct {
 	// RefuseUntilPasswordChanged makes the middleware answer 403 PASSWORD_CHANGE_REQUIRED on each endpoint with a
 	// privilege to a user whose must_change_password is set, until the user has a new password. Such a user can sign in,
 	// and an endpoint without a privilege stays open: a service that sets it gives the change of the own password no
-	// privilege, or the user cannot get out. When it is false, the default, the user works on.
+	// privilege, or the user cannot get out. The table of the users must have the column: when it does not say true or
+	// false, there is no session, with 503. When the setting is false, the default, the user works on.
 	RefuseUntilPasswordChanged   bool
 	OnSystemSetToModeMaintenance func(ctx context.Context, l *log.DXLog) (err error)
 	OnSystemSetToModeNormal      func(ctx context.Context, l *log.DXLog) (err error)
@@ -134,18 +135,46 @@ func passwordIdOfSession(sessionObject utils.JSON) int64 {
 // can come from OnAuthenticateUser, without that column.
 const sessionMustChangePassword = "user_must_change_password"
 
-func setMustChangePassword(sessionObject, userRow utils.JSON) {
-	mustChange, _ := userRow["must_change_password"].(bool)
-	sessionObject[sessionMustChangePassword] = mustChange
+const mustChangePasswordColumn = "must_change_password"
+
+// readMustChangePassword reads must_change_password of a user. dxlib gives a boolean column as a number or a text for a
+// database without a boolean type, and JSON makes a float64 of a number. NULL is false.
+func readMustChangePassword(user utils.JSON) (bool, error) {
+	value, isThere := user[mustChangePasswordColumn]
+	if isThere && value == nil {
+		return false, nil
+	}
+	if number, ok := value.(float64); ok {
+		return number != 0, nil
+	}
+	mustChange, err := utils.ConvertToBoolFromKV(user, mustChangePasswordColumn)
+	return mustChange, errors.Wrapf(err, "%s of the user does not say true or false", mustChangePasswordColumn)
 }
 
-func mustChangePassword(sessionObject utils.JSON) bool {
-	mustChange, isKnown := sessionObject[sessionMustChangePassword].(bool)
-	if !isKnown { // an earlier version of this module made the session
-		user, _ := sessionObject["user"].(utils.JSON)
-		mustChange, _ = user["must_change_password"].(bool)
+// setMustChangePassword puts the mark of the user's row in the session. A row that does not say it is an error only with
+// RefuseUntilPasswordChanged; without it the session has no mark.
+func (s *DxmSelf) setMustChangePassword(sessionObject, userRow utils.JSON) error {
+	mustChange, err := readMustChangePassword(userRow)
+	if err == nil {
+		sessionObject[sessionMustChangePassword] = mustChange
+		return nil
 	}
-	return mustChange
+	if s.RefuseUntilPasswordChanged {
+		return err
+	}
+	return nil
+}
+
+func mustChangePassword(sessionObject utils.JSON) (bool, error) {
+	if mustChange, isKnown := sessionObject[sessionMustChangePassword].(bool); isKnown {
+		return mustChange, nil
+	}
+	// The session has no mark: an earlier version of this module made it, or the setting was off and the row did not say it
+	user, _ := sessionObject["user"].(utils.JSON)
+	if _, isThere := user[mustChangePasswordColumn]; !isThere {
+		return false, nil
+	}
+	return readMustChangePassword(user)
 }
 
 // verifyPassword checks the password of a user who signs in. passwordId is read before the check, so it is never the id
@@ -2112,11 +2141,13 @@ func (s *DxmSelf) CheckMaintenanceMode(aepr *api.DXAPIEndPointRequest, userEffec
 }
 
 // What the client is told when a session refresh fails: the version of the rights could not be read, the rights changed
-// and the new ones could not be loaded, or a reload that the client asked for (SelfLoginToken) failed.
+// and the new ones could not be loaded, a reload that the client asked for (SelfLoginToken) failed, or the user's row does
+// not say whether the password must change.
 const (
 	refreshCauseVersionUnknown = "the server could not check whether the rights changed"
 	refreshCauseReloadFailed   = "the rights changed and the server could not load the new ones"
 	refreshCauseSessionNotMade = "the server could not make the session with the user's current rights"
+	refreshCausePasswordMark   = "the server could not check whether the user must change the password"
 	refreshCauseLanguage       = "the language is saved, but the server could not put it in the session"
 )
 
@@ -2308,7 +2339,9 @@ func (s *DxmSelf) makeSession(aepr *api.DXAPIEndPointRequest, userId int64, sess
 	}
 	sessionObject["privilege_version"] = privilegeVersion
 	sessionObject[sessionPasswordId] = passwordId
-	setMustChangePassword(sessionObject, currentUser)
+	if err = s.setMustChangePassword(sessionObject, currentUser); err != nil {
+		return nil, refuseUnmadeSession(aepr, userId, signedIn, "setMustChangePassword", err)
+	}
 	return sessionObject, nil
 }
 
@@ -2475,7 +2508,9 @@ func (s *DxmSelf) MiddlewareUserLoggedAndPrivilegeCheck(aepr *api.DXAPIEndPointR
 		}
 		newSessionObject["privilege_version"] = currentPrivilegeVersion
 		newSessionObject[sessionPasswordId] = passwordId
-		setMustChangePassword(newSessionObject, freshUser)
+		if err = s.setMustChangePassword(newSessionObject, freshUser); err != nil {
+			return refuseFailedSessionRefresh(aepr, userId, refreshCausePasswordMark, "setMustChangePassword", err)
+		}
 		if allowed {
 			isStored := false
 			ttl, storeErr := sessionTTL()
@@ -2512,9 +2547,15 @@ func (s *DxmSelf) MiddlewareUserLoggedAndPrivilegeCheck(aepr *api.DXAPIEndPointR
 		}
 	}
 
-	if s.RefuseUntilPasswordChanged && len(aepr.EndPoint.Privileges) > 0 && mustChangePassword(sessionObject) {
-		aepr.WriteResponseAsErrorMessageNotLogged(http.StatusForbidden, "PASSWORD_CHANGE_REQUIRED", "NOT_ERROR:THE_USER_MUST_CHANGE_THE_PASSWORD_FIRST")
-		return nil
+	if s.RefuseUntilPasswordChanged && len(aepr.EndPoint.Privileges) > 0 {
+		mustChange, err := mustChangePassword(sessionObject)
+		if err != nil {
+			return refuseFailedSessionRefresh(aepr, userId, refreshCausePasswordMark, "mustChangePassword", err)
+		}
+		if mustChange {
+			aepr.WriteResponseAsErrorMessageNotLogged(http.StatusForbidden, "PASSWORD_CHANGE_REQUIRED", "NOT_ERROR:THE_USER_MUST_CHANGE_THE_PASSWORD_FIRST")
+			return nil
+		}
 	}
 
 	userEffectivePrivilegeIds, err := utils.GetVFromKV[utils.JSON](sessionObject, "user_effective_privilege_ids")

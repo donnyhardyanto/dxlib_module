@@ -120,7 +120,7 @@ menu.
 | 2 | The session is in the store. Its lifetime starts again. | 401; 503 `SESSION_REFRESH_FAILED` when the store does not answer |
 | 3 | The rights and the password did not change since the session was made. If the rights did, the user, the organization, the rights and the menu are read again. | 401 `SESSION_EXPIRED` after a new password; 403 `USER_SUSPENDED` or `ORGANIZATION_DELETED`; 503 when they cannot be read |
 | 4 | The organization is not suspended, or the endpoint only reads | 403 `ORGANIZATION_SUSPENDED` |
-| 5 | The user does not have to change the password, or the endpoint has no privilege. Only with `RefuseUntilPasswordChanged` (part 4). | 403 `PASSWORD_CHANGE_REQUIRED` |
+| 5 | The user does not have to change the password, or the endpoint has no privilege. Only with `RefuseUntilPasswordChanged` (part 4). | 403 `PASSWORD_CHANGE_REQUIRED`; 503 `SESSION_REFRESH_FAILED` when the user's row does not say it |
 | 6 | The system is not in maintenance, or the user has `GLOBAL.SET_MAINTENANCE_MODE` | 503 `SYSTEM_UNDER_MAINTENANCE` |
 | 7 | The user has one of the privileges of the endpoint. One is enough. | 403 |
 | 8 | The record is in the place of the user | The service checks this in its handler |

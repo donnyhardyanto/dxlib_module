@@ -30,9 +30,11 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
 - **Reported**: 2026-12-30, by a reading of module/self.
 - **Cause**: `UserResetPassword` and `UserCreateBulk` set `must_change_password`, and `module/self` did not look at it. Only the client could.
 - **Fixed**: 2026-12-30. `RefuseUntilPasswordChanged` of `DxmSelf` is new and off. With it, `MiddlewareUserLoggedAndPrivilegeCheck` answers 403
-  `PASSWORD_CHANGE_REQUIRED` on an endpoint with a privilege until the password is changed. Tests:
-  `TestAUserWhoMustChangeThePasswordCannotWorkBefore`, `TestTheRefusalUntilThePasswordChangeIsASetting`,
-  `TestTheMarkOfAPasswordChangeDoesNotComeFromOnAuthenticateUser`.
+  `PASSWORD_CHANGE_REQUIRED` on an endpoint with a privilege until the password is changed. The column counts as a boolean, a number or a
+  text, as MariaDB and Oracle give it. When it is missing or says something else, the sign-in or the request gets 503, and the log names the
+  column. Tests: `TestAUserWhoMustChangeThePasswordCannotWorkBefore`, `TestTheRefusalUntilThePasswordChangeIsASetting`,
+  `TestAMarkOfAPasswordChangeThatCannotBeRead`, `TestTheMarkOfAPasswordChangeDoesNotComeFromOnAuthenticateUser`.
+- **Limit**: the tests use a number and a text column on PostgreSQL. No test ran on MariaDB or Oracle.
 
 ## BUG-080: UserCreateBulk did not call the hook of a new role membership
 
