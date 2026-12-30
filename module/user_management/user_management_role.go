@@ -1,17 +1,18 @@
 package user_management
 
 import (
+	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
-	"strings"
 
 	"github.com/donnyhardyanto/dxlib/api"
 	"github.com/donnyhardyanto/dxlib/databases"
+	dxlibLog "github.com/donnyhardyanto/dxlib/log"
 	"github.com/donnyhardyanto/dxlib/utils"
 	utilsJson "github.com/donnyhardyanto/dxlib/utils/json"
+	"github.com/donnyhardyanto/dxlib_module/v2/base"
 )
 
 func (um *DxmUserManagement) RoleCreate(aepr *api.DXAPIEndPointRequest) (err error) {
@@ -40,9 +41,12 @@ func (um *DxmUserManagement) RoleCreate(aepr *api.DXAPIEndPointRequest) (err err
 
 	t := um.Role
 
-	_, parentRole, err := t.ShouldGetByUid(aepr.Context, &aepr.Log, parentRoleUid)
+	parentRole, isDeleted, err := um.parentRole(aepr, parentRoleUid)
 	if err != nil {
 		return err
+	}
+	if isDeleted {
+		return parentRoleNotFound(parentRoleUid)
 	}
 	parentId, err := utils.GetInt64FromKV(parentRole, "id")
 	if err != nil {
@@ -132,14 +136,12 @@ func (um *DxmUserManagement) RoleEdit(aepr *api.DXAPIEndPointRequest) (err error
 
 	}
 
-	organizationTypes, ok := newFieldValues["organization_types"].([]string)
+	organizationTypes, ok, err := organizationTypesText(aepr, newFieldValues)
+	if err != nil {
+		return err
+	}
 	if ok {
-		jsonBytes, err := json.Marshal(organizationTypes)
-		if err != nil {
-			return err
-		}
-		jsonString := string(jsonBytes)
-		p["organization_types"] = jsonString
+		p["organization_types"] = organizationTypes
 	}
 
 	err = um.roleUpdate(aepr, id, p)
@@ -186,14 +188,12 @@ func (um *DxmUserManagement) RoleEditByUid(aepr *api.DXAPIEndPointRequest) (err 
 		p["description"] = description
 	}
 
-	organizationTypes, ok := newFieldValues["organization_types"].([]string)
+	organizationTypes, ok, err := organizationTypesText(aepr, newFieldValues)
+	if err != nil {
+		return err
+	}
 	if ok {
-		jsonBytes, err := json.Marshal(organizationTypes)
-		if err != nil {
-			return err
-		}
-		jsonString := string(jsonBytes)
-		p["organization_types"] = jsonString
+		p["organization_types"] = organizationTypes
 	}
 
 	parentRoleUid, ok := newFieldValues["parent_uid"].(string)
@@ -204,22 +204,28 @@ func (um *DxmUserManagement) RoleEditByUid(aepr *api.DXAPIEndPointRequest) (err 
 				"CANNOT_REPARENT_SUPERADMIN", "Cannot change parent of superadmin role")
 		}
 
-		_, parentRole, err := t.ShouldGetByUid(aepr.Context, &aepr.Log, parentRoleUid)
+		parentRole, isDeleted, err := um.parentRole(aepr, parentRoleUid)
 		if err != nil {
 			return err
 		}
-
-		parentAbsPath, _ := utils.GetStringFromKV(parentRole, "absolute_path")
-		roleUid, _ := utils.GetStringFromKV(row, "uid")
-		if strings.Contains(parentAbsPath, "/"+roleUid) {
-			return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest,
-				"CIRCULAR_REFERENCE", "Cannot set parent: would create circular reference")
-		}
-
 		parentId, err := utils.GetInt64FromKV(parentRole, "id")
 		if err != nil {
 			return err
 		}
+		// The role's own parent sent back passes, also when it was deleted since
+		if currentId, err := utils.GetInt64FromKV(row, "parent_id"); isDeleted && (err != nil || currentId != parentId) {
+			return parentRoleNotFound(parentRoleUid)
+		}
+
+		makesCircle, err := um.roleParentMakesCircle(aepr.Context, &aepr.Log, id, parentId)
+		if err != nil {
+			return err
+		}
+		if makesCircle {
+			return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest,
+				"CIRCULAR_REFERENCE", "Cannot set parent: would create circular reference")
+		}
+
 		p["parent_id"] = parentId
 	}
 
@@ -228,6 +234,43 @@ func (um *DxmUserManagement) RoleEditByUid(aepr *api.DXAPIEndPointRequest) (err 
 		return err
 	}
 	return nil
+}
+
+// parentRole is the role with this uid, and says whether it is deleted. A role that is not there is an error, a 404.
+func (um *DxmUserManagement) parentRole(aepr *api.DXAPIEndPointRequest, uid string) (role utils.JSON, isDeleted bool, err error) {
+	_, role, err = um.Role.GetByUidNotDeletedAuto(aepr.Context, &aepr.Log, uid)
+	if err != nil || role != nil {
+		return role, false, err
+	}
+	_, role, err = um.Role.ShouldGetByUid(aepr.Context, &aepr.Log, uid)
+	return role, true, err
+}
+
+func parentRoleNotFound(uid string) error {
+	return base.NewNotFoundError("PARENT_ROLE_NOT_FOUND", "role", map[string]any{"uid": uid})
+}
+
+// roleParentMakesCircle says whether roleId is newParentId or one of its ancestors. It goes up through parent_id, which
+// each view of the roles has. A circle that is in the data already and does not hold roleId is not made by this edit.
+func (um *DxmUserManagement) roleParentMakesCircle(ctx context.Context, l *dxlibLog.DXLog, roleId, newParentId int64) (bool, error) {
+	seen := map[int64]bool{}
+	for current := newParentId; !seen[current]; {
+		if current == roleId {
+			return true, nil
+		}
+		seen[current] = true
+		_, row, err := um.Role.GetById(ctx, l, current, "id", "parent_id")
+		if err != nil {
+			return false, err
+		}
+		if row == nil || row["parent_id"] == nil {
+			return false, nil
+		}
+		if current, err = utils.GetInt64FromKV(row, "parent_id"); err != nil {
+			return false, err
+		}
+	}
+	return false, nil
 }
 
 // roleUpdate saves an edit of a role and answers with the saved row. Without OnRoleAfterEdit it is dxlib's

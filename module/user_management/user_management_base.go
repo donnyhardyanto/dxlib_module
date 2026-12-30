@@ -15,6 +15,9 @@
 // caller does not have. ProtectedRoleNameIds keeps the last active user of an important role. The handlers check them; a
 // service that writes the tables itself, or calls the functions of a table such as Role.RequestSoftDelete, goes around
 // them.
+//
+// A role or an organization that is marked as deleted counts as absent for a new user, and a deleted role for a user who
+// is there already and as a parent. An edit reads the names of the columns that it checks in any letter case.
 package user_management
 
 import (

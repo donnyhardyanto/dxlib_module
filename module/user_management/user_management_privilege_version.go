@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/donnyhardyanto/dxlib/api"
@@ -15,8 +16,15 @@ import (
 	goredis "github.com/go-redis/redis/v8"
 )
 
+const privilegeVersionKeyPrefix = "privilege_version:"
+
 func privilegeVersionKey(userId int64) string {
-	return fmt.Sprintf("privilege_version:%d", userId)
+	return fmt.Sprintf("%s%d", privilegeVersionKeyPrefix, userId)
+}
+
+// IsPrivilegeVersionKey says whether a key of SessionRedis is one of a privilege version, not one of a session.
+func IsPrivilegeVersionKey(key string) bool {
+	return strings.HasPrefix(key, privilegeVersionKeyPrefix)
 }
 
 // ReadOrInitUserPrivilegeVersion reads privilege_version:{userId} from SessionRedis.

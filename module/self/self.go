@@ -3,6 +3,9 @@
 //
 // The session has the menu of the user in menu_tree_root. The menu decides only what is shown. The protection is the
 // privilege check of the endpoint: an endpoint without privileges is open to each signed-in user, in the menu or not.
+//
+// During maintenance only a user with the privilege to set the mode gets through. When the global store does not give the
+// mode, a request goes on as in normal mode, with a warning in the log; RefuseWhenSystemModeUnknown refuses it.
 package self
 
 import (
@@ -62,11 +65,15 @@ type DxmSelf struct {
 	KeyGlobalStoreSystemMode              string
 	ValueGlobalStoreSystemModeMaintenance string
 	ValueGlobalStoreSystemModeNormal      string
-	OnSystemSetToModeMaintenance          func(ctx context.Context, l *log.DXLog) (err error)
-	OnSystemSetToModeNormal               func(ctx context.Context, l *log.DXLog) (err error)
-	OnInitialize                          func(s *DxmSelf) (err error)
-	OnAuthenticateUser                    func(aepr *api.DXAPIEndPointRequest, loginId string, password string, organizationUid string) (isSuccess bool, user utils.JSON, organization utils.JSON, err error)
-	OnCreateSessionObject                 func(aepr *api.DXAPIEndPointRequest, user utils.JSON, organization utils.JSON, originalSessionObject utils.JSON) (newSessionObject utils.JSON, err error)
+	// RefuseWhenSystemModeUnknown makes the middleware and the sign-in handlers answer 503 SYSTEM_MODE_UNKNOWN while
+	// the global store does not give the mode of the system. When it is false, the default, such a request goes on as in
+	// normal mode, and the log has a warning.
+	RefuseWhenSystemModeUnknown  bool
+	OnSystemSetToModeMaintenance func(ctx context.Context, l *log.DXLog) (err error)
+	OnSystemSetToModeNormal      func(ctx context.Context, l *log.DXLog) (err error)
+	OnInitialize                 func(s *DxmSelf) (err error)
+	OnAuthenticateUser           func(aepr *api.DXAPIEndPointRequest, loginId string, password string, organizationUid string) (isSuccess bool, user utils.JSON, organization utils.JSON, err error)
+	OnCreateSessionObject        func(aepr *api.DXAPIEndPointRequest, user utils.JSON, organization utils.JSON, originalSessionObject utils.JSON) (newSessionObject utils.JSON, err error)
 }
 
 func (s *DxmSelf) Init(databaseNameId string) {
@@ -89,6 +96,29 @@ func (s *DxmSelf) Init(databaseNameId string) {
     	PASSWORD_BLOCK=APPEND(SALT,SALT_METHOD,PASSWORD)
     	SALT_METHOD=1:SHA512,2:bcrypt
 */
+
+// withoutPasswordIsWrong turns the error of a user who has no password into the result of a wrong password, so that both
+// get the same answer. A user who signs in only with a provider or a passkey has none.
+func withoutPasswordIsWrong(isRight bool, err error) (bool, error) {
+	if errors.Is(err, user_management.ErrUserPasswordNotFound) {
+		return false, nil
+	}
+	return isRight, err
+}
+
+// refusePublicKey answers 400 for a public key of the client that is not hexadecimal or not a key.
+func refusePublicKey(aepr *api.DXAPIEndPointRequest, name string, cause error) error {
+	return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "INVALID_PUBLIC_KEY", "INVALID_PUBLIC_KEY:%s:%v", name, cause)
+}
+
+// loadedConfiguration is the data of a configuration that the service has loaded.
+func loadedConfiguration(name string) (utils.JSON, error) {
+	c := configuration.Manager.Configurations[name]
+	if c == nil || c.Data == nil {
+		return nil, errors.Errorf("CONFIGURATION_NOT_LOADED:%s: load it before the service takes requests", name)
+	}
+	return *c.Data, nil
+}
 
 func (s *DxmSelf) SelfPrelogin(aepr *api.DXAPIEndPointRequest) (err error) {
 	_, edA0PublicKeyAsHexString, err := aepr.GetParameterValueAsString("a0")
@@ -117,11 +147,11 @@ func (s *DxmSelf) SelfPrelogin(aepr *api.DXAPIEndPointRequest) (err error) {
 
 	ecdhA1PublicKeyAsBytes, err := hex.DecodeString(ecdhA1PublicKeyAsHexString)
 	if err != nil {
-		return err
+		return refusePublicKey(aepr, "ECDH_A1_PUBLIC_KEY", err)
 	}
 	ecdhA2PublicKeyAsByes, err := hex.DecodeString(ecdhA2PublicKeyAsHexString)
 	if err != nil {
-		return err
+		return refusePublicKey(aepr, "ECDH_A2_PUBLIC_KEY", err)
 	}
 
 	edB0PublicKeyAsBytes, edB0PrivateKeyAsBytes, err := ed25519.GenerateKey(nil)
@@ -145,13 +175,13 @@ func (s *DxmSelf) SelfPrelogin(aepr *api.DXAPIEndPointRequest) (err error) {
 
 	sharedKey1AsBytes, err := x25519.ComputeSharedSecret(ecdhB1PrivateKeyAsBytes[:], ecdhA1PublicKeyAsBytes)
 	if err != nil {
-		return err
+		return refusePublicKey(aepr, "ECDH_A1_PUBLIC_KEY", err)
 	}
 	sharedKey1AsHexString := hex.EncodeToString(sharedKey1AsBytes)
 
 	sharedKey2AsBytes, err := x25519.ComputeSharedSecret(ecdhB2PrivateKeyAsBytes[:], ecdhA2PublicKeyAsByes)
 	if err != nil {
-		return err
+		return refusePublicKey(aepr, "ECDH_A2_PUBLIC_KEY", err)
 	}
 	sharedKey2AsHexString := hex.EncodeToString(sharedKey2AsBytes)
 
@@ -161,7 +191,10 @@ func (s *DxmSelf) SelfPrelogin(aepr *api.DXAPIEndPointRequest) (err error) {
 	}
 	preKeyString := "PREKEY_" + uuidA.String()
 
-	configSystem := *configuration.Manager.Configurations["system"].Data
+	configSystem, err := loadedConfiguration("system")
+	if err != nil {
+		return err
+	}
 	configSystemSession, ok := configSystem["sessions"].(utils.JSON)
 	if !ok {
 		return errors.New(ErrorConfigSystemSessionsNotFound)
@@ -225,11 +258,11 @@ func (s *DxmSelf) SelfPreloginCaptcha(aepr *api.DXAPIEndPointRequest) (err error
 
 	ecdhA1PublicKeyAsBytes, err := hex.DecodeString(ecdhA1PublicKeyAsHexString)
 	if err != nil {
-		return err
+		return refusePublicKey(aepr, "ECDH_A1_PUBLIC_KEY", err)
 	}
 	ecdhA2PublicKeyAsByes, err := hex.DecodeString(ecdhA2PublicKeyAsHexString)
 	if err != nil {
-		return err
+		return refusePublicKey(aepr, "ECDH_A2_PUBLIC_KEY", err)
 	}
 
 	edB0PublicKeyAsBytes, edB0PrivateKeyAsBytes, err := ed25519.GenerateKey(nil)
@@ -253,13 +286,13 @@ func (s *DxmSelf) SelfPreloginCaptcha(aepr *api.DXAPIEndPointRequest) (err error
 
 	sharedKey1AsBytes, err := x25519.ComputeSharedSecret(ecdhB1PrivateKeyAsBytes[:], ecdhA1PublicKeyAsBytes)
 	if err != nil {
-		return err
+		return refusePublicKey(aepr, "ECDH_A1_PUBLIC_KEY", err)
 	}
 	sharedKey1AsHexString := hex.EncodeToString(sharedKey1AsBytes)
 
 	sharedKey2AsBytes, err := x25519.ComputeSharedSecret(ecdhB2PrivateKeyAsBytes[:], ecdhA2PublicKeyAsByes)
 	if err != nil {
-		return err
+		return refusePublicKey(aepr, "ECDH_A2_PUBLIC_KEY", err)
 	}
 	sharedKey2AsHexString := hex.EncodeToString(sharedKey2AsBytes)
 
@@ -272,7 +305,10 @@ func (s *DxmSelf) SelfPreloginCaptcha(aepr *api.DXAPIEndPointRequest) (err error
 	}
 	preKeyString := "PREKEY_" + uuidA.String()
 
-	configSystem := *configuration.Manager.Configurations["system"].Data
+	configSystem, err := loadedConfiguration("system")
+	if err != nil {
+		return err
+	}
 	configSystemSession, ok := configSystem["sessions"].(utils.JSON)
 	if !ok {
 		return errors.New(ErrorConfigSystemSessionsNotFound)
@@ -505,7 +541,10 @@ func (s *DxmSelf) SelfConfiguration(aepr *api.DXAPIEndPointRequest) (err error) 
 
 	lvMobileAppNameId := lvPayloadElements[0]
 
-	configExternalSystem := *configuration.Manager.Configurations["external_system"].Data
+	configExternalSystem, err := loadedConfiguration("external_system")
+	if err != nil {
+		return err
+	}
 	mobileAppConfiguration, ok := configExternalSystem["MOBILE_APP1"].(utils.JSON)
 	if !ok {
 		return errors.Errorf("GET_CONFIGURATION:MOBILE_APP_CONFIG_NOT_FOUND")
@@ -667,7 +706,7 @@ func (s *DxmSelf) SelfLogin(aepr *api.DXAPIEndPointRequest) (err error) {
 			return err
 		}
 
-		verificationResult, err = user_management.ModuleUserManagement.UserPasswordVerify(aepr.Context, &aepr.Log, userId, userPassword)
+		verificationResult, err = withoutPasswordIsWrong(user_management.ModuleUserManagement.UserPasswordVerify(aepr.Context, &aepr.Log, userId, userPassword))
 		if err != nil {
 			return err
 		}
@@ -699,7 +738,11 @@ func (s *DxmSelf) SelfLogin(aepr *api.DXAPIEndPointRequest) (err error) {
 	}
 
 	// Block login during maintenance mode for users without GLOBAL.SET_MAINTENANCE_MODE privilege
-	if s.SystemModeIsMaintenance(aepr.Context) {
+	isMaintenance, err := s.systemModeOrRefusal(aepr)
+	if err != nil {
+		return err
+	}
+	if isMaintenance {
 		userEffectivePrivilegeIds, ok := sessionObject["user_effective_privilege_ids"].(map[string]int64)
 		if ok {
 			_, hasMaintenancePrivilege := userEffectivePrivilegeIds[base.PrivilegeNameIdSetMaintenance]
@@ -852,7 +895,7 @@ func (s *DxmSelf) SelfLoginV2(aepr *api.DXAPIEndPointRequest) (err error) {
 			return err
 		}
 
-		verificationResult, err = user_management.ModuleUserManagement.UserPasswordVerify(aepr.Context, &aepr.Log, userId, userPassword)
+		verificationResult, err = withoutPasswordIsWrong(user_management.ModuleUserManagement.UserPasswordVerify(aepr.Context, &aepr.Log, userId, userPassword))
 		if err != nil {
 			return err
 		}
@@ -884,7 +927,11 @@ func (s *DxmSelf) SelfLoginV2(aepr *api.DXAPIEndPointRequest) (err error) {
 	}
 
 	// Block login during maintenance mode for users without GLOBAL.SET_MAINTENANCE_MODE privilege
-	if s.SystemModeIsMaintenance(aepr.Context) {
+	isMaintenance, err := s.systemModeOrRefusal(aepr)
+	if err != nil {
+		return err
+	}
+	if isMaintenance {
 		userEffectivePrivilegeIds, ok := sessionObject["user_effective_privilege_ids"].(map[string]int64)
 		if ok {
 			_, hasMaintenancePrivilege := userEffectivePrivilegeIds[base.PrivilegeNameIdSetMaintenance]
@@ -1048,7 +1095,7 @@ func (s *DxmSelf) SelfLoginCaptchaV3(aepr *api.DXAPIEndPointRequest) (err error)
 			return err
 		}
 
-		verificationResult, err = user_management.ModuleUserManagement.UserPasswordVerify(aepr.Context, &aepr.Log, userId, userPassword)
+		verificationResult, err = withoutPasswordIsWrong(user_management.ModuleUserManagement.UserPasswordVerify(aepr.Context, &aepr.Log, userId, userPassword))
 		if err != nil {
 			return err
 		}
@@ -1080,7 +1127,11 @@ func (s *DxmSelf) SelfLoginCaptchaV3(aepr *api.DXAPIEndPointRequest) (err error)
 	}
 
 	// Block login during maintenance mode for users without GLOBAL.SET_MAINTENANCE_MODE privilege
-	if s.SystemModeIsMaintenance(aepr.Context) {
+	isMaintenance, err := s.systemModeOrRefusal(aepr)
+	if err != nil {
+		return err
+	}
+	if isMaintenance {
 		userEffectivePrivilegeIds, ok := sessionObject["user_effective_privilege_ids"].(map[string]int64)
 		if ok {
 			_, hasMaintenancePrivilege := userEffectivePrivilegeIds[base.PrivilegeNameIdSetMaintenance]
@@ -1431,7 +1482,7 @@ func (s *DxmSelf) SelfLoginCaptcha(aepr *api.DXAPIEndPointRequest) (err error) {
 			return err
 		}
 
-		verificationResult, err = user_management.ModuleUserManagement.UserPasswordVerify(aepr.Context, &aepr.Log, userId, userPassword)
+		verificationResult, err = withoutPasswordIsWrong(user_management.ModuleUserManagement.UserPasswordVerify(aepr.Context, &aepr.Log, userId, userPassword))
 		if err != nil {
 			return err
 		}
@@ -1463,7 +1514,11 @@ func (s *DxmSelf) SelfLoginCaptcha(aepr *api.DXAPIEndPointRequest) (err error) {
 	}
 
 	// Block login during maintenance mode for users without GLOBAL.SET_MAINTENANCE_MODE privilege
-	if s.SystemModeIsMaintenance(aepr.Context) {
+	isMaintenance, err := s.systemModeOrRefusal(aepr)
+	if err != nil {
+		return err
+	}
+	if isMaintenance {
 		userEffectivePrivilegeIds, ok := sessionObject["user_effective_privilege_ids"].(map[string]int64)
 		if ok {
 			_, hasMaintenancePrivilege := userEffectivePrivilegeIds[base.PrivilegeNameIdSetMaintenance]
@@ -1702,7 +1757,7 @@ func (s *DxmSelf) SelfLoginCaptchaV2(aepr *api.DXAPIEndPointRequest) (err error)
 			return err
 		}
 
-		verificationResult, err = user_management.ModuleUserManagement.UserPasswordVerify(aepr.Context, &aepr.Log, userId, userPassword)
+		verificationResult, err = withoutPasswordIsWrong(user_management.ModuleUserManagement.UserPasswordVerify(aepr.Context, &aepr.Log, userId, userPassword))
 		if err != nil {
 			return err
 		}
@@ -1734,7 +1789,11 @@ func (s *DxmSelf) SelfLoginCaptchaV2(aepr *api.DXAPIEndPointRequest) (err error)
 	}
 
 	// Block login during maintenance mode for users without GLOBAL.SET_MAINTENANCE_MODE privilege
-	if s.SystemModeIsMaintenance(aepr.Context) {
+	isMaintenance, err := s.systemModeOrRefusal(aepr)
+	if err != nil {
+		return err
+	}
+	if isMaintenance {
 		userEffectivePrivilegeIds, ok := sessionObject["user_effective_privilege_ids"].(map[string]int64)
 		if ok {
 			_, hasMaintenancePrivilege := userEffectivePrivilegeIds[base.PrivilegeNameIdSetMaintenance]
@@ -1816,7 +1875,11 @@ func (s *DxmSelf) SelfLoginToken(aepr *api.DXAPIEndPointRequest) (err error) {
 	}
 
 	// Block login during maintenance mode for users without GLOBAL.SET_MAINTENANCE_MODE privilege
-	if s.SystemModeIsMaintenance(aepr.Context) {
+	isMaintenance, err := s.systemModeOrRefusal(aepr)
+	if err != nil {
+		return err
+	}
+	if isMaintenance {
 		userEffectivePrivilegeIds, ok := sessionObject["user_effective_privilege_ids"].(map[string]int64)
 		if ok {
 			_, hasMaintenancePrivilege := userEffectivePrivilegeIds[base.PrivilegeNameIdSetMaintenance]
@@ -1845,6 +1908,10 @@ func (s *DxmSelf) SelfLoginToken(aepr *api.DXAPIEndPointRequest) (err error) {
 // is missing (500 SESSION_CONFIGURATION_INVALID), the error holds an api.DXAPIError: the session may still be good. Any
 // other error means that the key has no usable session. No error holds the session key.
 func SessionKeyToSessionObject(aepr *api.DXAPIEndPointRequest, sessionKey string) (sessionObject utils.JSON, err error) {
+	// The read below sets the lifetime of the key. A privilege version must keep having none.
+	if user_management.IsPrivilegeVersionKey(sessionKey) {
+		return nil, aepr.WriteResponseAndNewErrorf(http.StatusUnauthorized, "SESSION_NOT_FOUND", "NOT_ERROR:SESSION_NOT_FOUND")
+	}
 	sessionKeyTTLAsDuration, err := sessionTTL()
 	if err != nil {
 		return nil, err
@@ -1958,28 +2025,18 @@ func CheckUserPrivilegeForEndPoint(aepr *api.DXAPIEndPointRequest, userEffective
 	return aepr.WriteResponseAndNewErrorf(http.StatusForbidden, "", "NOT_ERROR:USER_ROLE_PRIVILEGE_FORBIDDEN")
 }
 
+// CheckMaintenanceMode refuses the request during maintenance, unless the user has the privilege to set the mode, and
+// then checks the privileges of the endpoint. When the global store does not answer, see RefuseWhenSystemModeUnknown.
 func (s *DxmSelf) CheckMaintenanceMode(aepr *api.DXAPIEndPointRequest, userEffectivePrivilegeIds utils.JSON) (err error) {
-	globalStoreSystemValue, err := s.GlobalStoreRedis.Get(aepr.Context, s.KeyGlobalStoreSystem)
+	isMaintenance, err := s.systemModeOrRefusal(aepr)
 	if err != nil {
-		// if no key set, that means Normal mode
-		return CheckUserPrivilegeForEndPoint(aepr, userEffectivePrivilegeIds)
+		return err
 	}
-	modeAsAny, ok := globalStoreSystemValue[s.KeyGlobalStoreSystemMode]
-	if !ok {
-		// if no key set, that means Normal mode
-		return CheckUserPrivilegeForEndPoint(aepr, userEffectivePrivilegeIds)
-	}
-	modeValue, ok := modeAsAny.(string)
-	if !ok {
-		// if no key set, that means Normal mode
-		return CheckUserPrivilegeForEndPoint(aepr, userEffectivePrivilegeIds)
-	}
-	if modeValue != s.ValueGlobalStoreSystemModeMaintenance {
-		// if not Maintenance mode, then Normal mode
+	if !isMaintenance {
 		return CheckUserPrivilegeForEndPoint(aepr, userEffectivePrivilegeIds)
 	}
 	// The system now in maintenance mode
-	_, ok = userEffectivePrivilegeIds[base.PrivilegeNameIdSetMaintenance]
+	_, ok := userEffectivePrivilegeIds[base.PrivilegeNameIdSetMaintenance]
 	if !ok {
 		aepr.WriteResponseAsErrorMessageNotLogged(http.StatusServiceUnavailable, "SYSTEM_UNDER_MAINTENANCE", ErrorSystemUnderMaintenance)
 		// If the user has no PrivilegeNameIdSetMaintenance then false
@@ -2037,6 +2094,30 @@ func readStoredSession(ctx context.Context, sessionKey string, ttl time.Duration
 
 func storeSession(ctx context.Context, sessionKey string, sessionObject utils.JSON, ttl time.Duration) error {
 	return withoutSessionKey(user_management.ModuleUserManagement.SessionRedis.Set(ctx, sessionKey, sessionObject, ttl), sessionKey)
+}
+
+// replaceStoredSession stores the session only when its key is still in the store. isStored is false for a session that
+// ended meanwhile, for example with a sign-out: storing it would let it live again.
+func replaceStoredSession(ctx context.Context, sessionKey string, sessionObject utils.JSON, ttl time.Duration) (isStored bool, err error) {
+	value, err := json.Marshal(sessionObject)
+	if err != nil {
+		return false, withoutSessionKey(err, sessionKey)
+	}
+	store := user_management.ModuleUserManagement.SessionRedis
+	if store.Connection == nil {
+		return false, errors.Errorf("REDIS_NOT_CONNECTED:%s", store.NameId)
+	}
+	isStored, err = store.Connection.SetXX(ctx, sessionKey, value, ttl).Result()
+	return isStored, withoutSessionKey(err, sessionKey)
+}
+
+// endStoredSession deletes a session whose user has no access any more. When that fails, the session is refused again at
+// its next request, so the failure goes to the log only.
+func endStoredSession(aepr *api.DXAPIEndPointRequest, userId int64, sessionKey string) {
+	if err := deleteStoredSession(aepr.Context, sessionKey); err != nil {
+		aepr.Log.Warnf("SESSION_NOT_DELETED: the session of user %d, who has no access any more, is still in the session store; "+
+			"each request with it is refused: %v", userId, err)
+	}
 }
 
 func deleteStoredSession(ctx context.Context, sessionKey string) error {
@@ -2120,7 +2201,7 @@ func (s *DxmSelf) makeSession(aepr *api.DXAPIEndPointRequest, userId int64, sess
 	}
 	if ended != nil {
 		if signedIn {
-			_ = user_management.ModuleUserManagement.SessionRedis.Delete(aepr.Context, sessionKey)
+			endStoredSession(aepr, userId, sessionKey)
 		}
 		return nil, aepr.WriteResponseAndNewErrorf(ended.status, ended.reason, "NOT_ERROR:%s", strings.TrimPrefix(ended.detail, "NOT_ERROR:"))
 	}
@@ -2152,8 +2233,18 @@ func storeMadeSession(aepr *api.DXAPIEndPointRequest, userId int64, sessionKey s
 		aepr.WriteResponseAsInternalServerError("SESSION_CONFIGURATION_INVALID", err)
 		return err
 	}
-	if err = storeSession(aepr.Context, sessionKey, sessionObject, ttl); err != nil {
-		return refuseUnmadeSession(aepr, userId, signedIn, sessionStoreStep("Set"), err)
+	if !signedIn {
+		if err = storeSession(aepr.Context, sessionKey, sessionObject, ttl); err != nil {
+			return refuseUnmadeSession(aepr, userId, signedIn, sessionStoreStep("Set"), err)
+		}
+		return nil
+	}
+	isStored, err := replaceStoredSession(aepr.Context, sessionKey, sessionObject, ttl)
+	if err != nil {
+		return refuseUnmadeSession(aepr, userId, signedIn, sessionStoreStep("SetXX"), err)
+	}
+	if !isStored {
+		return aepr.WriteResponseAndNewErrorf(http.StatusUnauthorized, "SESSION_NOT_FOUND", "NOT_ERROR:SESSION_NOT_FOUND")
 	}
 	return nil
 }
@@ -2261,7 +2352,7 @@ func (s *DxmSelf) MiddlewareUserLoggedAndPrivilegeCheck(aepr *api.DXAPIEndPointR
 			return refuseFailedSessionRefresh(aepr, userId, refreshCauseReloadFailed, step, fetchErr)
 		}
 		if ended != nil {
-			_ = user_management.ModuleUserManagement.SessionRedis.Delete(aepr.Context, sessionKey)
+			endStoredSession(aepr, userId, sessionKey)
 			aepr.WriteResponseAsErrorMessageNotLogged(ended.status, ended.reason, ended.detail)
 			return nil
 		}
@@ -2275,14 +2366,20 @@ func (s *DxmSelf) MiddlewareUserLoggedAndPrivilegeCheck(aepr *api.DXAPIEndPointR
 		}
 		newSessionObject["privilege_version"] = currentPrivilegeVersion
 		if allowed {
-			configSystem := *configuration.Manager.Configurations["system"].Data
-			if configSystemSession, ok := configSystem["sessions"].(utils.JSON); ok {
-				if sessionKeyTTLAsInt, ok := configSystemSession["session_ttl_in_seconds"].(int); ok {
-					sessionKeyTTLAsDuration := time.Duration(sessionKeyTTLAsInt) * time.Second
-					_ = user_management.ModuleUserManagement.SessionRedis.Set(aepr.Context, sessionKey, newSessionObject, sessionKeyTTLAsDuration)
-				}
+			isStored := false
+			ttl, storeErr := sessionTTL()
+			if storeErr == nil {
+				isStored, storeErr = replaceStoredSession(aepr.Context, sessionKey, newSessionObject, ttl)
 			}
-			aepr.Log.Infof("Privilege version stale for user %d (session=%d, current=%d), session refreshed", userId, sessionPrivilegeVersion, currentPrivilegeVersion)
+			switch {
+			case storeErr != nil:
+				aepr.Log.Warnf("SESSION_NOT_STORED: the session of user %d with the new rights is not in the session store; "+
+					"this request uses the new rights, and the next one loads them again: %v", userId, storeErr)
+			case !isStored:
+				aepr.Log.Infof("The session of user %d ended while this request loaded the new rights; it is not stored again", userId)
+			default:
+				aepr.Log.Infof("Privilege version stale for user %d (session=%d, current=%d), session refreshed", userId, sessionPrivilegeVersion, currentPrivilegeVersion)
+			}
 		} else {
 			// OnCreateSessionObject has not run, so this object lacks the service's fields: the checks below use its
 			// rights to refuse the request, and the stored session stays stale for the next request to refresh.
@@ -2451,9 +2548,12 @@ func (s *DxmSelf) SelfUpdateLanguage(aepr *api.DXAPIEndPointRequest) (err error)
 	sessionObject["language"] = language
 
 	// Save updated session back to Redis
-	err = storeSession(aepr.Context, sessionKey, sessionObject, sessionKeyTTLAsDuration)
+	isStored, err := replaceStoredSession(aepr.Context, sessionKey, sessionObject, sessionKeyTTLAsDuration)
 	if err != nil {
-		return refuseFailedSessionRefresh(aepr, userId, refreshCauseLanguage, sessionStoreStep("Set"), err)
+		return refuseFailedSessionRefresh(aepr, userId, refreshCauseLanguage, sessionStoreStep("SetXX"), err)
+	}
+	if !isStored {
+		return aepr.WriteResponseAndNewErrorf(http.StatusUnauthorized, "SESSION_NOT_FOUND", "NOT_ERROR:SESSION_NOT_FOUND")
 	}
 
 	// Update aepr.LocalData for immediate effect
@@ -2519,7 +2619,7 @@ func (s *DxmSelf) SelfPasswordChange(aepr *api.DXAPIEndPointRequest) (err error)
 		}
 
 		// Verify old password using tx
-		verificationResult, err = user_management.ModuleUserManagement.TxUserPasswordVerify(tx, userId, userPasswordOld)
+		verificationResult, err = withoutPasswordIsWrong(user_management.ModuleUserManagement.TxUserPasswordVerify(tx, userId, userPasswordOld))
 		if err != nil {
 			return err
 		}
@@ -2584,7 +2684,7 @@ func (s *DxmSelf) SelfPasswordChangeV2(aepr *api.DXAPIEndPointRequest) (err erro
 		}
 
 		// Verify old password using tx
-		verificationResult, err = user_management.ModuleUserManagement.TxUserPasswordVerify(tx, userId, userPasswordOld)
+		verificationResult, err = withoutPasswordIsWrong(user_management.ModuleUserManagement.TxUserPasswordVerify(tx, userId, userPasswordOld))
 		if err != nil {
 			return err
 		}
@@ -2678,6 +2778,11 @@ func (s *DxmSelf) SelfAvatarUpdateFileContentBase64(aepr *api.DXAPIEndPointReque
 	return nil
 }
 
+// avatarNotFound answers 400 SELF_AVATAR_NOT_FOUND. The cause is in the error, which goes to the log.
+func avatarNotFound(aepr *api.DXAPIEndPointRequest, cause error) error {
+	return fmt.Errorf("%w: %w", aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "", "SELF_AVATAR_NOT_FOUND"), cause)
+}
+
 func (s *DxmSelf) SelfAvatarDownloadSource(aepr *api.DXAPIEndPointRequest) (err error) {
 	user, err := utils.GetVFromKV[utils.JSON](aepr.LocalData, "user")
 	if err != nil {
@@ -2690,7 +2795,7 @@ func (s *DxmSelf) SelfAvatarDownloadSource(aepr *api.DXAPIEndPointRequest) (err 
 	filename := userUid + ".webp"
 	err = s.Avatar.DownloadSource(aepr, filename)
 	if err != nil {
-		return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "", "SELF_AVATAR_NOT_FOUND")
+		return avatarNotFound(aepr, err)
 	}
 
 	return nil
@@ -2709,7 +2814,7 @@ func (s *DxmSelf) SelfAvatarDownloadSmall(aepr *api.DXAPIEndPointRequest) (err e
 	err = s.Avatar.DownloadProcessedImage(aepr, "small", filename)
 	if err != nil {
 		aepr.SuppressLogDump = true
-		return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "", "SELF_AVATAR_NOT_FOUND")
+		return avatarNotFound(aepr, err)
 	}
 	return nil
 }
@@ -2727,7 +2832,7 @@ func (s *DxmSelf) SelfAvatarDownloadMedium(aepr *api.DXAPIEndPointRequest) (err 
 	err = s.Avatar.DownloadProcessedImage(aepr, "medium", filename)
 	if err != nil {
 		aepr.SuppressLogDump = true
-		return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "", "SELF_AVATAR_NOT_FOUND")
+		return avatarNotFound(aepr, err)
 	}
 	return nil
 }
@@ -2745,7 +2850,7 @@ func (s *DxmSelf) SelfAvatarDownloadBig(aepr *api.DXAPIEndPointRequest) (err err
 	err = s.Avatar.DownloadProcessedImage(aepr, "big", filename)
 	if err != nil {
 		aepr.SuppressLogDump = true
-		return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "", "SELF_AVATAR_NOT_FOUND")
+		return avatarNotFound(aepr, err)
 	}
 	return nil
 }
@@ -2991,31 +3096,64 @@ func (s *DxmSelf) SelfUserMessageAllIsReadSetToTrue(aepr *api.DXAPIEndPointReque
 	return nil
 }
 
+// SystemModeIsMaintenance says whether the system is in maintenance. It is false, with a warning in the log, when the
+// global store does not answer, also with RefuseWhenSystemModeUnknown.
 func (s *DxmSelf) SystemModeIsMaintenance(ctx context.Context) (isMaintenance bool) {
-	globalStoreSystemValue, err := s.GlobalStoreRedis.Get(ctx, s.KeyGlobalStoreSystem)
+	isMaintenance, err := s.readSystemMode(ctx)
 	if err != nil {
-		return false
+		s.warnSystemModeUnknown(&log.Log, "SystemModeIsMaintenance", err)
 	}
-	modeAsAny, ok := globalStoreSystemValue[s.KeyGlobalStoreSystemMode]
-	if !ok {
-		// if no key set, that means Normal mode
-		return false
-	}
-	modeValue, ok := modeAsAny.(string)
-	if !ok {
-		// if no key set, that means Normal mode
-		return false
-	}
-	if modeValue != s.ValueGlobalStoreSystemModeMaintenance {
-		// if not Maintenance mode, then Normal mode
-		return false
-	}
+	return isMaintenance
+}
 
-	return true
+// readSystemMode reads the mode from the global store. A system without a mode is not in maintenance. An error is a
+// store that did not answer or a value that is not JSON.
+func (s *DxmSelf) readSystemMode(ctx context.Context) (isMaintenance bool, err error) {
+	system, err := s.GlobalStoreRedis.Get(ctx, s.KeyGlobalStoreSystem)
+	if err != nil {
+		return false, err
+	}
+	mode, ok := system[s.KeyGlobalStoreSystemMode].(string)
+	return ok && mode == s.ValueGlobalStoreSystemModeMaintenance, nil
+}
+
+// systemModeOrRefusal is readSystemMode for a request. When the mode cannot be read, it answers 503 SYSTEM_MODE_UNKNOWN
+// and returns the error if RefuseWhenSystemModeUnknown is on; if not, the mode counts as normal.
+func (s *DxmSelf) systemModeOrRefusal(aepr *api.DXAPIEndPointRequest) (isMaintenance bool, err error) {
+	isMaintenance, err = s.readSystemMode(aepr.Context)
+	if err == nil {
+		return isMaintenance, nil
+	}
+	if !s.RefuseWhenSystemModeUnknown {
+		s.warnSystemModeUnknown(&aepr.Log, "a request", err)
+		return false, nil
+	}
+	err = newSessionServerFault("SYSTEM_MODE_UNKNOWN",
+		"reading whether the system is in maintenance",
+		"the server could not read the mode of the system from its global store",
+		"send the request again in a moment; "+nextWhenItKeepsFailing,
+		"GlobalStoreRedis.Get", err)
+	aepr.WriteResponseAsInternalServerError("SYSTEM_MODE_UNKNOWN", err)
+	return false, err
+}
+
+// systemModeWarnings limits the warning to one each minute for the requests and one for SystemModeIsMaintenance: each
+// request reads the mode.
+var systemModeWarnings = &rateLimitWarningThrottle{interval: time.Minute}
+
+func (s *DxmSelf) warnSystemModeUnknown(l *log.DXLog, reader string, cause error) {
+	if systemModeWarnings.allow(reader) {
+		l.Warnf("SYSTEM_MODE_UNKNOWN: the global store did not give the mode of the system (key %q), so %s goes on as in normal mode, "+
+			"also during maintenance; check the global store, or set RefuseWhenSystemModeUnknown to answer 503 instead; "+
+			"this warning comes at most once a minute: %v", s.KeyGlobalStoreSystem, reader, cause)
+	}
 }
 
 func (s *DxmSelf) SelfSystemModeIsMaintenance(aepr *api.DXAPIEndPointRequest) (err error) {
-	isModeMaintenance := s.SystemModeIsMaintenance(aepr.Context)
+	isModeMaintenance, err := s.systemModeOrRefusal(aepr)
+	if err != nil {
+		return err
+	}
 	aepr.WriteResponseAsJSON(http.StatusOK, nil, utils.JSON{
 		"value": isModeMaintenance,
 	})

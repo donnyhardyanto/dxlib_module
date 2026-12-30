@@ -79,17 +79,9 @@ func (um *DxmUserManagement) parseAndCreateUsersFromCSV(buf *bytes.Buffer, aepr 
 	headers, err := reader.Read()
 	if err != nil {
 		return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity,
-			"FAILED_TO_READ_CSV_HEADERS: %s", err.Error())
+			"FAILED_TO_READ_CSV_HEADERS", "FAILED_TO_READ_CSV_HEADERS:%s", err.Error())
 	}
-
-	// Clean headers - trim spaces and empty fields
-	cleanHeaders := make([]string, 0)
-	for _, h := range headers {
-		h = strings.TrimSpace(h)
-		if h != "" {
-			cleanHeaders = append(cleanHeaders, h)
-		}
-	}
+	headers = csvHeader(headers)
 
 	// Process each row
 	lineNum := 1 // Keep track of line numbers for error reporting
@@ -105,17 +97,7 @@ func (um *DxmUserManagement) parseAndCreateUsersFromCSV(buf *bytes.Buffer, aepr 
 		}
 
 		// Create user data map
-		userData := make(map[string]interface{})
-		for i, value := range record {
-			if i >= len(cleanHeaders) {
-				break
-			}
-			// Clean and validate the value
-			value = strings.TrimSpace(value)
-			if value != "" {
-				userData[cleanHeaders[i]] = value
-			}
-		}
+		userData := csvRow(headers, record)
 
 		// Skip empty rows
 		if len(userData) == 0 {
@@ -243,7 +225,11 @@ func bulkUserColumnAsInt64(userData map[string]interface{}, column string) (valu
 	case nil:
 		return 0, false, nil
 	case float64:
-		return int64(v), true, nil
+		value, ok := int64FromJSONNumber(v)
+		if !ok {
+			return 0, false, errors.Errorf("%s %v is not a whole number", column, v)
+		}
+		return value, true, nil
 	case string:
 		value, err = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 		if err != nil {
@@ -317,6 +303,12 @@ func (um *DxmUserManagement) doUserCreate(aepr *api.DXAPIEndPointRequest, userDa
 		roleId = rId
 	}
 
+	if reason, err := um.organizationOrRoleNotFound(aepr, organizationId, roleId); err != nil {
+		return err
+	} else if reason != "" {
+		return errors.Errorf("%s: organization %d, role %d", reason, organizationId, roleId)
+	}
+
 	// Generate a default password (will be reset later)
 	defaultPassword := generateRandomString(12)
 
@@ -359,8 +351,6 @@ func (um *DxmUserManagement) doUserCreate(aepr *api.DXAPIEndPointRequest, userDa
 
 	// Create a user in a transaction
 	var userId int64
-	var userOrganizationMembershipId int64
-	var userRoleMembershipId int64
 
 	err = databases.Manager.GetOrCreate(um.DatabaseNameId).Tx(ctx, log, sql.LevelReadCommitted, func(tx *databases.DXDatabaseTx) error {
 		// Check if a user already exists
@@ -385,7 +375,7 @@ func (um *DxmUserManagement) doUserCreate(aepr *api.DXAPIEndPointRequest, userDa
 		}
 
 		// Create organization membership
-		userOrganizationMembershipId, err = um.UserOrganizationMembership.TxInsertReturningId(tx, map[string]any{
+		_, err = um.UserOrganizationMembership.TxInsertReturningId(tx, map[string]any{
 			"user_id":           userId,
 			"organization_id":   organizationId,
 			"membership_number": membershipNumber,
@@ -395,7 +385,7 @@ func (um *DxmUserManagement) doUserCreate(aepr *api.DXAPIEndPointRequest, userDa
 		}
 
 		// Create role membership
-		userRoleMembershipId, err = um.UserRoleMembership.TxInsertReturningId(tx, map[string]any{
+		_, err = um.UserRoleMembership.TxInsertReturningId(tx, map[string]any{
 			"user_id":         userId,
 			"organization_id": organizationId,
 			"role_id":         roleId,
@@ -431,7 +421,38 @@ func (um *DxmUserManagement) doUserCreate(aepr *api.DXAPIEndPointRequest, userDa
 		return err
 	}
 
-	log.Infof("Created user: %s (ID: %d, Org: %d, Role: %d)", loginid, userId, userOrganizationMembershipId, userRoleMembershipId)
+	log.Infof("Created user: %s (ID: %d, Org: %d, Role: %d)", loginid, userId, organizationId, roleId)
+	return nil
+}
+
+// organizationOrRoleNotFound is the reason code when the organization or the role that a new user gets is not there or
+// is deleted. An error is a database that did not answer.
+func (um *DxmUserManagement) organizationOrRoleNotFound(aepr *api.DXAPIEndPointRequest, organizationId, roleId int64) (reason string, err error) {
+	_, organization, err := um.Organization.GetByIdNotDeleted(aepr.Context, &aepr.Log, organizationId, "id")
+	if err != nil {
+		return "", err
+	}
+	if organization == nil {
+		return "ORGANIZATION_NOT_FOUND", nil
+	}
+	_, role, err := um.Role.GetByIdNotDeleted(aepr.Context, &aepr.Log, roleId, "id")
+	if err != nil {
+		return "", err
+	}
+	if role == nil {
+		return "ROLE_NOT_FOUND", nil
+	}
+	return "", nil
+}
+
+func (um *DxmUserManagement) organizationAndRoleOr400(aepr *api.DXAPIEndPointRequest, organizationId, roleId int64) error {
+	reason, err := um.organizationOrRoleNotFound(aepr, organizationId, roleId)
+	if err != nil {
+		return err
+	}
+	if reason != "" {
+		return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, reason, "")
+	}
 	return nil
 }
 
@@ -466,30 +487,25 @@ func (um *DxmUserManagement) UserSearchPaging(aepr *api.DXAPIEndPointRequest) (e
 }
 
 func (um *DxmUserManagement) UserCreate(aepr *api.DXAPIEndPointRequest) (err error) {
-	organizationId, ok := aepr.ParameterValues["organization_id"].Value.(int64)
+	organizationId, ok := parameterValue[int64](aepr, "organization_id")
 	if !ok {
 		return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "ORGANIZATION_ID_MISSING", "")
 	}
-	_, _, err = um.Organization.ShouldGetById(aepr.Context, &aepr.Log, organizationId)
-	if err != nil {
-		return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "ORGANIZATION_NOT_FOUND", "")
-	}
 
-	roleId, ok := aepr.ParameterValues["role_id"].Value.(int64)
+	roleId, ok := parameterValue[int64](aepr, "role_id")
 	if !ok {
 		return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "ROLE_ID_MISSING", "")
 	}
-	_, _, err = um.Role.ShouldGetById(aepr.Context, &aepr.Log, roleId)
-	if err != nil {
-		return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "ROLE_NOT_FOUND", "")
+	if err = um.organizationAndRoleOr400(aepr, organizationId, roleId); err != nil {
+		return err
 	}
 
-	passwordI, ok := aepr.ParameterValues["password_i"].Value.(string)
+	passwordI, ok := parameterValue[string](aepr, "password_i")
 	if !ok {
 		return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "PASSWORD_PREKEY_INDEX_MISSING", "")
 	}
 
-	passwordD, ok := aepr.ParameterValues["password_d"].Value.(string)
+	passwordD, ok := parameterValue[string](aepr, "password_d")
 	if !ok {
 		return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "PASSWORD_DATA_BLOCK_MISSING", "")
 	}
@@ -515,7 +531,7 @@ func (um *DxmUserManagement) UserCreate(aepr *api.DXAPIEndPointRequest) (err err
 		}
 	}
 
-	attribute, ok := aepr.ParameterValues["attribute"].Value.(string)
+	attribute, ok := parameterValue[string](aepr, "attribute")
 	if !ok {
 		attribute = ""
 	}
@@ -549,27 +565,27 @@ func (um *DxmUserManagement) UserCreate(aepr *api.DXAPIEndPointRequest) (err err
 		"is_avatar_exist":      false,
 	}
 
-	identityNumber, ok := aepr.ParameterValues["identity_number"].Value.(string)
+	identityNumber, ok := parameterValue[string](aepr, "identity_number")
 	if ok {
 		p["identity_number"] = identityNumber
 	}
 
-	identityType, ok := aepr.ParameterValues["identity_type"].Value.(string)
+	identityType, ok := parameterValue[string](aepr, "identity_type")
 	if ok {
 		p["identity_type"] = identityType
 	}
 
-	gender, ok := aepr.ParameterValues["gender"].Value.(string)
+	gender, ok := parameterValue[string](aepr, "gender")
 	if ok {
 		p["gender"] = gender
 	}
 
-	addressOnIdentityCard, ok := aepr.ParameterValues["address_on_identity_card"].Value.(string)
+	addressOnIdentityCard, ok := parameterValue[string](aepr, "address_on_identity_card")
 	if ok {
 		p["address_on_identity_card"] = addressOnIdentityCard
 	}
 
-	membershipNumber, ok := aepr.ParameterValues["membership_number"].Value.(string)
+	membershipNumber, ok := parameterValue[string](aepr, "membership_number")
 	if !ok {
 		membershipNumber = ""
 	}
@@ -685,10 +701,6 @@ func (um *DxmUserManagement) UserCreateV2(aepr *api.DXAPIEndPointRequest) (err e
 		if !ok {
 			return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "ORGANIZATION_ID_MISSING", "")
 		}
-		_, _, err = um.Organization.ShouldGetById(aepr.Context, &aepr.Log, organizationId)
-		if err != nil {
-			return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "ORGANIZATION_NOT_FOUND", "")
-		}
 
 		if paramValueRole, existsRole := aepr.ParameterValues["role_id"]; existsRole && paramValueRole != nil {
 			roleId, ok = paramValueRole.Value.(int64)
@@ -698,19 +710,18 @@ func (um *DxmUserManagement) UserCreateV2(aepr *api.DXAPIEndPointRequest) (err e
 		} else {
 			return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "ROLE_ID_MISSING_WHEN_ORGANIZATION_ID_PROVIDED", "")
 		}
-		_, _, err = um.Role.ShouldGetById(aepr.Context, &aepr.Log, roleId)
-		if err != nil {
-			return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "ROLE_NOT_FOUND", "")
+		if err = um.organizationAndRoleOr400(aepr, organizationId, roleId); err != nil {
+			return err
 		}
 		hasOrganizationRole = true
 	}
 
-	userPassword, ok := aepr.ParameterValues["password"].Value.(string)
+	userPassword, ok := parameterValue[string](aepr, "password")
 	if !ok {
 		return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "PASSWORD_MISSING", "")
 	}
 
-	attribute, ok := aepr.ParameterValues["attribute"].Value.(string)
+	attribute, ok := parameterValue[string](aepr, "attribute")
 	if !ok {
 		attribute = ""
 	}
@@ -782,22 +793,22 @@ func (um *DxmUserManagement) UserCreateV2(aepr *api.DXAPIEndPointRequest) (err e
 		"ldap_loginid":         ldapLoginId,
 	}
 
-	identityNumber, ok := aepr.ParameterValues["identity_number"].Value.(string)
+	identityNumber, ok := parameterValue[string](aepr, "identity_number")
 	if ok {
 		p["identity_number"] = identityNumber
 	}
 
-	identityType, ok := aepr.ParameterValues["identity_type"].Value.(string)
+	identityType, ok := parameterValue[string](aepr, "identity_type")
 	if ok {
 		p["identity_type"] = identityType
 	}
 
-	gender, ok := aepr.ParameterValues["gender"].Value.(string)
+	gender, ok := parameterValue[string](aepr, "gender")
 	if ok {
 		p["gender"] = gender
 	}
 
-	addressOnIdentityCard, ok := aepr.ParameterValues["address_on_identity_card"].Value.(string)
+	addressOnIdentityCard, ok := parameterValue[string](aepr, "address_on_identity_card")
 	if ok {
 		p["address_on_identity_card"] = addressOnIdentityCard
 	}
@@ -944,6 +955,9 @@ func (um *DxmUserManagement) DoUserEdit(aepr *api.DXAPIEndPointRequest, userId i
 
 	_, newKeyValues, err := aepr.GetParameterValueAsJSON("new")
 	if err != nil {
+		return 0, nil, err
+	}
+	if err = useColumnNames(aepr, newKeyValues, "membership_number", "identity_number", "loginid_sync_to", "status"); err != nil {
 		return 0, nil, err
 	}
 	if dropped := DropBuiltInRowFields(newKeyValues); len(dropped) > 0 {
@@ -1334,9 +1348,7 @@ func (um *DxmUserManagement) UserUndelete(aepr *api.DXAPIEndPointRequest) (err e
 	}
 
 	err = databases.Manager.GetOrCreate(um.DatabaseNameId).Tx(aepr.Context, &aepr.Log, sql.LevelReadCommitted, func(tx *databases.DXDatabaseTx) (err2 error) {
-		_, user, err2 := um.User.TxSelectOne(tx, nil, utils.JSON{
-			"id": userId,
-		}, nil, nil, nil)
+		_, user, err2 := um.User.DXRawTable.TxGetById(tx, userId) // the lookups of a DXTable leave out a deleted row
 		if err2 != nil {
 			return err2
 		}
@@ -1528,6 +1540,9 @@ func (um *DxmUserManagement) extractSaltMethodFromHash(hexHash string) (byte, er
 	return elements[1].Value[0], nil
 }
 
+// ErrUserPasswordNotFound is the error of UserPasswordVerify and TxUserPasswordVerify for a user who has no password.
+var ErrUserPasswordNotFound = errors.New("userPasswordVerify:USER_PASSWORD_NOT_FOUND")
+
 func (um *DxmUserManagement) UserPasswordVerify(ctx context.Context, l *dxlibLog.DXLog, userId int64, tryPassword string) (verificationResult bool, err error) {
 	_, userPasswordRow, err := um.UserPassword.SelectOneAuto(ctx, l, []string{"id", "user_id", "value"}, utils.JSON{
 		"user_id": userId,
@@ -1536,7 +1551,7 @@ func (um *DxmUserManagement) UserPasswordVerify(ctx context.Context, l *dxlibLog
 		return false, err
 	}
 	if userPasswordRow == nil {
-		return false, errors.New("userPasswordVerify:USER_PASSWORD_NOT_FOUND")
+		return false, ErrUserPasswordNotFound
 	}
 	userPasswordRowId, err := utils.GetInt64FromKV(userPasswordRow, "id")
 	if err != nil {
@@ -1578,7 +1593,7 @@ func (um *DxmUserManagement) TxUserPasswordVerify(tx *databases.DXDatabaseTx, us
 		return false, err
 	}
 	if userPasswordRow == nil {
-		return false, errors.New("userPasswordVerify:USER_PASSWORD_NOT_FOUND")
+		return false, ErrUserPasswordNotFound
 	}
 	userPasswordRowId, err := utils.GetInt64FromKV(userPasswordRow, "id")
 	if err != nil {

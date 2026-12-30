@@ -159,8 +159,9 @@ if b[3] then
 end
 redis.call('PEXPIRE', KEYS[2], n(math.min(tonumber(ARGV[5]), ta - now)))
 redis.call('DEL', KEYS[1])
-redis.call('SREM', idx, ARGV[2])
+-- The new one first: an index that loses its last member is deleted, and its lifetime with it.
 redis.call('SADD', idx, ARGV[3])
+redis.call('SREM', idx, ARGV[2])
 if b[3] then
   -- For a minute, a request still carrying the old cookie and a tab token is stale rather than a mismatch.
   redis.call('HSET', ARGV[1] .. 'r:' .. ARGV[2], 's', ARGV[3])
@@ -216,21 +217,28 @@ end
 return {updated, newer, stale}
 `
 
-// KEYS: index. ARGV: prefix, uuid. Drops the cached profile of every session of the user.
+// KEYS: index. ARGV: prefix, uuid. Drops the cached profile of every session of the user, and counts that in pi, so that
+// a rebuild that read the profile before does not store it after.
 const scriptInvalidate = `
 local ids = redis.call('SMEMBERS', KEYS[1])
 for _, id in ipairs(ids) do
   local k = ARGV[1] .. 's:' .. id
-  if redis.call('HGET', k, 'u') == ARGV[2] then redis.call('HDEL', k, 'p') else redis.call('SREM', KEYS[1], id) end
+  if redis.call('HGET', k, 'u') == ARGV[2] then
+    redis.call('HDEL', k, 'p')
+    redis.call('HSET', k, 'pi', (tonumber(redis.call('HGET', k, 'pi') or '') or 0) + 1)
+  else
+    redis.call('SREM', KEYS[1], id)
+  end
 end
 return #ids
 `
 
-// KEYS: session, version marker. ARGV: profile, version, uuid. Writes a rebuilt profile unless a newer one is
-// cached or was propagated (-1), or the session is gone (0).
+// KEYS: session, version marker. ARGV: profile, version, uuid, pi before the profile was read. Writes a rebuilt profile
+// unless the session is gone (0), a newer one is cached or was propagated (-1), or the profiles were invalidated since (-2).
 const scriptSetProfile = `
 local cur = redis.call('HMGET', KEYS[1], 'u', 'pv', 'p')
 if cur[1] ~= ARGV[3] then return 0 end
+if (redis.call('HGET', KEYS[1], 'pi') or '') ~= ARGV[4] then return -2 end
 local mv = tonumber(redis.call('HGET', KEYS[2], 'pv') or '')
 if mv and tonumber(ARGV[2]) < mv then return -1 end
 if cur[3] and cur[2] and tonumber(cur[2]) > tonumber(ARGV[2]) then return -1 end
@@ -431,26 +439,38 @@ func (s *ValkeyStore) rebuildProfile(ctx context.Context, sess *Session) (Profil
 	if s.loader == nil {
 		return Profile{}, fmt.Errorf("session: session %s of user %s has no cached profile and the store has no ProfileLoader to rebuild it", sess.ID, sess.UserUUID)
 	}
-	p, err := s.loader.LoadProfile(ctx, sess.UserUUID)
-	if err != nil {
-		return Profile{}, fmt.Errorf("session: rebuilding the profile of user %s from the authoritative store: %w", sess.UserUUID, err)
+	for range profileRebuildReads {
+		invalidations, _, err := s.conn.HGet(ctx, "session profile rebuild", s.sessionKey(sess.ID), "pi")
+		if err != nil {
+			return Profile{}, fmt.Errorf("session: rebuilding the profile of user %s: %w", sess.UserUUID, err)
+		}
+		p, err := s.loader.LoadProfile(ctx, sess.UserUUID)
+		if err != nil {
+			return Profile{}, fmt.Errorf("session: rebuilding the profile of user %s from the authoritative store: %w", sess.UserUUID, err)
+		}
+		raw, version, err := encodeProfile(p)
+		if err != nil {
+			return Profile{}, err
+		}
+		res, err := s.run(ctx, "session profile rebuild", scriptSetProfile, []string{s.sessionKey(sess.ID), s.versionKey(sess.UserUUID)}, raw, version, sess.UserUUID, invalidations)
+		if err != nil {
+			return Profile{}, fmt.Errorf("session: saving the rebuilt profile of user %s: %w", sess.UserUUID, err)
+		}
+		switch res {
+		case int64(0):
+			return Profile{}, ErrNotFound
+		case int64(-1):
+			return Profile{}, fmt.Errorf("session: the authoritative store returned profile version %d of user %s, older than the one already cached or propagated; refusing the stale copy", p.Version, sess.UserUUID)
+		case int64(-2):
+			continue // InvalidateProfiles ran after the read: what was read can be the old profile
+		}
+		return p, nil
 	}
-	raw, version, err := encodeProfile(p)
-	if err != nil {
-		return Profile{}, err
-	}
-	res, err := s.run(ctx, "session profile rebuild", scriptSetProfile, []string{s.sessionKey(sess.ID), s.versionKey(sess.UserUUID)}, raw, version, sess.UserUUID)
-	if err != nil {
-		return Profile{}, fmt.Errorf("session: saving the rebuilt profile of user %s: %w", sess.UserUUID, err)
-	}
-	switch res {
-	case int64(0):
-		return Profile{}, ErrNotFound
-	case int64(-1):
-		return Profile{}, fmt.Errorf("session: the authoritative store returned profile version %d of user %s, older than the one already cached or propagated; refusing the stale copy", p.Version, sess.UserUUID)
-	}
-	return p, nil
+	return Profile{}, fmt.Errorf("session: the profiles of user %s were invalidated during each of %d reads from the authoritative store; send the request again", sess.UserUUID, profileRebuildReads)
 }
+
+// profileRebuildReads is how often a rebuild reads the profile when InvalidateProfiles runs at the same time.
+const profileRebuildReads = 3
 
 // Rotate gives a session a new token and CSRF token.
 func (s *ValkeyStore) Rotate(ctx context.Context, token string, profile *Profile) (string, *Session, error) {

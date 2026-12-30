@@ -1,6 +1,7 @@
 package self
 
 import (
+	"cmp"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -225,9 +226,11 @@ func quoteForLog(s string) string {
 // rateLimitWarningThrottle lets one warning per peer address through each rateLimitWarningInterval, so a client
 // that sends the header on every request gives one log line per hour, not one per request.
 type rateLimitWarningThrottle struct {
-	mu   sync.Mutex
-	last map[string]time.Time
-	now  func() time.Time
+	// interval is rateLimitWarningInterval when it is 0.
+	interval time.Duration
+	mu       sync.Mutex
+	last     map[string]time.Time
+	now      func() time.Time
 }
 
 func (t *rateLimitWarningThrottle) allow(peer string) bool {
@@ -240,12 +243,13 @@ func (t *rateLimitWarningThrottle) allow(peer string) bool {
 	if t.last == nil {
 		t.last = map[string]time.Time{}
 	}
-	if last, ok := t.last[peer]; ok && now.Sub(last) < rateLimitWarningInterval {
+	interval := cmp.Or(t.interval, rateLimitWarningInterval)
+	if last, ok := t.last[peer]; ok && now.Sub(last) < interval {
 		return false
 	}
 	if len(t.last) >= rateLimitWarningMaxPeers {
 		for p, at := range t.last {
-			if now.Sub(at) >= rateLimitWarningInterval {
+			if now.Sub(at) >= interval {
 				delete(t.last, p)
 			}
 		}

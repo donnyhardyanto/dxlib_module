@@ -68,17 +68,9 @@ func (um *DxmUserManagement) parseAndCreateOrganizationsFromCSV(buf *bytes.Buffe
 	headers, err := reader.Read()
 	if err != nil {
 		return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity,
-			"FAILED_TO_READ_CSV_HEADERS: %s", err.Error())
+			"FAILED_TO_READ_CSV_HEADERS", "FAILED_TO_READ_CSV_HEADERS:%s", err.Error())
 	}
-
-	// Clean headers - trim spaces and empty fields
-	cleanHeaders := make([]string, 0)
-	for _, h := range headers {
-		h = strings.TrimSpace(h)
-		if h != "" {
-			cleanHeaders = append(cleanHeaders, h)
-		}
-	}
+	headers = csvHeader(headers)
 
 	// Read every row first: their parents are checked before any is created.
 	var rows []bulkOrganizationRow
@@ -95,17 +87,7 @@ func (um *DxmUserManagement) parseAndCreateOrganizationsFromCSV(buf *bytes.Buffe
 		}
 
 		// Create organization data map
-		organizationData := make(map[string]interface{})
-		for i, value := range record {
-			if i >= len(cleanHeaders) {
-				break
-			}
-			// Clean and validate the value
-			value = strings.TrimSpace(value)
-			if value != "" {
-				organizationData[cleanHeaders[i]] = value
-			}
-		}
+		organizationData := csvRow(headers, record)
 
 		// Skip empty rows
 		if len(organizationData) == 0 {
@@ -779,6 +761,9 @@ func (um *DxmUserManagement) OrganizationEdit(aepr *api.DXAPIEndPointRequest) (e
 	if err != nil {
 		return err
 	}
+	if err = useColumnNames(aepr, newData, "parent_id"); err != nil {
+		return err
+	}
 	if dropped := DropBuiltInRowFields(newData); len(dropped) > 0 {
 		aepr.Log.Warnf("OrganizationEdit: ignored the built-in fields %v sent in new", dropped)
 	}
@@ -838,6 +823,9 @@ func (um *DxmUserManagement) OrganizationEditByUidHandler(aepr *api.DXAPIEndPoin
 		return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "PARAMETER_NEW_REQUIRED", "Parameter new is required")
 	}
 
+	if err = useColumnNames(aepr, newData, "parent_id", "parent_uid", "status"); err != nil {
+		return err
+	}
 	// Prevent status and is_deleted bypass — use dedicated activate/suspend/delete APIs
 	delete(newData, "status")
 	if dropped := DropBuiltInRowFields(newData); len(dropped) > 0 {

@@ -8,6 +8,7 @@ import (
 	"github.com/donnyhardyanto/dxlib/api"
 	"github.com/donnyhardyanto/dxlib/databases"
 	"github.com/donnyhardyanto/dxlib/utils"
+	"github.com/donnyhardyanto/dxlib_module/v2/base"
 )
 
 func (um *DxmUserManagement) UserRoleMembershipCreate(aepr *api.DXAPIEndPointRequest) (err error) {
@@ -31,8 +32,16 @@ func (um *DxmUserManagement) UserRoleMembershipCreate(aepr *api.DXAPIEndPointReq
 			return err2
 		}
 
+		_, role, err2 := um.Role.TxGetByIdNotDeleted(dtx, roleId, "id")
+		if err2 != nil {
+			return err2
+		}
+		if role == nil {
+			return base.NewNotFoundError("ROLE_NOT_FOUND", "role", map[string]any{"id": roleId})
+		}
+
 		// Validate organization-role combination inside tx
-		_, _, err2 := um.OrganizationRoles.TxShouldSelectOne(dtx, nil, utils.JSON{
+		_, _, err2 = um.OrganizationRoles.TxShouldSelectOne(dtx, nil, utils.JSON{
 			"organization_id": organizationId,
 			"role_id":         roleId,
 		}, nil, nil, nil)

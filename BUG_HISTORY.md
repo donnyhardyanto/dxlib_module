@@ -2,6 +2,144 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-072: a sign-out during a refresh of the session did not end it
+
+- **Reported**: 2026-12-30, by a reading of module/self.
+- **Cause**: The refresh of the rights, `SelfLoginToken` and `SelfUpdateLanguage` read the session, changed it and stored it. A session that
+  was deleted between the two was stored again and lived on.
+- **Fixed**: 2026-12-30. These three store a session only when its key is still there (`SET` with `XX`). Test: `TestAnEndedSessionIsNotStoredAgain`.
+
+## BUG-071: a role edit ignored organization_types, and the check for a circle needed absolute_path
+
+- **Reported**: 2026-12-30, by a reading of module/user_management.
+- **Cause**: `RoleEdit` and `RoleEditByUid` took `organization_types` only as a `[]string`. An endpoint that lets every field of `new` through
+  gives a `[]any`, which was ignored without a message. `RoleEditByUid` ignored the error when the view has no `absolute_path`, and
+  then let a role become a child of its own descendant.
+- **Fixed**: 2026-12-30. Both kinds of list are saved, and a value that is not a text is answered 400 `INVALID_ORGANIZATION_TYPES`. The check goes up
+  through `parent_id`. Tests: `TestPostgresRoleEditSavesOrganizationTypes`, `TestPostgresRoleEditByUidFindsACircleWithoutAPath`,
+  `TestPostgresAnEditThatIsNotClearIsRefused`.
+
+## BUG-070: a read at the same time as InvalidateProfiles stored the old rights again
+
+- **Reported**: 2026-12-30, by a reading of module/session.
+- **Cause**: `ValkeyStore.rebuildProfile` reads the profile and then stores it. When `InvalidateProfiles` ran between the two, the old profile
+  was stored after it and stayed until the next change.
+- **Fixed**: 2026-12-30. The session counts its invalidations in the field `pi`. A profile that was read before the last one is not stored, and is
+  read again, up to three times. No new Valkey command is needed. Test: `TestARebuildDoesNotUndoAnInvalidation`.
+
+## BUG-069: the session list of a user stayed in Valkey without an end after Rotate
+
+- **Reported**: 2026-12-30, by a reading of module/session.
+- **Cause**: The script of `ValkeyStore.Rotate` removed the old session from the list before it added the new one. A list that loses its only
+  member is deleted, and the new list had no lifetime.
+- **Fixed**: 2026-12-30. The new session is added first, so the list keeps its lifetime. Test: `TestRotateKeepsTheLifetimeOfTheIndex`.
+- **Limit**: a list that has no lifetime from before the fix gets one at the next sign-in of the user.
+
+## BUG-068: a bad public key was a server error, and a missing configuration was a panic
+
+- **Reported**: 2026-12-30, by a reading of module/self.
+- **Cause**: `SelfPrelogin` and `SelfPreloginCaptcha` returned the error of a public key that is not hexadecimal or not a key as it was, a
+  500. They and `SelfConfiguration` used a configuration without a check that the service has loaded it.
+- **Fixed**: 2026-12-30. The key is answered 400 `INVALID_PUBLIC_KEY`. A missing configuration is the error `CONFIGURATION_NOT_LOADED` with its name.
+  Tests: `TestPreLoginRefusesAKeyThatIsNotOne`, `TestAMissingConfigurationIsAnError`.
+
+## BUG-067: a session that could not be stored or deleted at a refresh left no message
+
+- **Reported**: 2026-12-30, by a reading of module/self.
+- **Cause**: `MiddlewareUserLoggedAndPrivilegeCheck` and `makeSession` of `module/self/self.go` ignored the error of the session store.
+- **Fixed**: 2026-12-30. A warning `SESSION_NOT_STORED` or `SESSION_NOT_DELETED` has the user id and the cause, never the session key. Test:
+  `TestPrivilegeRefreshLogsAStoreThatDoesNotWrite`.
+
+## BUG-066: a failure of the database or the storage was reported as `not found`
+
+- **Reported**: 2026-12-30, by a reading of module/user_management and module/self.
+- **Cause**: `UserCreate` and `UserCreateV2` answered 400 `ORGANIZATION_NOT_FOUND` or `ROLE_NOT_FOUND` for each error of the database. The four
+  avatar downloads of `module/self/self.go` answered `SELF_AVATAR_NOT_FOUND` for each error of the storage. The reason was nowhere.
+- **Fixed**: 2026-12-30. The user handlers return the error of the database, a 500. The avatar answer is the same, and its error has the cause for
+  the log. Tests: `TestPostgresUserCreateSaysWhenTheDatabaseFails`, `TestAvatarDownloadKeepsTheCause`.
+
+## BUG-065: a user without a password got a server error at the password check
+
+- **Reported**: 2026-12-30, by a reading of module/self.
+- **Cause**: `UserPasswordVerify` and `TxUserPasswordVerify` return an error for a user without a row in `user_password`, for example one who
+  signs in only with OpenID Connect. The five password sign-in handlers and the two password changes answered 500 for it, which also
+  told a caller that such a user exists.
+- **Fixed**: 2026-12-30. The answer is the one of a wrong password, 401. `user_management.ErrUserPasswordNotFound` is new and has the text of
+  before. Test: `TestAUserWithoutAPasswordIsRefusedAsForAWrongOne`.
+
+## BUG-064: a user could get a deleted organization or a deleted role
+
+- **Reported**: 2026-12-30, by a reading of module/user_management.
+- **Cause**: `UserCreate`, `UserCreateV2`, `UserCreateBulk`, `UserRoleMembershipCreate`, `RoleCreate` and `RoleEditByUid` used lookups that
+  also give deleted rows, or did not look at all.
+- **Fixed**: 2026-12-30. A deleted row counts as absent: 400 from the two user handlers, 422 from the bulk create, and 404 for a role that is given
+  to a user or set as a parent. The own parent of a role, sent back, passes also when it is deleted. Tests:
+  `TestPostgresNoNewUserInADeletedOrganizationOrRole`, `TestPostgresADeletedRoleIsNotGiven`.
+
+## BUG-063: a bulk XLSX file with the id 2.7 gave the role or organization 2
+
+- **Reported**: 2026-12-30, by a reading of module/user_management.
+- **Cause**: `bulkUserColumnAsInt64` cut the fraction of a number of an XLSX cell. The bulk create of organizations refused such a number
+  already.
+- **Fixed**: 2026-12-30. The file is answered 422, with the column and the value in the error. Tests: `TestBulkUserColumnAsInt64`,
+  `TestPostgresBulkXLSXRefusesAnIdWithAFraction`.
+
+## BUG-062: an empty column name in a bulk CSV file moved the values to other columns
+
+- **Reported**: 2026-12-30, by a reading of module/user_management.
+- **Cause**: The CSV readers of the bulk create of users and organizations removed the empty names of the header, but not the values below
+  them. Each later value got the name of the column after its own. The answer for a file without a header also held a literal `%s` in
+  place of the reason.
+- **Fixed**: 2026-12-30. A column without a name is left out with its values, and the answer has the reason. Tests:
+  `TestPostgresBulkCSVWithAnEmptyHeader`, `TestPostgresBulkCSVWithoutAHeader`.
+
+## BUG-061: a column name in capitals went around the checks of an edit
+
+- **Reported**: 2026-12-30, by a reading of module/user_management.
+- **Cause**: `OrganizationEdit`, `OrganizationEditByUidHandler` and `DoUserEdit` looked for `parent_id`, `status` and other names in `new`
+  in small letters only. The database reads `PARENT_ID` as the same column. When the endpoint lets every field of `new` through, such
+  a name moved an organization outside the scope of the caller or under its own descendant, and changed its status.
+- **Fixed**: 2026-12-30. The names that a check needs are read in any letter case and with a table name in front. Two fields for one column are
+  answered 400 `FIELD_SENT_TWICE`. Tests: `TestPostgresOrganizationEditChecksANameInCapitals`,
+  `TestPostgresUserEditKnowsANameInCapitals`, `TestPostgresAnEditThatIsNotClearIsRefused`.
+
+## BUG-060: a create handler stopped with a panic on a parameter that the endpoint does not declare
+
+- **Reported**: 2026-12-30, by a reading of module/user_management.
+- **Cause**: `UserCreate`, `UserCreateV2` and `PrivilegeCreate` read `aepr.ParameterValues[name].Value` without a check, and the entry is nil
+  for such a parameter. BUG-027 was the same fault in another place.
+- **Fixed**: 2026-12-30. An optional parameter is left out, and a mandatory one is answered 400 with its name. Test:
+  `TestPostgresCreateWithoutAParameter`.
+
+## BUG-059: UserUndelete never found the deleted user
+
+- **Reported**: 2026-12-30, by a reading of module/user_management.
+- **Cause**: `UserUndelete` of `module/user_management/user_management_user.go` looked the user up with a function that leaves out deleted rows,
+  so the answer was always 404 `USER_NOT_FOUND`.
+- **Fixed**: 2026-12-30. The lookup finds deleted rows too. Test: `TestPostgresUserUndelete`.
+- **Limit**: the roles and organizations of the user come back with the user, unless the service removed them at the delete.
+
+## BUG-058: a privilege version could get a lifetime, and removed rights came back
+
+- **Reported**: 2026-12-30, by a reading of module/self.
+- **Cause**: `SessionKeyToSessionObject` of `module/self/self.go` read any key of the session store with `GETEX`. A bearer value
+  `privilege_version:<user id>` gave that version the lifetime of a session. When the version ended, it started at 1 again, and an
+  old session made at version 1 looked current with rights that were taken away.
+- **Fixed**: 2026-12-30. Such a key is answered 401 and is not read. `user_management.IsPrivilegeVersionKey` is new. Test:
+  `TestAVersionKeyIsNotASessionKey`.
+
+## BUG-057: a global store that failed switched the maintenance mode off without a message
+
+- **Reported**: 2026-12-30, by a reading of module/self.
+- **Cause**: `CheckMaintenanceMode` and `SystemModeIsMaintenance` of `module/self/self.go` took each error of the global store as the normal
+  mode. A mode that is not set gives no error, so an error is only a store that does not answer or a value that is not JSON.
+  Users came in during maintenance then, and the log said nothing.
+- **Fixed**: 2026-12-30. A warning `SYSTEM_MODE_UNKNOWN` is in the log, at most once a minute. The new field
+  `DxmSelf.RefuseWhenSystemModeUnknown`, off by default, answers 503 in place of that. Tests:
+  `TestMaintenanceModeLogsAStoreThatDoesNotAnswer`, `TestAnUnknownSystemModeRefusesWhenAServiceSaysSo`.
+- **Limit**: with the setting off, requests go on as in the normal mode, as before. `SystemModeIsMaintenance` returns only a bool, so it
+  stays false when the store fails, also with the setting on.
+
 ## BUG-056: a menu item without item_index disappeared without a message
 
 - **Reported**: 2026-12-28, by a reading of module/self.
