@@ -23,8 +23,9 @@ func parameterValue[T any](aepr *api.DXAPIEndPointRequest, name string) (value T
 }
 
 // useColumnNames gives a field of data the name of its column when it is one of columns (in small letters) with other
-// capitals, or with the name of the table in front. The database reads such a name as the column itself, so a check
-// that looks for the column must find it. Two fields for one column are answered 400.
+// capitals, or with the name of the table in front. A database can read such a name as the column itself (PostgreSQL does
+// for capitals and refuses the table name), so a check that looks for the column must find it. Two fields for one column
+// are answered 400.
 func useColumnNames(aepr *api.DXAPIEndPointRequest, data utils.JSON, columns ...string) error {
 	for _, name := range slices.Collect(maps.Keys(data)) {
 		column := strings.ToLower(name[strings.LastIndex(name, ".")+1:])

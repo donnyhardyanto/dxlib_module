@@ -17,7 +17,8 @@
 // them.
 //
 // A user, an organization, a role or a privilege that is marked as deleted gets no new link from a handler, and a deleted
-// role is no parent for another one. An edit reads the names of the columns that it checks in any letter case.
+// role is no parent for another one. The edits of an organization and of a user read the names of the columns that they
+// check in any letter case. The edits of a role read their names in small letters only and ignore other fields.
 package user_management
 
 import (

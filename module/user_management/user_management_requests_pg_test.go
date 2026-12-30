@@ -73,6 +73,10 @@ func TestPostgresOrganizationEditChecksANameInCapitals(t *testing.T) {
 		{"by id: a quoted name", 1, um.OrganizationEdit, map[string]any{"id": int64(2), "new": utils.JSON{`"parent_id"`: float64(4)}}},
 		{"by id: a name with a space", 1, um.OrganizationEdit, map[string]any{"id": int64(2), "new": utils.JSON{"parent_id ": float64(4)}}},
 		{"by id: two columns in one name", 1, um.OrganizationEdit, map[string]any{"id": int64(2), "new": utils.JSON{"name = 'x', parent_id": float64(4)}}},
+		{"by id: a quoted name without a value", 1, um.OrganizationEdit, map[string]any{"id": int64(2), "new": utils.JSON{`"parent_id"`: nil}}},
+		{"by id: the table name in front", 2, um.OrganizationEdit, map[string]any{"id": int64(3), "new": utils.JSON{"organization.parent_id": float64(5)}}},
+		{"by uid: the table name in front", 2, um.OrganizationEditByUidHandler, map[string]any{"uid": "uid-a-child", "new": utils.JSON{"Organization.Parent_Id": float64(5)}}},
+		{"by uid: the table name in front of the status", 1, um.OrganizationEditByUidHandler, map[string]any{"uid": "uid-b", "new": utils.JSON{"organization.status": "SUSPENDED"}}},
 		{"by uid: a quoted status", 1, um.OrganizationEditByUidHandler, map[string]any{"uid": "uid-b", "new": utils.JSON{`"status"`: "SUSPENDED"}}},
 		{"by uid: the status", 1, um.OrganizationEditByUidHandler, map[string]any{"uid": "uid-b", "new": utils.JSON{"STATUS": "SUSPENDED"}}},
 	} {
@@ -90,6 +94,30 @@ func TestPostgresOrganizationEditChecksANameInCapitals(t *testing.T) {
 			if _, err := d.Connection.Exec(`UPDATE ` + schema + `.organization SET status = 'ACTIVE',
 				parent_id = CASE id WHEN 2 THEN 1 WHEN 3 THEN 2 WHEN 5 THEN 1 ELSE parent_id END`); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A parent that is allowed is saved, also when the table name is in front of the column.
+func TestPostgresOrganizationEditSavesANameWithTheTable(t *testing.T) {
+	um, d, schema := newOrganizationScopeStore(t)
+	for _, c := range []struct {
+		name   string
+		do     handler
+		params map[string]any
+		parent int64
+	}{
+		{"by id", um.OrganizationEdit, map[string]any{"id": int64(5), "new": utils.JSON{"organization.parent_id": float64(2)}}, 2},
+		{"by uid", um.OrganizationEditByUidHandler, map[string]any{"uid": "uid-b", "new": utils.JSON{"organization.parent_id": float64(3)}}, 3},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			aepr, rec := organizationRequest(1, c.params)
+			if err := c.do(aepr); err != nil || rec.Code != http.StatusOK {
+				t.Errorf("error %v, answer %d %s, want 200", err, rec.Code, rec.Body.String())
+			}
+			if got := organizationColumn(t, d, schema, 5, "parent_id"); got != c.parent {
+				t.Errorf("organization 5 has parent %v, want %d", got, c.parent)
 			}
 		})
 	}
@@ -331,6 +359,15 @@ func TestPostgresADeletedRoleIsNotGiven(t *testing.T) {
 	status, body, _ = s.send(s.um.RoleEditByUid, map[string]any{"uid": uid(2), "new": utils.JSON{"parent_uid": uid(3)}})
 	s.wantAnswer("RoleEditByUid", status, body, http.StatusNotFound, "PARENT_ROLE_NOT_FOUND")
 	s.want("1", `SELECT parent_id FROM user_management.role WHERE id = 2`)
+
+	// A role whose own parent was deleted since can still be edited by a client that sends the parent back
+	s.exec(`UPDATE user_management.role SET parent_id = 3 WHERE id = 2`)
+	status, body, _ = s.send(s.um.RoleEditByUid, map[string]any{"uid": uid(2), "new": utils.JSON{"parent_uid": uid(3), "name": "Renamed"}})
+	if status != http.StatusOK {
+		t.Errorf("RoleEditByUid with the own deleted parent: answer %d %s, want 200", status, body)
+	}
+	s.want("Renamed", `SELECT name FROM user_management.role WHERE id = 2`)
+	s.want("3", `SELECT parent_id FROM user_management.role WHERE id = 2`)
 }
 
 // The check for a circle does not depend on absolute_path, which a view of a consumer may not have.

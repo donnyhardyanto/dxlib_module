@@ -50,7 +50,8 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
 - **Cause**: `ValkeyStore.rebuildProfile` reads the profile and then stores it. When `InvalidateProfiles` ran between the two, the old profile
   was stored after it and stayed until the next change.
 - **Fixed**: 2026-12-30. The session counts its invalidations in the field `pi`. A profile that was read before the last one is not stored, and is
-  read again, up to three times. No new Valkey command is needed. Test: `TestARebuildDoesNotUndoAnInvalidation`.
+  read again, up to three times. No new Valkey command is needed. Tests:
+  `TestARebuildDoesNotUndoAnInvalidation`, `TestARebuildGivesUpWhenEachReadIsInvalidated`.
 
 ## BUG-069: the session list of a user stayed in Valkey without an end after Rotate
 
@@ -126,7 +127,7 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
   a name moved an organization outside the scope of the caller or under its own descendant, and changed its status.
 - **Fixed**: 2026-12-30. The names that a check needs are read in any letter case and with a table name in front. Two fields for one column are
   answered 400 `FIELD_SENT_TWICE`. Tests: `TestPostgresOrganizationEditChecksANameInCapitals`,
-  `TestPostgresUserEditKnowsANameInCapitals`, `TestPostgresAnEditThatIsNotClearIsRefused`.
+  `TestPostgresOrganizationEditSavesANameWithTheTable`, `TestPostgresUserEditKnowsANameInCapitals`, `TestPostgresAnEditThatIsNotClearIsRefused`.
 
 ## BUG-060: a create handler stopped with a panic on a parameter that the endpoint does not declare
 
