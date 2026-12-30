@@ -141,7 +141,7 @@ Code: `module/self/self.go`, `module/self/rate_limit_key.go`, and in `module/use
 | A privilege for each endpoint that is not for all | `Privileges` of the endpoint | It is open for each signed-in user. |
 | A caller gives only the rights that the caller has | `CallerMustHoldGivenPrivileges = true` | A user who can give roles can give each right, also `EVERYTHING`. |
 | The last administrator stays | `ProtectedRoleNameIds` | The last user of the role can lose it, and nobody manages the service. |
-| A limit on the sign-in | `MiddlewareRequestRateLimitCheck` and a rate limit group on the sign-in endpoints, and the limiter of step 1 of part 5 | A password can be tried without a limit: `module/self` locks no account. |
+| A limit on the sign-in | `MiddlewareRequestRateLimitCheck` and a rate limit group on the sign-in endpoints, and the limiter of step 1 of part 5 | A password can be tried without a limit: `module/self` locks no account. With the middleware and the group, but a limiter that is not started, each sign-in stops with an error. |
 | The address of the proxy | `system.rate_limit.trusted_proxies` | Behind a proxy all users share one limit. |
 | Rules for a new password | `OnUserFormatPasswordValidation` | Each password is accepted. |
 | The new password goes to the user | `OnUserResetPassword`; `OnUserAfterCreate` for `UserCreateBulk`, where its request is nil | Nobody knows the password that the module made. |
@@ -201,7 +201,8 @@ Code: `module/user_management/user_management_schema_postgresql.sql` (tables and
      organizations: then it takes the place of the one of step 2. The members of the id 1 reach every organization.
    - The old role with the id 1 needs another `id` too, or `UserCreateBulk` gives it to each user without a `role_id`.
 4. **Correct what the database refuses**: a double `uid`, `loginid`, `identity_number`, role `nameid` or name, privilege
-   `nameid`, organization code or name, or link; a status other than the three; and a link to a row that is not there.
+   `nameid`, organization code or name, or link; a status other than the three; a link to a row that is not
+   there; and an empty value in a column with `NOT NULL`, for example the `type` of an organization.
 5. **Passwords.** The module reads only its own form of a hash, encrypted in `user_password`. An old hash does not work
    there. Choose one:
    - `OnAuthenticateUser` of `DxmSelf` checks the old hash. The user must still have a row, the status `ACTIVE` and an
