@@ -38,6 +38,28 @@ func (um *DxmUserManagement) refuseGiveRole(aepr *api.DXAPIEndPointRequest, dtx 
 	return um.refuseGivenPrivileges(aepr, dtx, given, "giving a role to a user", target, roleId)
 }
 
+// refuseRestoreUser returns a 403 when CallerMustHoldGivenPrivileges is set and a role of the deleted user holds a
+// privilege that the caller does not have: the user has these roles again after UserUndelete.
+func (um *DxmUserManagement) refuseRestoreUser(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, userId int64) error {
+	if !um.CallerMustHoldGivenPrivileges {
+		return nil
+	}
+	roleIds, err := um.userRoleIds(dtx, userId)
+	if err != nil {
+		return err
+	}
+	for _, roleId := range roleIds {
+		given, err := um.rolePrivilegeNameIds(dtx, roleId)
+		if err != nil {
+			return err
+		}
+		if err = um.refuseGivenPrivileges(aepr, dtx, given, "restoring a deleted user", fmt.Sprintf("user %d", userId), roleId); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // refuseGivenPrivileges returns a 403 when the caller does not have each of the given privileges now.
 func (um *DxmUserManagement) refuseGivenPrivileges(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, given []string, operation, target string, roleId int64) error {
 	callerId, ok := aepr.LocalData["user_id"].(int64)
@@ -83,11 +105,28 @@ func (um *DxmUserManagement) userPrivilegeNameIds(dtx *databases.DXDatabaseTx, u
 	if err != nil || !active {
 		return nil, err
 	}
-	_, memberships, err := um.UserRoleMembership.TxSelect(dtx, []string{"role_id"}, utils.JSON{"user_id": userId}, nil, nil, nil, nil)
+	roleIds, err := um.userRoleIds(dtx, userId)
 	if err != nil {
 		return nil, err
 	}
 	var nameIds []string
+	for _, roleId := range roleIds {
+		ofRole, err := um.rolePrivilegeNameIds(dtx, roleId)
+		if err != nil {
+			return nil, err
+		}
+		nameIds = append(nameIds, ofRole...)
+	}
+	return nameIds, nil
+}
+
+// userRoleIds is the roles of the user in every organization, without the deleted ones.
+func (um *DxmUserManagement) userRoleIds(dtx *databases.DXDatabaseTx, userId int64) ([]int64, error) {
+	_, memberships, err := um.UserRoleMembership.TxSelect(dtx, []string{"role_id"}, utils.JSON{"user_id": userId}, nil, nil, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	var roleIds []int64
 	for _, membership := range memberships {
 		roleId, err := utils.GetInt64FromKV(membership, "role_id")
 		if err != nil {
@@ -97,16 +136,11 @@ func (um *DxmUserManagement) userPrivilegeNameIds(dtx *databases.DXDatabaseTx, u
 		if err != nil {
 			return nil, err
 		}
-		if role == nil {
-			continue
+		if role != nil {
+			roleIds = append(roleIds, roleId)
 		}
-		ofRole, err := um.rolePrivilegeNameIds(dtx, roleId)
-		if err != nil {
-			return nil, err
-		}
-		nameIds = append(nameIds, ofRole...)
 	}
-	return nameIds, nil
+	return roleIds, nil
 }
 
 func (um *DxmUserManagement) rolePrivilegeNameIds(dtx *databases.DXDatabaseTx, roleId int64) ([]string, error) {

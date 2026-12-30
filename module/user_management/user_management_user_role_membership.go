@@ -49,6 +49,22 @@ func (um *DxmUserManagement) UserRoleMembershipCreate(aepr *api.DXAPIEndPointReq
 			return err2
 		}
 
+		// The link of an organization to a role stays when the organization is deleted
+		_, organization, err2 := um.Organization.TxGetByIdNotDeleted(dtx, organizationId, "id")
+		if err2 != nil {
+			return err2
+		}
+		if organization == nil {
+			return base.NewNotFoundError("ORGANIZATION_NOT_FOUND", "organization", map[string]any{"id": organizationId})
+		}
+		_, user, err2 := um.User.TxGetByIdNotDeleted(dtx, userId, "id")
+		if err2 != nil {
+			return err2
+		}
+		if user == nil {
+			return base.NewNotFoundError("USER_NOT_FOUND", "user", map[string]any{"id": userId})
+		}
+
 		// Check for duplicate membership inside tx
 		_, existingMembership, err2 := um.UserRoleMembership.TxSelectOne(dtx, []string{"id"}, utils.JSON{
 			"user_id":         userId,

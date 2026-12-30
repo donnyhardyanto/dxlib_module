@@ -16,8 +16,8 @@
 // service that writes the tables itself, or calls the functions of a table such as Role.RequestSoftDelete, goes around
 // them.
 //
-// A role or an organization that is marked as deleted counts as absent for a new user, and a deleted role for a user who
-// is there already and as a parent. An edit reads the names of the columns that it checks in any letter case.
+// A user, an organization, a role or a privilege that is marked as deleted gets no new link from a handler, and a deleted
+// role is no parent for another one. An edit reads the names of the columns that it checks in any letter case.
 package user_management
 
 import (
@@ -118,8 +118,8 @@ type DxmUserManagement struct {
 	OnRoleAfterEdit   func(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, role utils.JSON) (err error)
 
 	// CallerMustHoldGivenPrivileges refuses with 403 PRIVILEGE_NOT_HELD_BY_CALLER a caller who gives a role that holds a
-	// privilege the caller does not have (UserRoleMembershipCreate, UserCreate, UserCreateV2, UserCreateBulk), or who adds
-	// such a privilege to a role (RolePrivilegeCreate). The rights are those in the database at that moment, for the
+	// privilege the caller does not have (UserRoleMembershipCreate, UserCreate, UserCreateV2, UserCreateBulk), who restores
+	// a user with such a role (UserUndelete), or who adds such a privilege to a role (RolePrivilegeCreate). The rights are those in the database at that moment, for the
 	// user_id in LocalData; without one, or for a user who is not active, there are none. EVERYTHING counts as each
 	// privilege. The RolePrivilege...Insert functions, which a service calls at its start, have no caller and do not check.
 	CallerMustHoldGivenPrivileges bool

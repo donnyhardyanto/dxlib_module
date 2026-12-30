@@ -29,10 +29,13 @@ func (um *DxmUserManagement) RolePrivilegeCreate(aepr *api.DXAPIEndPointRequest)
 	if um.CallerMustHoldGivenPrivileges {
 		err = um.rolePrivilegeCreateHeld(aepr, roleId, privilegeId)
 	} else {
-		_, err = um.RolePrivilege.DoCreate(aepr, map[string]any{
-			"role_id":      roleId,
-			"privilege_id": privilegeId,
-		})
+		err = um.refuseDeletedRoleOrPrivilegeText(aepr, roleId, privilegeId)
+		if err == nil {
+			_, err = um.RolePrivilege.DoCreate(aepr, map[string]any{
+				"role_id":      roleId,
+				"privilege_id": privilegeId,
+			})
+		}
 	}
 	if err != nil {
 		return err
@@ -44,10 +47,52 @@ func (um *DxmUserManagement) RolePrivilegeCreate(aepr *api.DXAPIEndPointRequest)
 	return nil
 }
 
+const operationAddPrivilege = "adding a privilege to a role"
+
+// refuseDeletedRoleOrPrivilege returns a 422 when the role or the privilege is marked as deleted. One that is not there
+// at all is left to the database, which refuses it.
+func (um *DxmUserManagement) refuseDeletedRoleOrPrivilege(dtx *databases.DXDatabaseTx, roleId, privilegeId int64) error {
+	for _, c := range []struct {
+		table  *tables.DXTable
+		id     int64
+		entity string
+		reason string
+	}{{um.Role, roleId, "role", "ROLE_NOT_FOUND"}, {um.Privilege, privilegeId, "privilege", "PRIVILEGE_NOT_FOUND"}} {
+		_, row, err := c.table.TxGetByIdNotDeleted(dtx, c.id, "id")
+		if err != nil {
+			return err
+		}
+		if row != nil {
+			continue
+		}
+		if _, row, err = c.table.DXRawTable.TxGetById(dtx, c.id, "id"); err != nil {
+			return err
+		}
+		if row != nil {
+			return api.NewAPIError(http.StatusUnprocessableEntity, c.reason, operationAddPrivilege,
+				fmt.Errorf("the %s with the id %d is deleted", c.entity, c.id), "nothing was changed; send the id of a "+c.entity+" that is not deleted")
+		}
+	}
+	return nil
+}
+
+// refuseDeletedRoleOrPrivilegeText is refuseDeletedRoleOrPrivilege for the ids as the request has them. An id that is not
+// a number is left to the database.
+func (um *DxmUserManagement) refuseDeletedRoleOrPrivilegeText(aepr *api.DXAPIEndPointRequest, roleIdText, privilegeIdText string) error {
+	roleId, roleErr := strconv.ParseInt(roleIdText, 10, 64)
+	privilegeId, privilegeErr := strconv.ParseInt(privilegeIdText, 10, 64)
+	if roleErr != nil || privilegeErr != nil {
+		return nil
+	}
+	return databases.Manager.GetOrCreate(um.DatabaseNameId).Tx(aepr.Context, &aepr.Log, sql.LevelReadCommitted, func(dtx *databases.DXDatabaseTx) error {
+		return um.refuseDeletedRoleOrPrivilege(dtx, roleId, privilegeId)
+	})
+}
+
 // rolePrivilegeCreateHeld is DoCreate of RolePrivilege with the check of CallerMustHoldGivenPrivileges in the same
 // transaction. It answers as DoCreate does; keep the two the same when DoCreate changes.
 func (um *DxmUserManagement) rolePrivilegeCreateHeld(aepr *api.DXAPIEndPointRequest, roleIdText, privilegeIdText string) error {
-	const operation = "adding a privilege to a role"
+	const operation = operationAddPrivilege
 	t := um.RolePrivilege
 	roleId, roleErr := strconv.ParseInt(roleIdText, 10, 64)
 	privilegeId, privilegeErr := strconv.ParseInt(privilegeIdText, 10, 64)
@@ -56,7 +101,7 @@ func (um *DxmUserManagement) rolePrivilegeCreateHeld(aepr *api.DXAPIEndPointRequ
 	}
 	var uid string
 	err := databases.Manager.GetOrCreate(um.DatabaseNameId).Tx(aepr.Context, &aepr.Log, sql.LevelReadCommitted, func(dtx *databases.DXDatabaseTx) error {
-		// A deleted privilege is read too: a session does not leave it out
+		// A deleted privilege is read too: the caller must have it before the answer says that it is deleted
 		_, privilege, err := um.Privilege.TxGetById(dtx, privilegeId, "nameid")
 		if err != nil {
 			return err
@@ -70,6 +115,9 @@ func (um *DxmUserManagement) rolePrivilegeCreateHeld(aepr *api.DXAPIEndPointRequ
 			return err
 		}
 		if err = um.refuseGivenPrivileges(aepr, dtx, []string{nameId}, operation, "privilege "+nameId, roleId); err != nil {
+			return err
+		}
+		if err = um.refuseDeletedRoleOrPrivilege(dtx, roleId, privilegeId); err != nil {
 			return err
 		}
 		_, returning, err := t.TxInsertWithAudit(aepr, dtx, utils.JSON{"role_id": roleId, "privilege_id": privilegeId}, []string{t.FieldNameForRowUid})

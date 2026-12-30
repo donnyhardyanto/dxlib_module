@@ -2,6 +2,31 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-075: a caller could restore a user with more rights than the caller has
+
+- **Reported**: 2026-12-30, by a reading of module/user_management.
+- **Cause**: `UserUndelete` gives a user the earlier roles back, but did not look at `CallerMustHoldGivenPrivileges`. The README named it
+  as not covered. Before BUG-059 was fixed, the handler never worked, so nobody could use this.
+- **Fixed**: 2026-12-30. With the setting on, the answer is 403 `PRIVILEGE_NOT_HELD_BY_CALLER` and the user stays deleted. Test:
+  `TestPostgresCallerMustHoldWhatARestoredUserHas`.
+- **Limit**: `UserActivate`, for a suspended user, is not covered, see the README.
+
+## BUG-074: a deleted role got a privilege, and a role got a deleted privilege
+
+- **Reported**: 2026-12-30, by a reading of module/user_management.
+- **Cause**: `RolePrivilegeCreate` did not look whether the role or the privilege is marked as deleted. A session does not leave a deleted
+  privilege out, so the right worked.
+- **Fixed**: 2026-12-30. The answer is 422 `ROLE_NOT_FOUND` or `PRIVILEGE_NOT_FOUND`. Tests: `TestPostgresNoNewLinkToADeletedRow`,
+  `TestPostgresCallerMustHoldWhatARestoredUserHas`.
+- **Limit**: a privilege that is deleted while a role has it stays in use until it is taken away from the role.
+
+## BUG-073: a deleted user, or a user in a deleted organization, got a role
+
+- **Reported**: 2026-12-30, by a reading of module/user_management.
+- **Cause**: `UserRoleMembershipCreate` looked only for the link of the organization to the role, which stays when the organization is
+  deleted, and did not look at the user.
+- **Fixed**: 2026-12-30. The answer is 404 `ORGANIZATION_NOT_FOUND` or `USER_NOT_FOUND`. Test: `TestPostgresNoNewLinkToADeletedRow`.
+
 ## BUG-072: a sign-out during a refresh of the session did not end it
 
 - **Reported**: 2026-12-30, by a reading of module/self.

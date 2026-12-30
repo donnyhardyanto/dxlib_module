@@ -413,3 +413,85 @@ func TestPostgresAnEditThatIsNotClearIsRefused(t *testing.T) {
 		})
 	}
 }
+
+// A deleted organization, user, role or privilege gets no new link. The link of an absent one keeps the answer of the
+// database, see TestPostgresCallerMustHoldAnAddedPrivilege.
+func TestPostgresNoNewLinkToADeletedRow(t *testing.T) {
+	s := newSchemaStore(t, passwordKey(t), "")
+	s.fill()
+	s.exec(`INSERT INTO user_management.organization (code, name, type, parent_id, is_deleted) VALUES ('gone', 'Gone', 'UNIT', 1, true)`)
+	s.exec(`INSERT INTO user_management.user (loginid, status, is_deleted) VALUES ('gone', 'DELETED', true)`)
+	s.exec(`INSERT INTO user_management.role (nameid, name, is_deleted) VALUES ('GONE', 'Gone', true)`)
+	s.exec(`INSERT INTO user_management.privilege (nameid, name, is_deleted) VALUES ('GONE', 'Gone', true)`)
+	s.exec(`INSERT INTO user_management.organization_role (organization_id, role_id) VALUES (1, 2), (3, 2)`)
+	membership := func(userId, organizationId int64) map[string]any {
+		return map[string]any{"user_id": userId, "organization_id": organizationId, "role_id": int64(2)}
+	}
+	privilege := func(roleId, privilegeId string) map[string]any {
+		return map[string]any{"role_id": roleId, "privilege_id": privilegeId}
+	}
+	const memberships, privileges = `SELECT count(*) FROM user_management.user_role_membership`, `SELECT count(*) FROM user_management.role_privilege`
+	for _, c := range []struct {
+		name   string
+		h      handler
+		params map[string]any
+		status int
+		reason string
+		count  string
+	}{
+		{"a role in a deleted organization", s.um.UserRoleMembershipCreate, membership(1, 3), http.StatusNotFound, "ORGANIZATION_NOT_FOUND", memberships},
+		{"a role for a deleted user", s.um.UserRoleMembershipCreate, membership(2, 1), http.StatusNotFound, "USER_NOT_FOUND", memberships},
+		{"a privilege for a deleted role", s.um.RolePrivilegeCreate, privilege("3", "1"), http.StatusUnprocessableEntity, "ROLE_NOT_FOUND", privileges},
+		{"a deleted privilege for a role", s.um.RolePrivilegeCreate, privilege("2", "2"), http.StatusUnprocessableEntity, "PRIVILEGE_NOT_FOUND", privileges},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := &schemaStore{t, s.um, s.d}
+			before := s.text(c.count)
+			status, body, _ := s.send(c.h, c.params)
+			s.wantAnswer(c.name, status, body, c.status, c.reason)
+			s.want(before, c.count)
+		})
+	}
+	s.call(s.um.UserRoleMembershipCreate, membership(1, 1))
+	s.call(s.um.RolePrivilegeCreate, privilege("2", "1"))
+}
+
+// With CallerMustHoldGivenPrivileges, a caller does not add a deleted role or privilege either, and does not restore a
+// user whose roles hold more than the caller has. A deleted role of that user does not count.
+func TestPostgresCallerMustHoldWhatARestoredUserHas(t *testing.T) {
+	s := guardStore(t)
+	const isDeleted = `SELECT is_deleted FROM user_management.user WHERE id = 3`
+	remove := func() { s.exec(`UPDATE user_management.user SET is_deleted = true, status = 'DELETED' WHERE id = 3`) }
+	params := map[string]any{"id": int64(3)}
+	restore := func(caller int64) error { _, err := s.as(caller, s.um.UserUndelete, params); return err }
+
+	remove()
+	s.um.CallerMustHoldGivenPrivileges = true
+	s.guarded("more than the caller has", 1, s.um.UserUndelete, params, http.StatusForbidden, ReasonPrivilegeNotHeldByCaller)
+	s.want("true", isDeleted)
+	if err := restore(2); err != nil {
+		t.Errorf("a caller with EVERYTHING: %v", err)
+	}
+	s.want("false", isDeleted)
+
+	remove()
+	s.exec(`UPDATE user_management.role SET is_deleted = true WHERE id IN (SELECT role_id FROM user_management.user_role_membership WHERE user_id = 3)`)
+	if err := restore(1); err != nil {
+		t.Errorf("the roles of the user are deleted: %v", err)
+	}
+	s.exec(`UPDATE user_management.role SET is_deleted = false`)
+
+	remove()
+	s.um.CallerMustHoldGivenPrivileges = false
+	if err := restore(1); err != nil {
+		t.Errorf("the rule is off: %v", err)
+	}
+
+	s.um.CallerMustHoldGivenPrivileges = true
+	add := map[string]any{"role_id": "4", "privilege_id": "2"}
+	s.exec(`UPDATE user_management.privilege SET is_deleted = true WHERE id = 2`)
+	s.guarded("a deleted privilege", 2, s.um.RolePrivilegeCreate, add, http.StatusUnprocessableEntity, "PRIVILEGE_NOT_FOUND")
+	s.exec(`UPDATE user_management.privilege SET is_deleted = false WHERE id = 2`)
+	s.exec(`UPDATE user_management.role SET is_deleted = true WHERE id = 4`)
+	s.guarded("a deleted role", 2, s.um.RolePrivilegeCreate, add, http.StatusUnprocessableEntity, "ROLE_NOT_FOUND")
+}

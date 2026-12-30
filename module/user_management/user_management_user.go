@@ -1362,6 +1362,9 @@ func (um *DxmUserManagement) UserUndelete(aepr *api.DXAPIEndPointRequest) (err e
 		if !userIsDeleted {
 			return errors.New("USER_IS_NOT_DELETED")
 		}
+		if err2 = um.refuseRestoreUser(aepr, tx, userId); err2 != nil {
+			return err2
+		}
 
 		_, err2 = um.User.TxUpdateSimple(tx, utils.JSON{
 			"status":     UserStatusActive,
