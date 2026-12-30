@@ -47,6 +47,7 @@ Every change a consumer can notice, newest version first. A change on `main` tha
 
 | Version | Before | Now | Who is affected | What to do |
 | --- | --- | --- | --- | --- |
+| Unreleased | The module took OpenTelemetry v1.47.0. Its trace and metric exporters could lose a batch for one malformed text, wait without end on a bad `Retry-After` of the collector, and write a malformed header setting to the log (GHSA-49pp-h3pg-v763, GHSA-fjhj-hvgg-j937, GHSA-g3pw-h497-xqr9). With `OTEL_EXPORTER_OTLP_INSECURE=true` they sent plain text to an `https://` endpoint. | OpenTelemetry is v1.48.0, which fixes these. The scheme of `OTEL_EXPORTER_OTLP_ENDPOINT` wins over `OTEL_EXPORTER_OTLP_INSECURE`: an `https://` endpoint always gets TLS. | A service that has OpenTelemetry on and sets an `https://` endpoint together with `OTEL_EXPORTER_OTLP_INSECURE=true`. | Write `http://` in the endpoint when the collector takes plain text. |
 | Unreleased | `user_management` let a caller give any role and add any privilege to a role, also a right that the caller does not have. | `CallerMustHoldGivenPrivileges` of `DxmUserManagement` is new and off. When it is on, `UserRoleMembershipCreate`, `UserCreate`, `UserCreateV2`, `UserCreateBulk` and `RolePrivilegeCreate` answer 403 `PRIVILEGE_NOT_HELD_BY_CALLER` to a caller who does not have each privilege that is given. | Nobody, until a service sets it. | See "Rules for giving and taking roles". |
 | Unreleased | `user_management` let the last active user of an important role lose it, so that nobody could manage the service any more. | `ProtectedRoleNameIds` of `DxmUserManagement` is new and empty. A change that takes a role in it away from its last active user is answered 409 `LAST_PROTECTED_ROLE_HOLDER`, and a change of its nameid 409 `PROTECTED_ROLE_NAMEID`. | Nobody, until a service sets it. | See "Rules for giving and taking roles". |
 | Unreleased | `user_management` had no handler that deletes a role. A service called `Role.RequestSoftDelete` and raised the privilege versions itself. | `RoleDelete` (parameter `id`) and `RoleDeleteByUid` (parameter `uid`) mark a role as deleted and make the live sessions of its users reload. They answer 503 `ACCESS_CHANGE_NOT_SAVED` when the session store does not answer. | Nobody, until a service uses them. | Use them in place of `Role.RequestSoftDelete` and `Role.RequestSoftDeleteByUid`, which do not know the protected roles. |
@@ -965,11 +966,19 @@ Current entries:
   required only through dxlib, which uses `argon2` and `bcrypt`. Nothing imports openpgp, and
   govulncheck reports the package is not called. Review by 2027-04-05, or sooner if a fix appears.
 
+- `GHSA-fjhj-hvgg-j937` in `go.opentelemetry.io/otel/exporters/otlp/otlptrace`, accepted 2026-12-30 at
+  v1.48.0. The two exporters that had the fault, `otlptracehttp` and `otlpmetrichttp`, are fixed in
+  v1.48.0. The OSV record gives the base module `otlptrace` no fixed version, but the GitHub advisory
+  limits it to versions below 1.3.0, and v1.48.0 of it holds no retry code. govulncheck does not know this
+  advisory, so the advisory and the source are the proof here. The entry matches the id and not a version:
+  do not go back to v1.47.0 or older while it is here. Review by 2027-03-30, or as soon as the OSV record
+  has the upper limit; then remove the entry.
+
 - `github.com/donnyhardyanto/dxlib`: MIT, read from its `LICENSE` file. Recorded because the licence
   lookup the pre-commit scan makes (deps.dev, through osv-scanner) has nothing for a release tagged the
   same day, which refuses the commit that moves the pin.
 
-A project that depends on dxlib_module inherits this finding through its `go.mod`. It can accept it
+A project that depends on dxlib_module inherits `GO-2026-5932` through its `go.mod`. It can accept it
 the same way, citing this entry or dxlib's, provided its own govulncheck run shows the same: openpgp
 not called.
 
