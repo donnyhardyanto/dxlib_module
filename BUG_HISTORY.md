@@ -2,6 +2,61 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-056: a menu item without item_index disappeared without a message
+
+- **Reported**: 2026-12-28, by a reading of module/self.
+- **Cause**: `fetchMenuTree` of `module/self/self.go` skipped a row of `menu_item` whose `item_index` is NULL. The items below it
+  were lost too, and the log said nothing.
+- **Fixed**: 2026-12-30. The row and the rows below it are still left out, because the menu has no place for them. A warning in the log has
+  each id and the reason. Test: `TestMenuLeavesOutAnItemWithoutAnIndex`.
+
+## BUG-055: one of two menu items with the same item_index was lost
+
+- **Reported**: 2026-12-28, by a reading of module/self.
+- **Cause**: `fetchMenuTree` kept the children of an item in a Go map with `item_index` as the key, so the later one replaced the
+  other. The default of `item_index` is 0, so this is normal data.
+- **Fixed**: 2026-12-30. Both are in the menu, in the order of their ids. Test: `TestMenuKeepsItemsWithTheSameIndex`.
+
+## BUG-054: the lower levels of the menu had another shape
+
+- **Reported**: 2026-12-28, by a reading of module/self.
+- **Cause**: `fetchMenuTree` made a sorted list only of the children of the top items. Below that, `children` stayed a map, which is
+  a JSON object with `item_index` as the key.
+- **Fixed**: 2026-12-30. `children` is a sorted list at each level. This changes what a client reads, see the README. Test:
+  `TestMenuIsASortedListAtEachLevel`.
+
+## BUG-053: the top menu items had another order at each sign-in
+
+- **Reported**: 2026-12-28, by a reading of module/self.
+- **Cause**: `fetchMenuTree` collected the top items from a Go map, which has no order, and did not sort them.
+- **Fixed**: 2026-12-30. Each level is sorted by `item_index` and then by `id`. Test: `TestMenuHasTheSameOrderAtEachSignIn`.
+
+## BUG-052: a top menu item was shown without the right for it
+
+- **Reported**: 2026-12-28, by a reading of module/self.
+- **Cause**: `fetchMenuTree` removed only children. A top item stayed when the user had no right for it and for nothing below it. The
+  endpoints were not open by this: they check the privilege themselves.
+- **Fixed**: 2026-12-30. One rule holds at each level: an item is shown when the user has its privilege, or when an item below it is shown. An
+  empty menu is an empty list and never null. Test: `TestMenuShowsNoItemWithoutARight`.
+- **Limit**: a top item without a privilege, which every user saw before, is now shown only for the items below it.
+
+## BUG-051: a circle in the parents of a menu item stopped the service
+
+- **Reported**: 2026-12-28, by a reading of module/self.
+- **Cause**: `setParentMenuItemAllowed` of `module/self/self.go` followed `parent_id` without an end. The stack became full, and Go
+  ends the process then: no handler can recover from it. The sign-in or the reload of any user with the right for an item
+  in or below the circle did this.
+- **Fixed**: 2026-12-30. The menu is read from the top items down, so a circle is never reached. Its items and the items below them are left out,
+  and a warning in the log has each id and the reason. Test: `TestMenuLeavesOutACircle`.
+
+## BUG-050: a deleted parent of a menu item stopped the sign-in
+
+- **Reported**: 2026-12-28, by a reading of module/self.
+- **Cause**: when the parent of an item was deleted or absent, `fetchMenuTree` wrote to a nil map. This panic stopped the sign-in
+  and the reload of a session for every user, with the right for the item or not.
+- **Fixed**: 2026-12-30. The item and the items below it are left out, and a warning in the log has each id and the reason. Test:
+  `TestMenuLeavesOutAnItemWithoutItsParent`.
+
 ## BUG-049: a user could change the columns of the own account through the profile edit
 
 - **Reported**: 2026-12-29, by a reading of module/self.

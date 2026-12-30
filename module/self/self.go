@@ -1,6 +1,12 @@
+// Package self holds the handlers of the signed-in user: the sign-in and the sign-out, the session with its privileges
+// and its menu, the profile and the password, and the middleware that checks the session and the privilege of a request.
+//
+// The session has the menu of the user in menu_tree_root. The menu decides only what is shown. The protection is the
+// privilege check of the endpoint: an endpoint without privileges is open to each signed-in user, in the menu or not.
 package self
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"database/sql"
@@ -371,123 +377,112 @@ type MenuItem struct {
 	Children []*MenuItem // Children menu items
 }
 
-func setParentMenuItemAllowed(allMenuItem *map[int64]utils.JSON, menuItem *utils.JSON) {
-	if menuItem == nil {
-		return
-	}
-	parentID, ok := (*menuItem)["parent_id"].(int64)
-	if !ok {
-		return
-	}
-	parentMenuItem, exists := (*allMenuItem)[parentID]
-	if !exists {
-		return
-	}
-	parentMenuItem["allowed"] = true
-	setParentMenuItemAllowed(allMenuItem, &parentMenuItem)
+// menuEntry is a row of menu_item whose id and item_index are read.
+type menuEntry struct {
+	id, index int64
+	item      utils.JSON
 }
 
-// pruneMenuItems recursively prunes the menu items that are not allowed
-func pruneMenuItems(menuItem *utils.JSON) {
-	children, ok := (*menuItem)["children"].(map[int64]*utils.JSON)
-	if !ok {
-		return
-	}
-	for id, childMenuItemPtr := range children {
-		childMenuItem := *childMenuItemPtr
-		allowed, ok := childMenuItem["allowed"].(bool)
-		if !ok || !allowed {
-			delete(children, id)
-		} else {
-			pruneMenuItems(&childMenuItem)
-		}
-	}
-}
-
+// fetchMenuTree gives the menu of a user who has these privileges. Each level is a list, sorted by item_index and then
+// by id, and an empty level is an empty list.
+//
+// An item is in the menu when the user has its privilege, or when an item below it is in the menu. So an item without a
+// privilege is there only for the items below it. The menu decides only what is shown: the privilege check of the endpoint
+// is the protection.
 func (s *DxmSelf) fetchMenuTree(ctx context.Context, l *log.DXLog, userEffectivePrivilegeIds map[string]int64) ([]*utils.JSON, error) {
-	// select all menu items available
-	allMenuItems := map[int64]utils.JSON{}
 	_, menuItems, err := user_management.ModuleUserManagement.MenuItem.Select(ctx, l, nil, nil, nil, db.DXDatabaseTableFieldsOrderBy{"id": "ASC"}, nil, nil)
 	if err != nil {
 		return nil, err
 	}
-	for _, menuItem := range menuItems {
-		menuItemId, ok := menuItem["id"].(int64)
-		if !ok {
-			continue
-		}
-		allMenuItems[menuItemId] = menuItem
+	menu, leftOut := buildMenu(menuItems, slices.Collect(maps.Values(userEffectivePrivilegeIds)))
+	if len(leftOut) > 0 {
+		l.Warnf("The menu leaves out %d rows of menu_item, correct or delete them: %s", len(leftOut), strings.Join(leftOut, "; "))
 	}
+	return menu, nil
+}
 
-	// Build the complete menu tree
-	var roots []*utils.JSON
-	for _, menuItem := range allMenuItems {
-		menuItemIndex, ok := menuItem["item_index"].(int64)
-		if !ok {
-			continue
-		}
-		if menuItem["children"] == nil {
-			menuItem["children"] = map[int64]*utils.JSON{}
-		}
-		if menuItem["parent_id"] != nil {
-			parentId, ok := menuItem["parent_id"].(int64)
-			if !ok {
-				continue
-			}
-			parentMenuItem := allMenuItems[parentId]
-			//			menuItem["parent_menu_item"] = &parentMenuItem
-			menuItem["allowed"] = false
-			if parentMenuItem["children"] == nil {
-				parentMenuItem["children"] = map[int64]*utils.JSON{}
-			}
-			parentChildren, ok := parentMenuItem["children"].(map[int64]*utils.JSON)
-			if ok {
-				parentChildren[menuItemIndex] = &menuItem
-			}
-		} else {
-			roots = append(roots, &menuItem)
+// buildMenu makes the menu of fetchMenuTree from the rows of menu_item. A fault in a row must not stop a sign-in: the
+// row and the rows below it are not in the menu, and leftOut has the id and the reason of each.
+func buildMenu(menuItems []utils.JSON, privilegeIds []int64) (menu []*utils.JSON, leftOut []string) {
+	ids := map[int64]bool{}
+	for _, item := range menuItems {
+		if id, ok := item["id"].(int64); ok {
+			ids[id] = true
 		}
 	}
 
-	// only keep menu items that the user has access to
-	for _, privilegeId := range userEffectivePrivilegeIds {
-		for _, menuItem := range allMenuItems {
-			if menuItem["privilege_id"] == privilegeId {
-				menuItem["allowed"] = true
-				setParentMenuItemAllowed(&allMenuItems, &menuItem)
-				continue
-			}
+	var top []menuEntry
+	children := map[int64][]menuEntry{}
+	parentOf := map[int64]int64{} // of the rows that are in children
+	for _, item := range menuItems {
+		id, idOk := item["id"].(int64)
+		index, indexOk := item["item_index"].(int64)
+		parentId, parentOk := item["parent_id"].(int64)
+		row := menuEntry{id: id, index: index, item: item}
+		switch {
+		case !idOk:
+			leftOut = append(leftOut, fmt.Sprintf("%v (its id is not an integer)", item["id"]))
+		case item["item_index"] == nil:
+			leftOut = append(leftOut, fmt.Sprintf("%d (it has no item_index)", id))
+		case !indexOk:
+			leftOut = append(leftOut, fmt.Sprintf("%d (its item_index %v is not an integer)", id, item["item_index"]))
+		case item["parent_id"] == nil:
+			top = append(top, row)
+		case !parentOk:
+			leftOut = append(leftOut, fmt.Sprintf("%d (its parent_id %v is not an integer)", id, item["parent_id"]))
+		case !ids[parentId]:
+			leftOut = append(leftOut, fmt.Sprintf("%d (its parent %d is deleted or does not exist)", id, parentId))
+		default:
+			children[parentId] = append(children[parentId], row)
+			parentOf[id] = parentId
 		}
 	}
 
-	// prune from allMenuItems the menu items that are not allowed
-	for _, menuItemPtr := range roots {
-		menuItem := *menuItemPtr
-		pruneMenuItems(&menuItem)
-	}
-
-	// sort the children of each menu item by menuItem[item_index]
-	for _, menuItemPtr := range roots {
-		menuItem := *menuItemPtr
-		children, ok := menuItem["children"].(map[int64]*utils.JSON)
-		if !ok {
-			continue
-		}
-		sortedChildren := make([]*utils.JSON, 0, len(children))
-		for _, childMenuItemPtr := range children {
-			childMenuItem := *childMenuItemPtr
-			//			delete(childMenuItem, "parent_menu_item")
-			sortedChildren = append(sortedChildren, &childMenuItem)
-		}
-		// Sort the slice based on item_index
-		sort.Slice(sortedChildren, func(i, j int) bool {
-			iIdx, _ := (*sortedChildren[i])["item_index"].(int64)
-			jIdx, _ := (*sortedChildren[j])["item_index"].(int64)
-			return iIdx < jIdx
+	// The rows are read from the top down, so a row whose parents form a circle is never reached.
+	reached := map[int64]bool{}
+	var shown func(level []menuEntry) []*utils.JSON
+	shown = func(level []menuEntry) []*utils.JSON {
+		slices.SortFunc(level, func(a, b menuEntry) int {
+			return cmp.Or(cmp.Compare(a.index, b.index), cmp.Compare(a.id, b.id))
 		})
-		menuItem["children"] = sortedChildren
+		items := make([]*utils.JSON, 0, len(level)) // never nil, which JSON writes as null
+		for _, row := range level {
+			reached[row.id] = true
+			below := shown(children[row.id])
+			privilegeId, ok := row.item["privilege_id"].(int64)
+			if len(below) == 0 && (!ok || !slices.Contains(privilegeIds, privilegeId)) {
+				continue
+			}
+			row.item["allowed"] = true
+			row.item["children"] = below
+			items = append(items, &row.item)
+		}
+		return items
 	}
-	return roots, nil
+	menu = shown(top)
+
+	for _, id := range slices.Sorted(maps.Keys(parentOf)) {
+		switch {
+		case reached[id]:
+		case isItsOwnAncestor(id, parentOf):
+			leftOut = append(leftOut, fmt.Sprintf("%d (its parents form a circle)", id))
+		default:
+			leftOut = append(leftOut, fmt.Sprintf("%d (its parent %d is left out)", id, parentOf[id]))
+		}
+	}
+	return menu, leftOut
+}
+
+// isItsOwnAncestor tells whether the parents of a row lead back to the row.
+func isItsOwnAncestor(id int64, parentOf map[int64]int64) bool {
+	seen := map[int64]bool{}
+	for parent, ok := parentOf[id]; ok && !seen[parent]; parent, ok = parentOf[parent] {
+		if parent == id {
+			return true
+		}
+		seen[parent] = true
+	}
+	return false
 }
 
 func (s *DxmSelf) SelfConfiguration(aepr *api.DXAPIEndPointRequest) (err error) {
