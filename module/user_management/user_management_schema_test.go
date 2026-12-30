@@ -70,8 +70,8 @@ func postgreSQLSchema(t *testing.T, um *DxmUserManagement) string {
 
 func TestPostgreSQLSchemaMakesEveryTableAndViewOfInit(t *testing.T) {
 	um := initializedUserManagement(&databases.EncryptionKeyDef{SessionKey: testPasswordSessionKey}, "")
-	if n := len(schemaTables(um)); n != 13 {
-		t.Errorf("Init makes %d tables, want 13: change this number with Init", n)
+	if n := len(schemaTables(um)); n != 15 {
+		t.Errorf("Init makes %d tables, want 15: change this number with Init", n)
 	}
 	text := postgreSQLSchema(t, um)
 	if missing := notMadeBy(um, text); len(missing) != 0 {

@@ -9,6 +9,8 @@ import (
 
 	"github.com/donnyhardyanto/dxlib/databases"
 	"github.com/donnyhardyanto/dxlib/log"
+
+	"github.com/donnyhardyanto/dxlib_module/v2/module/internal/identitylock"
 )
 
 // Database runs a transaction. *databases.DXDatabase and credentials.PostgresConnection implement it.
@@ -95,12 +97,6 @@ func (s *DBStore) ByIdentity(ctx context.Context, p Provider, subject string) (U
 const sqlUsersByEmail = `SELECT id, uid FROM user_management.user
 WHERE lower(email COLLATE "C") = lower($1::text COLLATE "C") AND NOT is_deleted AND status <> 'DELETED' ORDER BY id LIMIT 2`
 
-const sqlLinkLock = `SELECT pg_advisory_xact_lock(hashtextextended($1, $2))`
-
-// linkLockSeed is the seed of hashtextextended for the per-user link lock: a fixed number, so this lock's keys are told
-// apart from other advisory locks that hash the same text with another seed.
-const linkLockSeed = 0x6f696463 // "oidc"
-
 const sqlLinkState = `SELECT u.status = $2 AND NOT u.is_deleted,
 EXISTS (SELECT 1 FROM user_management.user_password w WHERE w.user_id = u.id AND NOT w.is_deleted)
 FROM user_management.user u WHERE u.id = $1`
@@ -112,7 +108,8 @@ const sqlInsertIdentity = `INSERT INTO user_management.user_identity (user_id, u
 VALUES ($1, $2, NULLIF($3, ''), $4)`
 
 // LinkByEmail links the one user with the address to the subject. A transaction-level advisory lock on the user is held
-// from the checks to the insert, so two first sign-ins of one user make one link, also from two servers.
+// from the checks to the insert, so two first sign-ins of one user make one link, also from two servers. The handlers of
+// module/user_management that add and remove a link take the same lock.
 //
 // A DBStore makes one link at a time. allow runs inside the transaction and may need a second connection of the same
 // pool (the service's password check, the audit store): many links at once could take the whole pool and then wait for
@@ -137,8 +134,8 @@ func (s *DBStore) LinkByEmail(ctx context.Context, p Provider, l Link, allow fun
 			u = User{}
 			return ErrEmailNotUnique, nil
 		}
-		if _, err := dtx.Tx.ExecContext(ctx, sqlLinkLock, "oidc-link:"+u.UUID, linkLockSeed); err != nil {
-			return nil, fmt.Errorf("locking the links of user %s: %w", u.UUID, err)
+		if err := identitylock.Lock(ctx, dtx, u.UUID); err != nil {
+			return nil, err
 		}
 		// Read after the lock, so a link that another sign-in just stored is seen.
 		var active bool

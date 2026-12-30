@@ -35,12 +35,23 @@ func (um *DxmUserManagement) refuseGiveRole(aepr *api.DXAPIEndPointRequest, dtx 
 	if err != nil {
 		return err
 	}
-	return um.refuseGivenPrivileges(aepr, dtx, given, "giving a role to a user", target, roleId)
+	return um.refuseGivenPrivileges(aepr, dtx, given, "giving a role to a user", target, nextOtherRole, roleId)
 }
 
-// refuseRestoreUser returns a 403 when CallerMustHoldGivenPrivileges is set and a role of the deleted user holds a
-// privilege that the caller does not have: the user has these roles again after UserUndelete.
+const (
+	nextOtherRole  = "nothing was changed; ask a user who has these privileges to do it, or choose a role without them"
+	nextHigherUser = "nothing was changed; ask a user who has these privileges to do it"
+)
+
+// refuseRestoreUser is refuseRolesOfUser for UserUndelete: the deleted user has the roles again after it.
 func (um *DxmUserManagement) refuseRestoreUser(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, userId int64) error {
+	return um.refuseRolesOfUser(aepr, dtx, "restoring a deleted user", nextOtherRole, userId)
+}
+
+// refuseRolesOfUser returns a 403 when CallerMustHoldGivenPrivileges is set and a role of the user holds a privilege that
+// the caller does not have. It is for a change after which somebody can use the rights of the user. The status of the user
+// does not count: a user who is suspended now can be active again later, with the same roles.
+func (um *DxmUserManagement) refuseRolesOfUser(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, operation, next string, userId int64) error {
 	if !um.CallerMustHoldGivenPrivileges {
 		return nil
 	}
@@ -53,7 +64,7 @@ func (um *DxmUserManagement) refuseRestoreUser(aepr *api.DXAPIEndPointRequest, d
 		if err != nil {
 			return err
 		}
-		if err = um.refuseGivenPrivileges(aepr, dtx, given, "restoring a deleted user", fmt.Sprintf("user %d", userId), roleId); err != nil {
+		if err = um.refuseGivenPrivileges(aepr, dtx, given, operation, fmt.Sprintf("user %d", userId), next, roleId); err != nil {
 			return err
 		}
 	}
@@ -61,7 +72,7 @@ func (um *DxmUserManagement) refuseRestoreUser(aepr *api.DXAPIEndPointRequest, d
 }
 
 // refuseGivenPrivileges returns a 403 when the caller does not have each of the given privileges now.
-func (um *DxmUserManagement) refuseGivenPrivileges(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, given []string, operation, target string, roleId int64) error {
+func (um *DxmUserManagement) refuseGivenPrivileges(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, given []string, operation, target, next string, roleId int64) error {
 	callerId, ok := aepr.LocalData["user_id"].(int64)
 	var held []string
 	if ok {
@@ -86,8 +97,7 @@ func (um *DxmUserManagement) refuseGivenPrivileges(aepr *api.DXAPIEndPointReques
 	aepr.Log.Warnf("%s: refused %s: caller %s, target %s, role %d, privileges the caller does not have: %s",
 		ReasonPrivilegeNotHeldByCaller, operation, callerText(aepr), target, roleId, names)
 	return api.NewAPIError(http.StatusForbidden, ReasonPrivilegeNotHeldByCaller, operation,
-		errors.Errorf("you do not have these privileges of role %d yourself: %s", roleId, names),
-		"nothing was changed; ask a user who has these privileges to do it, or choose a role without them")
+		errors.Errorf("you do not have these privileges of role %d yourself: %s", roleId, names), next)
 }
 
 func callerText(aepr *api.DXAPIEndPointRequest) string {

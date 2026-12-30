@@ -81,6 +81,7 @@ var exampleMenu = user_management.MenuDefinition{
 		{NameId: "EVERYTHING", Name: "Everything"},
 		{NameId: base.PrivilegeNameIdSetMaintenance, Name: "Set the maintenance mode"},
 		{NameId: "app-a.user.create", Name: "Create users"},
+		{NameId: "app-a.user.link", Name: "Add and remove the sign-in links of users"},
 		{NameId: "app-a.job.read", Name: "Read jobs"},
 		{NameId: "app-a.job.create", Name: "Create jobs"},
 	},
@@ -221,6 +222,11 @@ func startExampleService(t *testing.T) (string, *databases.DXDatabase) {
 	post("/profile", nil, s.SelfProfile, signedIn) // no privilege: open for each signed-in user
 	post("/user/create", []api.DXAPIEndPointParameter{text("loginid", true), text("email", true), text("fullname", true), text("phonenumber", true),
 		text("password", true), number("organization_id"), number("role_id"), text("place", false)}, um.UserCreateV2, signedIn, "app-a.user.create")
+	post("/user/create-without-password", []api.DXAPIEndPointParameter{text("loginid", true), text("email", true), text("fullname", true), text("phonenumber", true),
+		number("organization_id"), number("role_id"), text("place", false)}, um.UserCreateWithoutPassword, signedIn, "app-a.user.create")
+	post("/user/link/add", []api.DXAPIEndPointParameter{number("user_id"), text("provider", true), text("provider_user_id", true), text("provider_organization", false)},
+		um.UserIdentityCreate, signedIn, "app-a.user.link")
+	post("/user/link/remove", []api.DXAPIEndPointParameter{number("user_id"), text("provider", true)}, um.UserIdentitySoftDelete, signedIn, "app-a.user.link")
 	post("/role/give", []api.DXAPIEndPointParameter{number("user_id"), number("organization_id"), number("role_id"), text("place", false)},
 		um.UserRoleMembershipCreate, signedIn, "app-a.user.create")
 	jobIn := func(privilege string) api.DXAPIEndPointExecuteFunc {
@@ -436,6 +442,24 @@ func TestExampleServiceOfTheDocument(t *testing.T) {
 
 	// A role without a place gives no place: the superadmin has the privilege and no row in role_place
 	superadmin.want(http.StatusForbidden, "/job/read", utils.JSON{"place": "north"})
+
+	// A user without a password, and the link of a user to an account at a provider: each one has its privilege
+	if _, err := d.Connection.Exec(`INSERT INTO user_management.user_identity_provider (nameid, name, issuer_address, user_claim_name)
+		VALUES ('GOOGLE', 'Google', 'https://accounts.google.com', 'sub')`); err != nil {
+		t.Fatal(err)
+	}
+	withoutPassword := utils.JSON{"loginid": "ben", "email": "ben@example.test", "fullname": "Ben", "phonenumber": "0800", "organization_id": 1, "role_id": reader}
+	addLink := utils.JSON{"user_id": annId, "provider": "GOOGLE", "provider_user_id": "1234567890"}
+	removeLink := utils.JSON{"user_id": annId, "provider": "GOOGLE"}
+	ann.want(http.StatusForbidden, "/user/create-without-password", withoutPassword)
+	superadmin.want(http.StatusOK, "/user/create-without-password", withoutPassword)
+	ann.want(http.StatusForbidden, "/user/link/add", addLink)
+	superadmin.want(http.StatusOK, "/user/link/add", addLink)
+	superadmin.want(http.StatusConflict, "/user/link/add", addLink)
+	ann.want(http.StatusForbidden, "/user/link/remove", removeLink)
+	superadmin.want(http.StatusOK, "/user/link/remove", removeLink)
+	superadmin.want(http.StatusNotFound, "/user/link/remove", removeLink)
+	superadmin.want(http.StatusOK, "/user/link/add", addLink)
 
 	ann.want(http.StatusOK, "/sign-out", nil)
 	ann.want(http.StatusUnauthorized, "/profile", nil)

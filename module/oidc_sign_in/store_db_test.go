@@ -12,6 +12,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
@@ -20,8 +22,10 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/donnyhardyanto/dxlib/api"
 	"github.com/donnyhardyanto/dxlib/base"
 	"github.com/donnyhardyanto/dxlib/databases"
+	"github.com/donnyhardyanto/dxlib/utils"
 
 	"github.com/donnyhardyanto/dxlib_module/v2/module/auth_audit"
 	"github.com/donnyhardyanto/dxlib_module/v2/module/credentials"
@@ -388,5 +392,137 @@ func TestPostgresMicrosoftStoresTheTenantAndTheObjectID(t *testing.T) {
 	if all, right := r.count(`SELECT count(*) FROM user_management.user_identity`), r.count(`SELECT count(*) FROM user_management.user_identity
 		WHERE provider_user_id = $1 AND provider_organization = $2`, msOID, msTenant); all != 1 || right != 1 {
 		t.Fatalf("%d links, %d with tid and oid, want one", all, right)
+	}
+}
+
+// adminModule is the module user_management on the database of the rig, as a service has it for its administrators.
+func (r *pgRig) adminModule() *user_management.DxmUserManagement {
+	r.t.Helper()
+	d := databases.Manager.NewDatabase("oidc-admin-"+r.admin.DatabaseName, false, false)
+	d.DatabaseType, d.IsConfigured = base.DXDatabaseTypePostgreSQL, true
+	d.Address, d.UserName, d.UserPassword = r.admin.Address, r.admin.UserName, r.admin.UserPassword
+	d.DatabaseName, d.ConnectionOptions = r.admin.DatabaseName, r.admin.ConnectionOptions
+	d.ConnectionString, d.NonSensitiveConnectionString = r.admin.ConnectionString, "test"
+	if err := d.Connect(); err != nil {
+		r.t.Fatal(err)
+	}
+	r.t.Cleanup(func() { _ = d.Disconnect() })
+	um := &user_management.DxmUserManagement{}
+	um.Init(d.NameId, nil)
+	return um
+}
+
+func administer(h func(*api.DXAPIEndPointRequest) error, params map[string]any) error {
+	var w http.ResponseWriter = httptest.NewRecorder()
+	aepr := &api.DXAPIEndPointRequest{
+		Context:         context.Background(),
+		Request:         httptest.NewRequest(http.MethodPost, "/administer", nil),
+		ResponseWriter:  &w,
+		EndPoint:        &api.DXAPIEndPoint{EndPointType: api.EndPointTypeHTTPJSON},
+		ParameterValues: map[string]*api.DXAPIEndPointRequestParameterValue{},
+		LocalData:       utils.JSON{},
+	}
+	for k, v := range params {
+		aepr.ParameterValues[k] = &api.DXAPIEndPointRequestParameterValue{Owner: aepr, Value: v}
+	}
+	return h(aepr)
+}
+
+func (r *pgRig) mustAdminister(h func(*api.DXAPIEndPointRequest) error, params map[string]any) {
+	r.t.Helper()
+	if err := administer(h, params); err != nil {
+		r.t.Fatalf("%v: %v", params, err)
+	}
+}
+
+func (r *pgRig) idOf(uid string) int64 {
+	r.t.Helper()
+	return int64(r.count(`SELECT id FROM user_management.user WHERE uid = $1`, uid))
+}
+
+// The first sign-in links a user that UserCreateWithoutPassword made.
+func TestPostgresAUserCreatedWithoutAPasswordLinksByEmail(t *testing.T) {
+	r := newPGRig(t)
+	r.mustAdminister(r.adminModule().UserCreateWithoutPassword, map[string]any{"loginid": "alice", "email": "alice@example.test", "fullname": "Alice", "phonenumber": "0800"})
+	var alice string
+	if err := r.admin.Connection.QueryRow(`SELECT uid FROM user_management.user WHERE loginid = 'alice'`).Scan(&alice); err != nil {
+		t.Fatal(err)
+	}
+	g := newRig(t, testIssuer, nil)
+	g.signIn.store = r.store
+	if res, err := g.signInAll(); err != nil || res.Session.UserUUID != alice {
+		t.Fatalf("the first sign-in: %v", err)
+	}
+	if n := r.count(`SELECT count(*) FROM user_management.user_identity WHERE NOT is_deleted`); n != 1 {
+		t.Fatalf("%d links, want 1", n)
+	}
+}
+
+// An administrator links a user who has a password, and removes the link. It does not come back by email.
+func TestPostgresTheLinkOfAnAdministrator(t *testing.T) {
+	r := newPGRig(t)
+	um := r.adminModule()
+	alice := r.user("alice", "alice@example.test")
+	r.exec(`INSERT INTO user_management.user_password (user_id, value_encrypted) SELECT id, '\x01' FROM user_management.user`)
+	g := newRig(t, testIssuer, nil)
+	g.signIn.store = r.store
+	subject := g.subject
+	signIn := func() error { _, err := g.signInAll(); return err }
+	find := func() (User, error) { return r.store.ByIdentity(context.Background(), r.p, subject) }
+
+	if err := signIn(); !errors.Is(err, ErrHasPassword) {
+		t.Fatalf("the sign-in of a user with a password: %v, want %v", err, ErrHasPassword)
+	}
+	add := map[string]any{"user_id": r.idOf(alice), "provider": "TEST", "provider_user_id": subject}
+	r.mustAdminister(um.UserIdentityCreate, add)
+	u, err := find()
+	r.want(u, err, alice, nil)
+	if err := signIn(); err != nil {
+		t.Fatalf("the sign-in after the administrator added the link: %v", err)
+	}
+
+	r.mustAdminister(um.UserIdentitySoftDelete, map[string]any{"user_id": r.idOf(alice), "provider": "TEST"})
+	u, err = find()
+	r.want(u, err, "", ErrUnknownUser)
+	r.exec(`UPDATE user_management.user_password SET is_deleted = true`) // so that only the removed link stands in the way
+	u, err = r.link(subject, "alice@example.test")
+	r.want(u, err, alice, ErrLinkRemoved)
+	u, err = r.link("another account", "alice@example.test")
+	r.want(u, err, alice, ErrLinkRemoved)
+	if err := signIn(); !errors.Is(err, ErrLinkRemoved) {
+		t.Fatalf("the sign-in after the link was removed: %v, want %v", err, ErrLinkRemoved)
+	}
+
+	r.mustAdminister(um.UserIdentityCreate, add)
+	if err := signIn(); err != nil {
+		t.Fatalf("the sign-in after the link was added again: %v", err)
+	}
+}
+
+// An administrator adds a link of a user during the first sign-in of this user: the handler waits for the sign-in.
+func TestPostgresTheAdministratorWaitsForTheFirstSignIn(t *testing.T) {
+	r := newPGRig(t)
+	um := r.adminModule()
+	alice := r.user("alice", "alice@example.test")
+	params := map[string]any{"user_id": r.idOf(alice), "provider": "TEST", "provider_user_id": "s-2"}
+	done := make(chan error, 1)
+	u, err := r.store.LinkByEmail(context.Background(), r.p, Link{Subject: "s-1", Email: "alice@example.test"}, func(User) error {
+		go func() { done <- administer(um.UserIdentityCreate, params) }()
+		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			if r.count(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'advisory'`) == 1 {
+				return nil
+			}
+			if len(done) != 0 || time.Now().After(deadline) {
+				return errors.New("the handler did not wait for the lock")
+			}
+		}
+	})
+	r.want(u, err, alice, nil)
+	var refusal *api.DXAPIError
+	if err := <-done; !errors.As(err, &refusal) || refusal.Code != user_management.ReasonUserIdentityExists {
+		t.Fatalf("the handler: %v, want %s", err, user_management.ReasonUserIdentityExists)
+	}
+	if n := r.count(`SELECT count(*) FROM user_management.user_identity`); n != 1 {
+		t.Fatalf("%d links, want 1", n)
 	}
 }

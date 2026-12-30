@@ -25,6 +25,10 @@
 // MenuItemEdit, MenuItemMove, MenuItemDelete and MenuItemList are the handlers of a menu page. MenuSynchronize writes the
 // privileges and the menu that a service lists in its code; the service calls it at its start. All of these but
 // MenuItemList need PostgreSQL.
+//
+// A user who signs in through an identity provider needs no password (UserCreateWithoutPassword) and has a link to the
+// account there. The first sign-in of module/oidc_sign_in makes the link, or an administrator does: UserIdentityCreate
+// adds one and UserIdentitySoftDelete removes it. These two need PostgreSQL.
 package user_management
 
 import (
@@ -107,6 +111,8 @@ type DxmUserManagement struct {
 	RolePrivilege                        *tables.DXTable
 	UserRoleMembership                   *tables.DXTable
 	MenuItem                             *tables.DXTable
+	UserIdentityProvider                 *tables.DXTable
+	UserIdentity                         *tables.DXTable
 	OnUserFormatPasswordValidation       OnUserPasswordValidationDef
 	OnUserAfterCreate                    func(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, user utils.JSON, userPassword string) (err error)
 	OnUserResetPassword                  func(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, user utils.JSON, userPassword string) (err error)
@@ -125,10 +131,12 @@ type DxmUserManagement struct {
 	OnRoleAfterEdit   func(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, role utils.JSON) (err error)
 
 	// CallerMustHoldGivenPrivileges refuses with 403 PRIVILEGE_NOT_HELD_BY_CALLER a caller who gives a role that holds a
-	// privilege the caller does not have (UserRoleMembershipCreate, UserCreate, UserCreateV2, UserCreateBulk), who restores
-	// a user with such a role (UserUndelete), or who adds such a privilege to a role (RolePrivilegeCreate). The rights are those in the database at that moment, for the
-	// user_id in LocalData; without one, or for a user who is not active, there are none. EVERYTHING counts as each
-	// privilege. The RolePrivilege...Insert functions, which a service calls at its start, have no caller and do not check.
+	// privilege the caller does not have (UserRoleMembershipCreate, UserCreate, UserCreateV2, UserCreateWithoutPassword,
+	// UserCreateBulk), who restores a user with such a role (UserUndelete), who adds a sign-in link to a user with such a
+	// role (UserIdentityCreate), or who adds such a privilege to a role (RolePrivilegeCreate). The rights are those in the
+	// database at that moment, for the user_id in LocalData; without one, or for a user who is not active, there are none.
+	// EVERYTHING counts as each privilege. The RolePrivilege...Insert functions, which a service calls at its start, have
+	// no caller and do not check.
 	CallerMustHoldGivenPrivileges bool
 
 	// ProtectedRoleNameIds are the nameids of roles that at least one active user of the service must keep. A change that
@@ -288,6 +296,24 @@ func (um *DxmUserManagement) Init(databaseNameId string, userPasswordEncryptionK
 		[]string{"nameid", "name", "composite_nameid", "privilege_nameid"},
 		[]string{"parent_id", "nameid", "name", "level", "item_index", "created_at", "last_modified_at", "id", "uid"},
 		[]string{"id", "uid", "parent_id", "nameid", "composite_nameid", "privilege_id", "created_at", "last_modified_at", "is_deleted"},
+	)
+	um.UserIdentityProvider = tables.NewDXTableSimple(databaseNameId,
+		"user_management.user_identity_provider", "user_management.user_identity_provider", "user_management.user_identity_provider",
+		"id", "uid", "nameid", "data",
+		nil,
+		[][]string{{"nameid"}, {"issuer_address"}},
+		[]string{"nameid", "name", "issuer_address"},
+		[]string{"nameid", "name", "issuer_address", "created_at", "last_modified_at", "id", "uid"},
+		[]string{"id", "uid", "nameid", "issuer_address", "created_at", "last_modified_at", "is_deleted"},
+	)
+	um.UserIdentity = tables.NewDXTableSimple(databaseNameId,
+		"user_management.user_identity", "user_management.user_identity", "user_management.user_identity",
+		"id", "uid", "", "data",
+		nil,
+		[][]string{{"user_identity_provider_id", "provider_user_id"}},
+		[]string{"provider_user_id", "provider_organization"},
+		[]string{"user_id", "user_identity_provider_id", "provider_organization", "provider_user_id", "created_at", "last_modified_at", "id", "uid"},
+		[]string{"id", "uid", "user_id", "user_identity_provider_id", "provider_organization", "provider_user_id", "created_at", "last_modified_at", "is_deleted"},
 	)
 	um.UserMessageChannelType = tables.NewDXRawTableSimple(databaseNameId,
 		"user_management.user_message_channel_type", "user_management.user_message_channel_type", "user_management.user_message_channel_type",

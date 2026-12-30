@@ -47,6 +47,7 @@ Every change a consumer can notice, newest version first. A change on `main` tha
 
 | Version | Before | Now | Who is affected | What to do |
 | --- | --- | --- | --- | --- |
+| Unreleased | Each handler that makes a user stored a password, and no handler wrote `user_identity`. So a service wrote SQL to let a user sign in with Google or Microsoft 365. | Three handlers are new. `UserCreateWithoutPassword` makes a user without a password. `UserIdentityCreate` adds the link of a user to an account at a provider, and `UserIdentitySoftDelete` removes it. `CallerMustHoldGivenPrivileges` covers the first two. `UserCreate`, `UserCreateV2` and `UserCreateBulk` work as before. | Nobody, until a service gives them an endpoint. | See "Users who sign in with a provider". Give each endpoint a privilege. |
 | Unreleased | The design of user management was in no one place. | [docs/user-management.md](docs/user-management.md) is new: the model, the ways to sign in, the check of a request, the rules to switch on, the steps for a new service and for one with its own user tables, and the menu. No code changes. | Nobody. | Read it before you start a service. |
 | Unreleased | `user_management` read the table `menu_item` for the menu of a session, and had no function that fills it. Each service wrote SQL for it. | `MenuSynchronize` writes the privileges and the menu that a service lists in its code. `MenuItemCreate`, `MenuItemEdit`, `MenuItemMove`, `MenuItemDelete` and `MenuItemList` are the handlers of a menu page. The text of `PostgreSQLSchema()` has a new unique index, `menu_item_nameid_key`: two menu items that are not deleted cannot have the same `nameid`. | Nobody, until a service uses the functions. The index: a service that runs the text again. | See "Menu". Before you run the text again, look for a double `nameid`; the text fails on one, and that section has the query. |
 | Unreleased | When the global store did not answer, `self` took the system as not in maintenance, and the log said nothing (BUG-057). | A warning `SYSTEM_MODE_UNKNOWN` is in the log, at most once a minute. `RefuseWhenSystemModeUnknown` of `DxmSelf` is new and off. When it is on, each request of a signed-in user, each sign-in and `SelfSystemModeIsMaintenance` answer 503 `SYSTEM_MODE_UNKNOWN` then, also for a user who can set the mode. | A service whose global store fails or was never connected sees the warning. The 503: nobody, until a service sets it. | See "Maintenance mode when the global store fails". |
@@ -195,11 +196,15 @@ What the database refuses:
 Three things it does not check: the channel type and category of a message (the module writes channel type 1 also when
 those tables are empty), `loginid_sync_to` (the handlers answer 400), and `user_photo`, below.
 
-Five of the tables are not used by `Init`:
+Two tables are for the sign-in with a provider:
 
 - `user_identity_provider`: a service outside this one that signs users in: its `issuer_address`, and the names of the
   claims that hold the user and the organization. Never put a secret in it.
-- `user_identity`: which user a person at a provider is. `module/oidc_sign_in` reads both tables and adds the first link.
+- `user_identity`: which user a person at a provider is. `module/oidc_sign_in` reads both tables and adds the first link;
+  an administrator adds and removes a link with the handlers of "Users who sign in with a provider".
+
+Three of the tables are not used by `Init`:
+
 - `user_photo`: the table of `module/user_photo`; pass `"user_management.user_photo"` to its `NewDBStore`. `user_uuid` is
   the `uid` of the user, but without a foreign key, because the types differ.
 - `user_photo_file`: the photos, for a service that keeps them in the database. No store uses it yet.
@@ -222,8 +227,8 @@ Two rules are off until a service sets them, before it answers requests:
 **`CallerMustHoldGivenPrivileges`**: a caller cannot give a right that the caller does not have.
 
 - It covers a role for a user (`UserRoleMembershipCreate`), the role of a new user (`UserCreate`, `UserCreateV2`,
-  `UserCreateBulk`), the roles of a user who comes back (`UserUndelete`) and a privilege for a role
-  (`RolePrivilegeCreate`). The answer is 403
+  `UserCreateWithoutPassword`, `UserCreateBulk`), the roles of a user who comes back (`UserUndelete`), the roles of a user
+  who gets a sign-in link (`UserIdentityCreate`) and a privilege for a role (`RolePrivilegeCreate`). The answer is 403
   `PRIVILEGE_NOT_HELD_BY_CALLER` and names the missing privileges.
 - The rights of the caller are read from the database in the transaction of the write, not from the session: the
   privileges of all roles of the user in every organization, without the deleted roles. A caller who is not active, or a
@@ -247,6 +252,37 @@ Two rules are off until a service sets them, before it answers requests:
 
 Each refusal is a warning in the log, with the caller, the target and the role. A service that writes these tables itself,
 or calls the functions of a table such as `Role.RequestSoftDelete`, goes around both rules.
+
+## Users who sign in with a provider (`module/user_management`)
+
+Three handlers for the administrators of a service whose users sign in with `module/oidc_sign_in`:
+
+| Handler | Parameters | What it does |
+| --- | --- | --- |
+| `UserCreateWithoutPassword` | those of `UserCreateV2`, without `password` | Makes a user and stores no password. The first sign-in with the same verified email address then makes the link. |
+| `UserIdentityCreate` | `user_id`, `provider`, `provider_user_id`, and as an option `provider_organization` | Links the user to an account at the provider. |
+| `UserIdentitySoftDelete` | `user_id`, `provider` | Removes the link of the user at the provider. |
+
+`provider` is the `nameid` of the provider. `provider_user_id` is the value of the claim `user_claim_name`: `sub` for Google,
+and `oid` for Microsoft 365, a UUID in small letters. It is not the email address.
+
+- **Give each endpoint a privilege** and the check of `module/self`. A link gives all rights of the user to the owner of the
+  linked account. With `CallerMustHoldGivenPrivileges`, `UserIdentityCreate` answers 403 when the user has a privilege that
+  the caller does not have, also when the user is suspended. To remove a link takes only the privilege of the endpoint.
+- **Check the email address** before you make a user without a password: whoever has the mailbox gets the account.
+- **`OnUserAfterCreate` gets an empty password** from `UserCreateWithoutPassword`, and `OnUserFormatPasswordValidation` does
+  not run. `UserResetPassword` gives the user a password later.
+- **One link for a user at a provider, and one user for an account.** `UserIdentityCreate` answers 409
+  `USER_IDENTITY_ALREADY_EXISTS` or `IDENTITY_LINKED_TO_ANOTHER_USER` to a second one. A user, a provider or a link that is
+  not there is answered 404.
+- **A removed link does not come back by email.** The row stays, marked as deleted, and stops the link by email for this user
+  and this account. Only `UserIdentityCreate` adds it again, as a new row. Never erase the row: that takes the protection
+  away.
+- **A removed link ends no session.** The user stays signed in until the session ends. To end it now, call `RevokeAll` of the
+  `session.Store` with the `uid` of the user after the handler.
+- `UserCreateBulk` gives each user a random password, so a user from a file gets a link from an administrator.
+- Adding and removing a link need PostgreSQL. The database role that runs them needs SELECT, INSERT and UPDATE on
+  `user_identity`, and SELECT on `user_identity_provider`. The role of `DBStore` in `module/oidc_sign_in` needs no UPDATE.
 
 ## Menu (`module/user_management`)
 
@@ -697,14 +733,15 @@ provider. All of these must be true:
 - Exactly one user who is not deleted has the address, compared without the case of A to Z, and this user is active.
 - The user has no password: no live row in `user_password`, and `Accounts.HasPassword` says no.
   `UserCreate`, `UserCreateV2` and `UserCreateBulk` of `module/user_management` always store a password, so their users do
-  not link by email. A user who has only a passkey has no password and does.
+  not link by email. A user of `UserCreateWithoutPassword`, or one who has only a passkey, has no password and does.
   `Config.LinkUsersWithPassword` lifts this rule. Then whoever controls the mailbox gets into the account without its
   password.
 - No link of the user or of the identity was removed before. A removed link does not come back by email.
 
-In the other cases an administrator adds the link: a row in `user_identity` with the user, the provider and the value of
-the claim (`provider_user_id`). No handler of this module writes that row; the service does. The audit record `credential_registered` is written before a link is stored. The address in
-`user.email` decides who gets the account, so let only an administrator write it, or verify a change of it: an endpoint of
+In the other cases an administrator adds the link with `UserIdentityCreate`: the user, the provider and the value of the
+claim (`provider_user_id`). `UserIdentitySoftDelete` removes one. See "Users who sign in with a provider". The audit record
+`credential_registered` is written before a link by email is stored; the two handlers write none, and the row has who added
+and removed the link. The address in `user.email` decides who gets the account, so let only an administrator write it, or verify a change of it: an endpoint of
 `self` `SelfProfileEdit` with the parameter `email` lets each user write their own.
 
 **Microsoft 365** (Entra ID). One `SignIn` serves one tenant:

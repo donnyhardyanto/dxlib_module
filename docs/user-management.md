@@ -63,8 +63,8 @@ letters.
     )
 
 - `OnUserRoleMembershipAfterCreate` (`module/user_management/user_management_base.go`) fills it, in the transaction that
-  gives the role. It runs in `UserRoleMembershipCreate`, `UserCreate` and `UserCreateV2`. It does not run in
-  `UserCreateBulk`, so a missing row must mean "no place".
+  gives the role. It runs in `UserRoleMembershipCreate`, `UserCreate`, `UserCreateV2` and `UserCreateWithoutPassword`. It
+  does not run in `UserCreateBulk`, so a missing row must mean "no place".
 - **The service must check the place itself.** The module checks only that the user has the privilege. Take the memberships
   whose role has the privilege of the endpoint, and compare the places of these only. If not, a role for one place also
   works in the place of another role. The query `examplePlaceAllowed` of the example does this.
@@ -102,6 +102,10 @@ menu.
   TLS. `SelfLoginCaptchaV3` does so too, and works only on an endpoint whose type decrypts the request and gives the captcha.
 - `SelfLogin`, `SelfLoginCaptcha` and `SelfLoginCaptchaV2` take an encrypted message, and need `PreKeyRedis` and the two
   functions `api.OnE2EEPrekeyUnPack` and `api.OnE2EEPrekeyPack`. `UserCreate` and `SelfPasswordChange` need `PreKeyRedis` too.
+- For Google and Microsoft 365, make the user with `UserCreateWithoutPassword`: the first sign-in then links the user by the
+  email address. A user who has a password gets the link from an administrator, with `UserIdentityCreate`;
+  `UserIdentitySoftDelete` removes it (`module/user_management/user_management_user_identity.go`). The README has the rules,
+  in "Users who sign in with a provider".
 - A user without an organization cannot sign in with `module/self`: 401. A user without a `fullname` gets a session, and
   each request with it is answered 401.
 
@@ -139,12 +143,12 @@ Code: `module/self/self.go`, `module/self/rate_limit_key.go`, and in `module/use
 | --- | --- | --- |
 | The check of session and privilege | `MiddlewareUserLoggedAndPrivilegeCheck` in the middlewares of the endpoint | The endpoint is open for everyone. |
 | A privilege for each endpoint that is not for all | `Privileges` of the endpoint | It is open for each signed-in user. |
-| A caller gives only the rights that the caller has | `CallerMustHoldGivenPrivileges = true` | A user who can give roles can give each right, also `EVERYTHING`. |
+| A caller gives only the rights that the caller has | `CallerMustHoldGivenPrivileges = true` | A user who can give roles can give each right, also `EVERYTHING`. A user who can add sign-in links can link an own account to an administrator. |
 | The last administrator stays | `ProtectedRoleNameIds` | The last user of the role can lose it, and nobody manages the service. |
 | A limit on the sign-in | `MiddlewareRequestRateLimitCheck` and a rate limit group on the sign-in endpoints, and the limiter of step 1 of part 5 | A password can be tried without a limit: `module/self` locks no account. With the middleware and the group, but a limiter that is not started, each sign-in stops with an error. |
 | The address of the proxy | `system.rate_limit.trusted_proxies` | Behind a proxy all users share one limit. |
 | Rules for a new password | `OnUserFormatPasswordValidation` | Each password is accepted. |
-| The new password goes to the user | `OnUserResetPassword`; `OnUserAfterCreate` for `UserCreateBulk`, where its request is nil | Nobody knows the password that the module made. |
+| The new password goes to the user | `OnUserResetPassword`; `OnUserAfterCreate` for `UserCreateBulk`, where its request is nil | Nobody knows the password that the module made. After `UserCreateWithoutPassword` there is none: `OnUserAfterCreate` then gets an empty text, and must not send it. |
 | The user changes a password that the module made | The client, or the service, looks at `must_change_password` | The user works on with it: the sign-in does not look at it. |
 | The global store | `GlobalStoreRedis` of `DxmSelf` | Each sign-in and each request of a signed-in user stops with an error. |
 | The names of the maintenance mode | The four `...GlobalStoreSystem...` fields of `DxmSelf` | They are empty in `ModuleSelf`. The normal mode then reads as maintenance once a mode is set. |
@@ -182,8 +186,9 @@ functions are in `module/user_management`: `user_management_base.go`, `user_mana
 7. **Endpoints.** Give each one the middleware and its privilege. The sign-in has `MiddlewareRequestRateLimitCheck`
    and the name of a rate limit group in place of these. The limit counts each request of an address, also a good sign-in,
    and then answers 429.
-8. **Start, sign in as superadmin, and make the users** (`UserCreateV2`). A role that `UserRoleMembershipCreate` gives must be
-   a role of the organization: a row in `organization_role`. `UserCreate` and `UserCreateV2` do not ask for this row.
+8. **Start, sign in as superadmin, and make the users** (`UserCreateV2`, or `UserCreateWithoutPassword` for a user of
+   Google or Microsoft 365). A role that `UserRoleMembershipCreate` gives must be a role of the organization: a row in
+   `organization_role`. The functions that make a user do not ask for this row.
 
 ## 6. Move a service that has its own user tables
 
@@ -229,7 +234,7 @@ Code: `module/self/self.go`, `module/account_lockout`, and in `module/user_manag
   organization to a user. The functions of the tables can, for example `RolePrivilege.RequestHardDelete`, but they skip the
   checks of part 4 and tell no live session. A service that uses them, or writes the tables itself, calls
   `RaisePrivilegeVersionForRole` or `RaiseUserPrivilegeVersion`, or live sessions keep the old rights.
-- The SQL text and the changes of the menu are for PostgreSQL only.
+- The SQL text, the changes of the menu, and the handlers that add and remove a sign-in link are for PostgreSQL only.
 
 ## 8. The menu of a user
 

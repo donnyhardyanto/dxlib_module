@@ -691,6 +691,23 @@ func (um *DxmUserManagement) UserCreate(aepr *api.DXAPIEndPointRequest) (err err
 }
 
 func (um *DxmUserManagement) UserCreateV2(aepr *api.DXAPIEndPointRequest) (err error) {
+	return um.userCreateV2(aepr, true)
+}
+
+// UserCreateWithoutPassword is UserCreateV2 for a user who signs in through an identity provider or with a passkey. It
+// takes the same parameters without the password, and stores none: a parameter password is not read. The first sign-in
+// with module/oidc_sign_in links such a user by the email address, so check the address before you send it: whoever has
+// that mailbox gets the account.
+//
+// OnUserFormatPasswordValidation does not run, and OnUserAfterCreate gets an empty password. A service without a
+// UserPasswordEncryptionKeyDef can use it too. In one that has the key, UserResetPassword gives the user a password later.
+func (um *DxmUserManagement) UserCreateWithoutPassword(aepr *api.DXAPIEndPointRequest) (err error) {
+	return um.userCreateV2(aepr, false)
+}
+
+// userCreateV2 makes a user. Without withPassword it reads and stores no password. A password that is sent empty is still
+// a password.
+func (um *DxmUserManagement) userCreateV2(aepr *api.DXAPIEndPointRequest, withPassword bool) (err error) {
 	var organizationId int64
 	var roleId int64
 	var ok bool
@@ -716,9 +733,12 @@ func (um *DxmUserManagement) UserCreateV2(aepr *api.DXAPIEndPointRequest) (err e
 		hasOrganizationRole = true
 	}
 
-	userPassword, ok := parameterValue[string](aepr, "password")
-	if !ok {
-		return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "PASSWORD_MISSING", "")
+	var userPassword string
+	if withPassword {
+		userPassword, ok = parameterValue[string](aepr, "password")
+		if !ok {
+			return aepr.WriteResponseAndNewErrorf(http.StatusBadRequest, "PASSWORD_MISSING", "")
+		}
 	}
 
 	attribute, ok := parameterValue[string](aepr, "attribute")
@@ -813,7 +833,7 @@ func (um *DxmUserManagement) UserCreateV2(aepr *api.DXAPIEndPointRequest) (err e
 		p["address_on_identity_card"] = addressOnIdentityCard
 	}
 
-	if um.OnUserFormatPasswordValidation != nil {
+	if withPassword && um.OnUserFormatPasswordValidation != nil {
 		err = um.OnUserFormatPasswordValidation(userPassword)
 		if err != nil {
 			return aepr.WriteResponseAndNewErrorf(http.StatusUnprocessableEntity,
@@ -893,9 +913,11 @@ func (um *DxmUserManagement) UserCreateV2(aepr *api.DXAPIEndPointRequest) (err e
 			}
 		}
 
-		err2 = um.TxUserPasswordCreate(tx, userId, userPassword)
-		if err2 != nil {
-			return err2
+		if withPassword {
+			err2 = um.TxUserPasswordCreate(tx, userId, userPassword)
+			if err2 != nil {
+				return err2
+			}
 		}
 
 		if um.OnUserAfterCreate != nil {

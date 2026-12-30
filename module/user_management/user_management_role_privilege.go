@@ -114,7 +114,7 @@ func (um *DxmUserManagement) rolePrivilegeCreateHeld(aepr *api.DXAPIEndPointRequ
 		if err != nil {
 			return err
 		}
-		if err = um.refuseGivenPrivileges(aepr, dtx, []string{nameId}, operation, "privilege "+nameId, roleId); err != nil {
+		if err = um.refuseGivenPrivileges(aepr, dtx, []string{nameId}, operation, "privilege "+nameId, nextOtherRole, roleId); err != nil {
 			return err
 		}
 		if err = um.refuseDeletedRoleOrPrivilege(dtx, roleId, privilegeId); err != nil {

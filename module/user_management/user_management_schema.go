@@ -15,8 +15,8 @@ var postgreSQLSchemaText string
 var postgreSQLSchemaTemplate = template.Must(template.New("user_management_schema_postgresql.sql").Parse(postgreSQLSchemaText))
 
 // PostgreSQLSchema gives the SQL text that makes the schema user_management with every table and view that Init names,
-// and five tables that Init does not name: user_identity_provider, user_identity, user_photo, user_photo_file and
-// user_session_detail. The schema is the same in every service: a service puts its own tables in a schema of its own.
+// and three tables that Init does not name: user_photo, user_photo_file and user_session_detail. The schema is the
+// same in every service: a service puts its own tables in a schema of its own.
 // Run it in one transaction. It can run again: it changes no row and no table that exists, and makes the views again. It
 // fails when two menu items that are not deleted have the same nameid.
 // It is for a database whose user_management tables come from it; it does not bring tables of another origin up to date.
