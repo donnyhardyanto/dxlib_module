@@ -176,8 +176,8 @@ functions are in `module/user_management`: `user_management_base.go`, `user_mana
 2. **Settings, then `Init`.** Set the fields of `ModuleUserManagement` and `DxmSelf` of part 4, then call `Init` of both.
    `UserOrganizationMembershipType` must be set before. `Init` of `ModuleUserManagement` takes the `EncryptionKeyDef` with the
    name of the key of step 1. With nil, the service has no passwords.
-3. **Tables.** Run the text of `PostgreSQLSchema()` in one transaction, then the tables of the service. The module does not
-   run it.
+3. **Tables.** Run the text of `PostgreSQLSchema()` in one transaction, then the tables of the service. `Init`
+   does not run it. `general.RunSchemaChanges` can run both, from files of the service (README, "Run the schema changes").
 4. **The root organization first**, so that it gets the id 1.
 5. **Privileges and menu.** Call `MenuSynchronize` at each start with the list of the service. Put `EVERYTHING` and
    `GLOBAL.SET_MAINTENANCE_MODE` in the list. A privilege that is not in the table is refused for everyone, also for a user

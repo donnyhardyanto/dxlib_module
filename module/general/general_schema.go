@@ -62,7 +62,8 @@ type SchemaChange struct {
 	FileHash string
 }
 
-// SchemaMigration is a row of general.schema_migration.
+// SchemaMigration is a row of general.schema_migration. While a change of RunSchemaChanges is not finished, FileHash has
+// the number of the statements that ran, a ":", and their checksum.
 type SchemaMigration struct {
 	SchemaChange
 	UID        string
@@ -78,8 +79,8 @@ func SchemaFileHash(text []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// SchemaMigrations writes and reads general.schema_migration. It only keeps the list: the installer of the app runs the
-// changes, and it makes sure that one installer runs at a time.
+// SchemaMigrations writes and reads general.schema_migration. It only keeps the list. RunSchemaChanges runs the changes
+// and keeps the list with it. A program that runs its changes itself makes sure that one of it runs at a time.
 type SchemaMigrations struct{ q enginesql.Queries }
 
 // SchemaMigrationsOf works outside a transaction. Use it on MariaDB and Oracle, where a change of a table commits by
@@ -178,20 +179,25 @@ func failed(c SchemaChange, step string, err error) error {
 
 // Finish writes the result of a change that Start began.
 func (m SchemaMigrations) Finish(ctx context.Context, partNameId string, version int64, succeeded bool) error {
-	c := SchemaChange{PartNameId: partNameId, Version: version}
 	status := SchemaMigrationFailed
 	if succeeded {
 		status = SchemaMigrationSucceeded
 	}
+	return m.updateStarted(ctx, SchemaChange{PartNameId: partNameId, Version: version}, m.q.Column("status")+" = :new_status, "+m.q.Column("end_time")+" = :end_time",
+		utils.JSON{"new_status": string(status), "end_time": m.q.Time(time.Now())})
+}
+
+// updateStarted changes the row of a change that started and did not end.
+func (m SchemaMigrations) updateStarted(ctx context.Context, c SchemaChange, set string, args utils.JSON) error {
+	args["part"], args["change_version"], args["old_status"] = c.PartNameId, c.Version, string(SchemaMigrationStarted)
 	column := m.q.Column
-	changed, err := m.q.Exec(ctx, "UPDATE "+m.q.Table(tableSchemaMigration)+" SET "+column("status")+" = :new_status, "+column("end_time")+" = :end_time WHERE "+
-		column("part_nameid")+" = :part AND "+column("version")+" = :change_version AND "+column("status")+" = :old_status",
-		utils.JSON{"new_status": string(status), "end_time": m.q.Time(time.Now()), "part": partNameId, "change_version": version, "old_status": string(SchemaMigrationStarted)})
+	changed, err := m.q.Exec(ctx, "UPDATE "+m.q.Table(tableSchemaMigration)+" SET "+set+" WHERE "+
+		column("part_nameid")+" = :part AND "+column("version")+" = :change_version AND "+column("status")+" = :old_status", args)
 	if err != nil {
-		return failed(c, "finish", err)
+		return failed(c, "update", err)
 	}
 	if changed != 1 {
-		return fmt.Errorf("SCHEMA_MIGRATION_NOT_STARTED: part %q version %d has no row with the status %s", partNameId, version, SchemaMigrationStarted)
+		return fmt.Errorf("SCHEMA_MIGRATION_NOT_STARTED: part %q version %d has no row with the status %s", c.PartNameId, c.Version, SchemaMigrationStarted)
 	}
 	return nil
 }

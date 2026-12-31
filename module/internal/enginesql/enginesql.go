@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -18,16 +19,27 @@ import (
 	"github.com/donnyhardyanto/dxlib/utils"
 )
 
-// Statements splits the text of a SQL file of this repository: each statement ends with ";" at the end of a line. The
-// statements come without the ";", because Oracle refuses it.
+var statementEnd = regexp.MustCompile(`;[ \t]*(?:\n|$)`)
+
+// Statements splits the text of a SQL file: each statement ends with ";" at the end of a line. The statements come
+// without the ";", because Oracle refuses it. A part that has only "--" comments is no statement.
 func Statements(text string) []string {
 	var statements []string
-	for _, s := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), ";\n") {
-		if s = strings.TrimSpace(s); s != "" {
+	for _, s := range statementEnd.Split(strings.ReplaceAll(text, "\r\n", "\n"), -1) {
+		if s = strings.TrimSpace(s); !onlyComments(s) {
 			statements = append(statements, s)
 		}
 	}
 	return statements
+}
+
+func onlyComments(statement string) bool {
+	for _, line := range strings.Split(statement, "\n") {
+		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "--") {
+			return false
+		}
+	}
+	return true
 }
 
 // Database gives the connected database with this name.
@@ -122,22 +134,27 @@ func (q Queries) Integer(ctx context.Context, statement string, arguments utils.
 
 // Transaction runs f in a transaction of its own and commits when f gives no error. Unlike DXDatabase.Tx it logs
 // nothing, and unlike DXDatabaseTx.Finish it returns the error of the commit.
-func Transaction(ctx context.Context, d *databases.DXDatabase, f func(q Queries) error) (err error) {
+func Transaction(ctx context.Context, d *databases.DXDatabase, f func(q Queries) error) error {
 	dtx, err := d.TransactionBegin(ctx, databases.LevelReadCommitted)
 	if err != nil {
 		return fmt.Errorf("cannot start a transaction on database %q: %w", d.NameId, err)
 	}
+	return finish(dtx, func(dtx *databases.DXDatabaseTx) error { return f(InTransaction(dtx)) })
+}
+
+// finish runs f, and then commits, or rolls back when f gives an error.
+func finish(dtx *databases.DXDatabaseTx, f func(dtx *databases.DXDatabaseTx) error) error {
 	committed := false
 	defer func() {
 		if !committed {
-			_ = dtx.Rollback() // err, or the panic on its way, is the cause to report
+			_ = dtx.Rollback() // the error of f, or the panic on its way, is the cause to report
 		}
 	}()
-	if err = f(InTransaction(dtx)); err != nil {
+	if err := f(dtx); err != nil {
 		return err
 	}
-	if err = dtx.Commit(); err != nil {
-		return fmt.Errorf("cannot commit on database %q: %w", d.NameId, err)
+	if err := dtx.Commit(); err != nil {
+		return fmt.Errorf("cannot commit on database %q: %w", dtx.Database.NameId, err)
 	}
 	committed = true
 	return nil

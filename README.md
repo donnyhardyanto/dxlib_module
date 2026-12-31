@@ -47,6 +47,7 @@ Every change a consumer can notice, newest version first. A change on `main` tha
 
 | Version | Before | Now | Who is affected | What to do |
 | --- | --- | --- | --- | --- |
+| Unreleased | Each project had to write the program that runs its schema changes. | `general.RunSchemaChanges` runs the changes that are missing, one runner at a time, and writes them in `general.schema_migration`. `SchemaScript`, `SchemaMigrationScript` and `SchemaFileStatements` are new. | Nobody, until a project uses it. | See "Run the schema changes". |
 | Unreleased | `audit_log` and `general` had no SQL text for their tables. Each service made `error_log`, `user_activity_log` and `property` itself, and there was no outbox, seal or archive for the activity log, and no list of the schema changes. | `audit_log.SchemaStatements` and `general.SchemaStatements` give the tables for PostgreSQL, MariaDB, SQL Server and Oracle. New functions write, record, seal, check, archive and read the lines, and keep the list `general.schema_migration`. `DxmAudit.InitWithSchema` is new; `Init` works as before. The text of `PostgreSQLSchema()` adds the column `ip_address_web_app`, which may be empty, to `user_session_detail`. | Nobody, until a service uses the functions. The column: a service that runs the text of `PostgreSQLSchema()` again. | See "Activity record" and "Settings and schema changes". A database that has its own `audit_log.user_activity_log` cannot take the new one beside it. |
 | Unreleased | On MariaDB, `OrganizationIdsFragment`, `RoleNamesTextFragment` and `RoleNameidsTextFragment` of `user_management`, and `form_number_management.Generate`, looked for their tables in a database with the name `user_management` or `form_number_management`. dxlib has each table in the database of the connection, under one name with the dot in it, such as `` `user_management.role` ``. A service with only these tables got error 1146 (BUG-086). | The three fragments and `Generate` use the tables that dxlib uses. One set of tables is enough. | Services on MariaDB that made a second set of tables, or whose database has the name `form_number_management` or `user_management`: the second set is not read any more. | Before the upgrade, stop the service and move the counters in use: `` RENAME TABLE form_number_management.form_number_counters TO <database>.`form_number_management.form_number_counters` ``. When a table with the new name is there already, look at its rows and take it away first. With an empty table the numbers start again, and a number that was given before is given a second time. After the upgrade, make each view with a fragment in it again, because a view keeps the old names. Then the second set of the `user_management` tables can go. |
 | Unreleased | On MariaDB and Oracle, `UserDelete`, `UserSuspend`, `UserActivate` and `UserUndelete` failed for each user with `USER_IS_DELETED_NOT_FOUND`, and a session went on in an organization with `is_deleted` set and another status than `DELETED` (BUG-085). | `is_deleted` counts as a boolean, a number or a text. The four handlers work, and such a session gets 403 `ORGANIZATION_DELETED`. When `is_deleted` of an organization says something else, the sign-in gets 503 `SESSION_CREATE_FAILED` and a request 503 `SESSION_REFRESH_FAILED`. | Services on MariaDB or Oracle. On PostgreSQL and SQL Server a boolean column works as before. | Look for organizations with `is_deleted` set and another status than `DELETED`: their users lose access. |
@@ -636,8 +637,8 @@ PostgreSQL, MariaDB, SQL Server and Oracle.
 
 ### Tables
 
-`audit_log.SchemaStatements(databaseType, set)` gives the SQL statements of a set, in the order to run them. The module
-does not run them. Each set can have a database of its own.
+`audit_log.SchemaStatements(databaseType, set)` gives the SQL statements of a set, in the order to run them. Give
+them to [`general.RunSchemaChanges`](#run-the-schema-changes), or run them yourself. Each set can have a database of its own.
 
 | Set | Tables | Database |
 | --- | --- | --- |
@@ -757,19 +758,104 @@ schema `audit_log`. The recorder uses two databases, so it can have two accounts
 list of the schema changes that ran in this database: the part, the version, the checksum of the text, the version of the
 app, the status and the times.
 
-The module keeps the list and compares it. It does not run the changes: the installer of the service does, one installer
-at a time.
+`general.RunSchemaChanges` runs the changes that are missing, one runner at a time, and keeps the list.
 
-    c := general.SchemaChange{PartNameId: "shop", Version: 3, Name: "item gets a color", FileHash: general.SchemaFileHash(text)}
+### Run the schema changes
 
-- **PostgreSQL and SQL Server**: run the change in a transaction and call `SchemaMigrationsIn(dtx).Record(ctx, c, appVersion)`
-  in it. The change and its row are then saved together or not at all.
-- **MariaDB and Oracle**: a change of a table commits by itself. Use `SchemaMigrationsOf(databaseNameId)`: `Start` before
-  the change, and `Finish` after it. A change that failed can start again, in the same row. A change that started and has
-  no end is refused with `SCHEMA_MIGRATION_UNFINISHED`: look at the database first, and then call `Finish`.
-- **The first change of `general`** makes the list itself, so it has no row before it ran. Run it, then call `Record`.
-- `CompareSchema(wanted, have)` gives the changes that are missing, whose text was edited after they ran, that did not
-  end, or that the app does not know. `SchemaVersions` gives the version of each part.
+The app gives one list with all its changes, also those that ran before:
+
+    //go:embed changes/*.sql
+    var files embed.FS
+
+    func schemaChanges(databaseType base.DXDatabaseType) ([]general.SchemaScript, error) {
+        first, err := general.SchemaMigrationScript(databaseType) // makes general.schema_migration: part "general", version 1
+        if err != nil {
+            return nil, err
+        }
+        errorLog, err := audit_log.SchemaStatements(databaseType, audit_log.SchemaSetErrorLog)
+        if err != nil {
+            return nil, err
+        }
+        item, err := files.ReadFile("changes/shop_0001_item.sql")
+        if err != nil {
+            return nil, err
+        }
+        return []general.SchemaScript{
+            first,
+            {PartNameId: "audit_log", Version: 1, Name: "error log", Statements: errorLog},
+            {PartNameId: "shop", Version: 1, Name: "item", Statements: general.SchemaFileStatements(item)},
+        }, nil
+    }
+
+    // In the installer: stop the app, make a backup, and then
+    ran, err := general.RunSchemaChanges(ctx, databaseNameId, appVersion, changes) // ran: what this call ran, also with an error
+
+**The list**
+
+- The changes run in the order of the list. The versions of a part go up. A part can come after the part that it needs.
+- A change that ran is never edited: `SCHEMA_CHANGE_EDITED`, and nothing runs. A correction is a new change with the next
+  version. A new change with a version under one that ran is refused too: `SCHEMA_CHANGE_OUT_OF_ORDER`.
+- The project gives the versions of the sets of `audit_log` and of `SchemaSetProperty` (part `general`, from 2), in the
+  order in which it takes them. The text of a set never changes.
+- `DxmUserManagement.PostgreSQLSchema()` can give another text after an upgrade of this module or with another setting.
+  Save the text as a file of the project, and use the file. When the text changes, add the new one as the next version.
+- `SchemaFileStatements` splits a file at each ";" at the end of a line. When a statement has such a ";" inside, such as
+  the body of a function, put it in `Statements` yourself. On PostgreSQL the whole text can be one statement.
+- A change has no statement that ends a transaction, such as `COMMIT`. On PostgreSQL and SQL Server it also has none that
+  cannot run in a transaction, such as `CREATE INDEX CONCURRENTLY`.
+- Rows that the list does not have stay as they are, because another app may have written them.
+
+**After a failure**
+
+The runner stops at the first change that fails, with `SCHEMA_CHANGE_FAILED`, the statement and the error of the database.
+Correct the cause or the text, and call it again.
+
+| Engine | What stays | The next call |
+| --- | --- | --- |
+| PostgreSQL, SQL Server | Nothing. A change and its row are one transaction, so there is no row with `FAILED` | runs the change from its first statement |
+| MariaDB, Oracle | The statements before the one that failed, because these engines save a change of a table at once. The row has the status `FAILED`, and its `file_hash` says how many statements ran, with their checksum | goes on with the statement that failed. That statement and those after it may have another text. Those that ran may not: `SCHEMA_CHANGE_EDITED` |
+| MariaDB, Oracle, when the program or the connection stopped in the middle of a statement | The same, with the status `STARTED`. Nobody knows if that statement ran | stops with `SCHEMA_MIGRATION_UNFINISHED` and names the statement |
+
+For the last case, look in the database. When the statement ran, take it back by hand, or change its text so that it can run
+again. Then call this, and start again; the runner goes on with that statement:
+
+    m, err := general.SchemaMigrationsOf(databaseNameId)
+    err = m.Finish(ctx, "shop", 3, false)
+
+On MariaDB and Oracle, put one change of a table in one statement. Oracle makes a trigger or a procedure also when its text
+is wrong. The runner takes that as a failure, so write `CREATE OR REPLACE` there.
+
+**One runner at a time**
+
+The runner has a lock of the database on one connection, and does all its work on that connection. A second runner waits
+until its `ctx` ends (`SCHEMA_LOCK_NOT_FREE`); give a `ctx` with a time limit. When the first one ends, the second one finds
+nothing to do.
+
+- **PostgreSQL**: connect to the server itself, not through a pooler that gives each transaction another connection.
+- **Oracle**: the account needs `EXECUTE` on `DBMS_LOCK` and the rights to make tables in the other schemas.
+- **MariaDB**: the lock is of one server. With a cluster, run all installers on the same node.
+
+**At the start of the app**
+
+The app compares its list with the database, and does not start when they differ:
+
+    m, err := general.SchemaMigrationsOf(databaseNameId)
+    have, err := m.List(ctx)
+    var wanted []general.SchemaChange
+    for _, s := range changes {
+        wanted = append(wanted, s.Change())
+    }
+    difference := general.CompareSchema(wanted, have) // missing, edited, not finished, unknown; None() when there is none
+
+`SchemaVersions(have)` gives the version of each part.
+
+**A database that has the tables already**
+
+Call `RunSchemaChanges` with only `SchemaMigrationScript`. Then write each change that is there with
+`m.Record(ctx, script.Change(), appVersion)`. After that, call `RunSchemaChanges` with the whole list.
+
+**A program that runs its changes itself** uses `Start`, `Finish` and `Record` of `SchemaMigrations`, and makes sure that
+one of it runs at a time. `RunSchemaChanges` does not go on with a change that such a program started and did not end.
 
 The tests of both modules run on the four engines, each in a throwaway container:
 
