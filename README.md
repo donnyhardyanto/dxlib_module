@@ -47,6 +47,7 @@ Every change a consumer can notice, newest version first. A change on `main` tha
 
 | Version | Before | Now | Who is affected | What to do |
 | --- | --- | --- | --- | --- |
+| Unreleased | `audit_log` and `general` had no SQL text for their tables. Each service made `error_log`, `user_activity_log` and `property` itself, and there was no outbox, seal or archive for the activity log, and no list of the schema changes. | `audit_log.SchemaStatements` and `general.SchemaStatements` give the tables for PostgreSQL, MariaDB, SQL Server and Oracle. New functions write, record, seal, check, archive and read the lines, and keep the list `general.schema_migration`. `DxmAudit.InitWithSchema` is new; `Init` works as before. The text of `PostgreSQLSchema()` adds the column `ip_address_web_app`, which may be empty, to `user_session_detail`. | Nobody, until a service uses the functions. The column: a service that runs the text of `PostgreSQLSchema()` again. | See "Activity record" and "Settings and schema changes". A database that has its own `audit_log.user_activity_log` cannot take the new one beside it. |
 | Unreleased | On MariaDB, `OrganizationIdsFragment`, `RoleNamesTextFragment` and `RoleNameidsTextFragment` of `user_management`, and `form_number_management.Generate`, looked for their tables in a database with the name `user_management` or `form_number_management`. dxlib has each table in the database of the connection, under one name with the dot in it, such as `` `user_management.role` ``. A service with only these tables got error 1146 (BUG-086). | The three fragments and `Generate` use the tables that dxlib uses. One set of tables is enough. | Services on MariaDB that made a second set of tables, or whose database has the name `form_number_management` or `user_management`: the second set is not read any more. | Before the upgrade, stop the service and move the counters in use: `` RENAME TABLE form_number_management.form_number_counters TO <database>.`form_number_management.form_number_counters` ``. When a table with the new name is there already, look at its rows and take it away first. With an empty table the numbers start again, and a number that was given before is given a second time. After the upgrade, make each view with a fragment in it again, because a view keeps the old names. Then the second set of the `user_management` tables can go. |
 | Unreleased | On MariaDB and Oracle, `UserDelete`, `UserSuspend`, `UserActivate` and `UserUndelete` failed for each user with `USER_IS_DELETED_NOT_FOUND`, and a session went on in an organization with `is_deleted` set and another status than `DELETED` (BUG-085). | `is_deleted` counts as a boolean, a number or a text. The four handlers work, and such a session gets 403 `ORGANIZATION_DELETED`. When `is_deleted` of an organization says something else, the sign-in gets 503 `SESSION_CREATE_FAILED` and a request 503 `SESSION_REFRESH_FAILED`. | Services on MariaDB or Oracle. On PostgreSQL and SQL Server a boolean column works as before. | Look for organizations with `is_deleted` set and another status than `DELETED`: their users lose access. |
 | Unreleased | A password change or reset ended no session of `module/self`, so a person with a stolen session key kept the access (BUG-083). | `SelfPasswordChange` and `SelfPasswordChangeV2` end each other session that `module/self` made for the user, and `UserResetPassword` ends all of these. Such a session gets 401 `SESSION_EXPIRED` at its next request. When the session store does not answer, the new password is not saved and the answer is 503 `ACCESS_CHANGE_NOT_SAVED`; when it stops just after the save, 503 `ACCESS_CHANGE_SAVED_SESSIONS_NOT_ENDED`. `UserPasswordId` and `TxUserPasswordId` are new. | Every service that uses these handlers. A session from before the upgrade also ends at the first change of the user's rights, because nothing says which password it was made with. | In a client, let the user sign in again after the 401. Where your own code calls `TxUserPasswordCreate` for an existing user, call `RaiseUserPrivilegeVersion` as the last step of the transaction and again after the commit. In your own code that makes a session again with `RegenerateSessionObject`, keep `user_password_id` of the old session. The sessions of `module/session` (passkey, OpenID Connect, `module/password`) go on: after `UserResetPassword`, call `RevokeAll` of its `session.Store` with the `uid` of the user. |
@@ -161,7 +162,8 @@ and 11 views. The module does not run it. The service does, in one transaction:
     um.Init(databaseNameId, passwordKeyDef) // nil for a service without passwords
     text, err := um.PostgreSQLSchema()
 
-The text can run again: it changes no row and no table that exists. It fails, and changes nothing, when two menu items
+The text can run again: it changes no row, and to a table that exists it adds only the column `ip_address_web_app` of
+`user_session_detail` when that is not there. It fails, and changes nothing, when two menu items
 that are not deleted have the same `nameid` (see "Menu"). It makes no rows. Make the root organization first,
 so that it gets the id 1: its members reach every organization.
 
@@ -216,7 +218,8 @@ Three of the tables are not used by `Init`:
   the `uid` of the user, but without a foreign key, because the types differ.
 - `user_photo_file`: the photos, for a service that keeps them in the database. No store uses it yet.
 - `user_session_detail`: one row for each sign-in. `session_id` is the SHA-256 checksum of the token, as
-  `session.SessionID` gives it. Never store the token.
+  `session.SessionID` gives it. Never store the token. `client_address` is the address of the browser, and
+  `ip_address_web_app`, which may be empty, the address of the web application that made the call for the browser.
 
 **A sign-in must never use a deleted row of `user_identity_provider` or `user_identity`**: read both with
 `is_deleted = false`, or a link that was removed still signs the person in. `module/oidc_sign_in` does. Nothing in this
@@ -620,6 +623,146 @@ column needs no grant on its sequence. Readers of the trail get a separate role 
 tests run with the other PostgreSQL tests (`postgres:18.7`):
 
     tools/test-postgres.sh -v           # PODMAN=... names the container command (default podman)
+
+## Activity record (`module/audit_log`)
+
+The activity record says who did what, on which record, and with what result. A line never changes. It works on
+PostgreSQL, MariaDB, SQL Server and Oracle.
+
+1. A service writes a line to the outbox, in the transaction of the change that the line is about (`WriteActivity`).
+2. The recorder copies the line to the log, gives it an id, and seals it (`ActivityRecorder.Record`).
+3. The archiver moves old lines to the archive (`ActivityArchiver.Archive`).
+
+### Tables
+
+`audit_log.SchemaStatements(databaseType, set)` gives the SQL statements of a set, in the order to run them. The module
+does not run them. Each set can have a database of its own.
+
+| Set | Tables | Database |
+| --- | --- | --- |
+| `SchemaSetActivityOutbox` | `user_activity_log_outbox`, `user_activity_log_outbox_counter` | each database whose changes are recorded |
+| `SchemaSetActivityLog` | `user_activity_log`, `user_activity_log_archive`, view `v_user_activity_log` | one for the log |
+| `SchemaSetErrorLog` | `error_log`, view `v_error_log` | the one that `DoError` writes to |
+
+    statements, err := audit_log.SchemaStatements(base.DXDatabaseTypePostgreSQL, audit_log.SchemaSetActivityLog)
+    for _, s := range statements { // one at a time, without parameters
+        _, err = db.Connection.Exec(s)
+    }
+
+- The text of a set does not change after a release. A later change comes as a further set.
+- **Oracle**: a schema is a user. Make the users `AUDIT_LOG` and `GENERAL` first, with a quota on their tablespace.
+- **MariaDB** has no schemas: the name of a table is `` `audit_log.user_activity_log` ``, with the dot in it. Use the
+  character set `utf8mb4`. The times are texts in UTC, as dxlib keeps them.
+- **SQL Server**: use a database with a UTF-8 collation. With another one, a character that the collation does not have
+  is lost. The recorder then seals what the database kept, and warns with `activity_text_changed`.
+- **A service with its own `audit_log.user_activity_log`** keeps it and keeps calling `DxmAudit.Init`. It cannot have
+  `SchemaSetActivityLog` in the same database. A service with the tables of this section calls
+  `InitWithSchema(errorLogDatabaseNameId, activityLogDatabaseNameId)`; `UserActivityLog` is then for reading only.
+
+### Write a line
+
+    line, err := audit_log.WriteActivity(ctx, dtx, audit_log.Activity{
+        AppNameId: "shop", ActivityName: "item.rename", ResultStatus: audit_log.ActivitySucceeded,
+        StartTime: start, EndTime: time.Now(), ActorKind: "user", UserUID: userUID,
+        IPAddress: browserAddress, IPAddressWebApp: webAppAddress,
+        RecordKind: "item", RecordUID: itemUID, RecordName: name,
+        ChangedFields: utils.JSON{"name": utils.JSON{"old": oldName, "new": name}},
+    })
+
+- Write the line as the last step of the transaction. The lines of one app get the numbers 1, 2, 3 without a gap, so a
+  second transaction that writes a line of the same app waits until the first one ends.
+- Use the isolation level READ COMMITTED (`databases.LevelReadCommitted`). A higher level can fail on the counter.
+- After an error the line and its number are taken back, and the transaction can go on. The service decides if the
+  change may be saved without its line.
+- An activity that takes time gives two lines: one with `ActivityStarted`, and one with the result. The second one has the
+  UID of the first one in `PreviousActivityUID`.
+- `IPAddress` is the address of the browser. `IPAddressWebApp` is the address of the web application that made the call
+  for the browser. Both may be empty.
+- `UserId`, `APITitle`, `Method` and `StatusCode` are for a service whose lines come from an API request. Other services
+  leave them empty.
+- **Never put a secret in a line**, such as a password or a token.
+- A name or a text to read is cut when it is too long, with `...` at its end: `ErrorMessage` at 16000 bytes. A value that
+  names something, such as a UID, is refused when it is too long. So is a `ChangedFields` with more than 32000 bytes of
+  JSON.
+
+### Record and seal
+
+    recorder := &audit_log.ActivityRecorder{
+        OutboxDatabaseNameId: "shop", LogDatabaseNameId: "audit", Alarm: alarm,
+        SealKeys: audit_log.ActivitySealKeys{CurrentVersion: 1, SecureMemoryKeys: map[int32]string{1: "activity-seal-1"}},
+    }
+    n, err := recorder.Record(ctx) // again every few seconds
+
+The seal of a line is an HMAC-SHA-256 over all its columns and the seal of the line before it. The keys are in
+`secure_memory.Manager` of dxlib, with 32 bytes or more each. For a new key, add its version and set `CurrentVersion`.
+Keep the old keys, because the old lines are checked with them.
+
+A lost line or a wrong reference does not stop the recorder. It records what it has, and gives a warning to `Alarm`:
+
+| Warning | Meaning | What to do |
+| --- | --- | --- |
+| `activity_lines_missing` | Numbers of an app are missing in the outbox. The log gets a line `activity_record.lines_missing` about them, together with the next line of the app. | Find out who deleted lines from the outbox. |
+| `activity_story_broken` | A line names a line before it that is not there, or that it cannot follow. The line has a `recorder_note`. | Look at the service that wrote it. |
+| `activity_text_changed` | The database of the log keeps a text in another form than the outbox. | Look at the character set or the collation. |
+| `activity_outbox_numbers_reused` | The outbox came from a backup and gives numbers again that the log has. Nothing is recorded for this app, and `Record` gives an error. | Stop the app and run `RestoreOutboxNumbers`. |
+
+`CleanOutbox` deletes the lines of the outbox that were recorded longer ago than a time that you give. Use
+`OutboxKeepTime` (7 days). When the log comes back from a backup that is not older, the recorder fills it again.
+
+### Check, archive and read
+
+    point, err := audit_log.CheckActivitySeals(ctx, "audit", keys, lastPoint) // the zero value checks everything
+
+The check covers the log and the archive. It names the first line that was changed, deleted or put in between.
+**The seals do not show that the newest lines are deleted.** Only a check that starts from a kept check point shows
+that. So keep the check point of each check outside the database of the log.
+
+`Archive(ctx, before, maxLines)` moves the oldest lines that were recorded before a time. It checks their seals first,
+and moves nothing when one is wrong. The newest line stays in the log. A line keeps its id and its seal.
+
+`ListActivities` gives lines with a filter, page by page, and `GetActivityStory` gives the start and the end of one
+activity. Both give the lines of every organization, unless the filter names one: the service checks what its user may see.
+
+### Rights in the database
+
+Give each of these an account of its own. The account of a service must have no right on the log.
+
+| Account | Outbox | Counter | Log | Archive |
+| --- | --- | --- | --- | --- |
+| Service (`WriteActivity`) | SELECT, INSERT | SELECT, INSERT, UPDATE | | |
+| Recorder | SELECT | SELECT | SELECT, INSERT | SELECT |
+| Archiver | | | SELECT, DELETE | SELECT, INSERT |
+| Reader, and the check of the seals | | | SELECT | SELECT |
+| `CleanOutbox` | SELECT, DELETE | SELECT | SELECT | SELECT |
+| `RestoreOutboxNumbers` | SELECT, UPDATE | SELECT, INSERT, UPDATE | SELECT | SELECT |
+
+On PostgreSQL the service also needs USAGE on the sequences of the outbox and the counter, and each account USAGE on the
+schema `audit_log`. The recorder uses two databases, so it can have two accounts.
+
+## Settings and schema changes (`module/general`)
+
+`general.SchemaStatements(databaseType, set)` works as the one of `audit_log`. `SchemaSetProperty` makes
+`general.property`, the table of `DxmGeneral.Property`. `SchemaSetSchemaMigration` makes `general.schema_migration`, the
+list of the schema changes that ran in this database: the part, the version, the checksum of the text, the version of the
+app, the status and the times.
+
+The module keeps the list and compares it. It does not run the changes: the installer of the service does, one installer
+at a time.
+
+    c := general.SchemaChange{PartNameId: "shop", Version: 3, Name: "item gets a color", FileHash: general.SchemaFileHash(text)}
+
+- **PostgreSQL and SQL Server**: run the change in a transaction and call `SchemaMigrationsIn(dtx).Record(ctx, c, appVersion)`
+  in it. The change and its row are then saved together or not at all.
+- **MariaDB and Oracle**: a change of a table commits by itself. Use `SchemaMigrationsOf(databaseNameId)`: `Start` before
+  the change, and `Finish` after it. A change that failed can start again, in the same row. A change that started and has
+  no end is refused with `SCHEMA_MIGRATION_UNFINISHED`: look at the database first, and then call `Finish`.
+- **The first change of `general`** makes the list itself, so it has no row before it ran. Run it, then call `Record`.
+- `CompareSchema(wanted, have)` gives the changes that are missing, whose text was edited after they ran, that did not
+  end, or that the app does not know. `SchemaVersions` gives the version of each part.
+
+The tests of both modules run on the four engines, each in a throwaway container:
+
+    tools/test-activity-record.sh -v                  # ENGINES="postgres mariadb" starts only these
 
 ## Passkeys (`module/passkey`)
 

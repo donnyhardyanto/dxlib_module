@@ -552,7 +552,7 @@ func TestPostgreSQLSchemaIdentityPhotoAndSessionTables(t *testing.T) {
 		"user_identity":          "id uid user_id user_identity_provider_id provider_organization provider_user_id" + audit,
 		"user_photo":             "user_uuid object_key version changed_at",
 		"user_photo_file":        "id object_key content_type data",
-		"user_session_detail":    "id session_id user_id user_agent client_address start_time expires_at",
+		"user_session_detail":    "id session_id user_id user_agent client_address start_time expires_at ip_address_web_app",
 	} {
 		if got := columns(table); got != want {
 			t.Errorf("%s has the columns %q, want %q", table, got, want)

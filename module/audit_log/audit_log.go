@@ -10,13 +10,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/donnyhardyanto/dxlib/app"
+	"github.com/donnyhardyanto/dxlib/base"
 	"github.com/donnyhardyanto/dxlib/log"
 	dxlibModule "github.com/donnyhardyanto/dxlib/module"
 	"github.com/donnyhardyanto/dxlib/tables"
 	"github.com/donnyhardyanto/dxlib/utils"
+	"github.com/donnyhardyanto/dxlib_module/v2/module/internal/enginesql"
 )
 
 type DxmAudit struct {
@@ -25,10 +26,30 @@ type DxmAudit struct {
 	 */
 	UserActivityLog *tables.DXRawTable
 	ErrorLog        *tables.DXRawTable
+
+	// ownErrorLog is set when error_log has the columns of SchemaStatements, so that DoError makes its values fit them.
+	ownErrorLog bool
 }
 
+// Init is for a service that makes the tables of audit_log itself. Its rows may change: a service can insert a row at
+// the start of a call and update it at the end. Nothing here seals or archives them.
 func (al *DxmAudit) Init(databaseNameId string) {
-	al.UserActivityLog = tables.NewDXRawTableSimple(databaseNameId,
+	al.initTables(databaseNameId, databaseNameId)
+	al.ownErrorLog = false
+}
+
+// InitWithSchema is for a service whose tables come from SchemaStatements: the sets SchemaSetErrorLog and
+// SchemaSetActivityLog. They may stand in two databases. UserActivityLog is then for reading only, through
+// v_user_activity_log: WriteActivity and ActivityRecorder write the lines.
+func (al *DxmAudit) InitWithSchema(errorLogDatabaseNameId, activityLogDatabaseNameId string) {
+	al.initTables(errorLogDatabaseNameId, activityLogDatabaseNameId)
+	al.UserActivityLog.FilterableFieldNames = append(al.UserActivityLog.FilterableFieldNames, "app_nameid", "actor_kind",
+		"organization_uid", "record_kind", "record_uid", "request_uid", "ip_address", "ip_address_web_app")
+	al.ownErrorLog = true
+}
+
+func (al *DxmAudit) initTables(errorLogDatabaseNameId, activityLogDatabaseNameId string) {
+	al.UserActivityLog = tables.NewDXRawTableSimple(activityLogDatabaseNameId,
 		"audit_log.user_activity_log", "audit_log.user_activity_log", "audit_log.v_user_activity_log",
 		"id", "uid", "id", "data",
 		nil,
@@ -39,7 +60,7 @@ func (al *DxmAudit) Init(databaseNameId string) {
 	)
 	al.UserActivityLog.FieldMaxLengths = map[string]int{"error_message": 16000}
 
-	al.ErrorLog = tables.NewDXRawTableSimple(databaseNameId,
+	al.ErrorLog = tables.NewDXRawTableSimple(errorLogDatabaseNameId,
 		"audit_log.error_log", "audit_log.error_log", "audit_log.v_error_log",
 		"id", "uid", "id", "data",
 		nil,
@@ -49,6 +70,7 @@ func (al *DxmAudit) Init(databaseNameId string) {
 		[]string{"id", "uid", "log_level", "url", "at", "created_at"},
 	)
 	al.ErrorLog.FieldMaxLengths = map[string]int{"message": 16000}
+	errorLogReady.Store(false) // the new ErrorLog has not looked its database up yet
 }
 
 func (al *DxmAudit) DoError(callerLog *log.DXLog, errPrev error, logLevel log.DXLogLevel, location string, text string, stack string) (err error) {
@@ -81,7 +103,7 @@ func (al *DxmAudit) DoError(callerLog *log.DXLog, errPrev error, logLevel log.DX
 	// reconnect warning, a Telegram post), and another goroutine's DoError never waits on that.
 	insertCtx, cancelInsert := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelInsert()
-	_, returningValues, err := ModuleAuditLog.ErrorLog.Insert(insertCtx, &log.Log, utils.JSON{
+	values := utils.JSON{
 		"at":        time.Now(),
 		"prefix":    app.App.NameId + " " + app.App.Version,
 		"log_level": logLevelAsString,
@@ -89,7 +111,11 @@ func (al *DxmAudit) DoError(callerLog *log.DXLog, errPrev error, logLevel log.DX
 		"url":       storableText(requestURL),
 		"message":   st,
 		"stack":     stack,
-	}, []string{"id", "uid"})
+	}
+	if ModuleAuditLog.ownErrorLog {
+		values = fitErrorLogValues(ModuleAuditLog.ErrorLog.Database.DatabaseType, values)
+	}
+	_, returningValues, err := ModuleAuditLog.ErrorLog.Insert(insertCtx, &log.Log, values, []string{"id", "uid"})
 
 	if err != nil {
 		// Reaches the other handlers of log.OnError; DoError returns at once for it (the guard above)
@@ -171,19 +197,41 @@ func errorLogMessage(errPrev error, text string) string {
 	if errPrev != nil {
 		text = errPrev.Error() + "\n" + text
 	}
-	text = storableText(text)
-	if len(text) <= errorLogMessageMaxBytes {
-		return text
-	}
-	cut := errorLogMessageMaxBytes - len("...")
-	for cut > 0 && !utf8.RuneStart(text[cut]) {
-		cut--
-	}
-	return text[:cut] + "..."
+	return cutBytes(storableText(text), errorLogMessageMaxBytes)
 }
 
 // storableText makes s text a PostgreSQL text column takes: control bytes written out as dxlib's log does, and
 // invalid UTF-8 replaced by U+FFFD.
 func storableText(s string) string {
 	return strings.ToValidUTF8(log.SanitizeForPostgreSQL(s), "\uFFFD")
+}
+
+// errorLogColumns are the texts that DoError writes to error_log.
+var errorLogColumns = []activityColumn{
+	{name: "prefix", maxLength: 255, cut: true, required: true},
+	{name: "log_level", maxLength: 20, cut: true, required: true},
+	{name: "location", maxLength: 1024, cut: true, required: true},
+	{name: "url", maxLength: 2048, cut: true},
+	{name: "message", maxLength: errorLogMessageMaxBytes, inBytes: true, cut: true, required: true},
+	{name: "stack", maxLength: 32000, inBytes: true, cut: true},
+}
+
+// fitErrorLogValues makes the values fit the columns of error_log that SchemaStatements makes. An empty text becomes no
+// value, or "-" in a column that needs one, because Oracle stores an empty text as no value.
+func fitErrorLogValues(databaseType base.DXDatabaseType, values utils.JSON) utils.JSON {
+	fitted := utils.JSON{}
+	if at, ok := values["at"].(time.Time); ok {
+		fitted["at"] = enginesql.Queries{Type: databaseType}.Time(at)
+	}
+	for _, c := range errorLogColumns {
+		text, _ := values[c.name].(string)
+		text, _ = fitText(databaseType, c, text) // no error: each column here allows the cut
+		if text == "" && c.required {
+			text = "-"
+		}
+		if text != "" {
+			fitted[c.name] = text
+		}
+	}
+	return fitted
 }

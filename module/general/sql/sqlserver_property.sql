@@ -1,0 +1,15 @@
+IF SCHEMA_ID('general') IS NULL EXEC('CREATE SCHEMA [general]');
+CREATE TABLE [general].[property] (
+    [id] BIGINT IDENTITY(1,1) PRIMARY KEY,
+    [uid] VARCHAR(255) DEFAULT CONCAT(CONVERT(VARCHAR(50), CAST(DATEDIFF_BIG(MICROSECOND, '1970-01-01', SYSUTCDATETIME()) AS VARBINARY(8)), 2), LOWER(REPLACE(CONVERT(VARCHAR(36), NEWID()), '-', ''))) NOT NULL UNIQUE,
+    [nameid] VARCHAR(255) NOT NULL UNIQUE,
+    [type] VARCHAR(30) NOT NULL,
+    [value] NVARCHAR(MAX) NOT NULL,
+    [is_deleted] BIT DEFAULT 0 NOT NULL,
+    [created_at] DATETIMEOFFSET DEFAULT SYSDATETIMEOFFSET() NOT NULL,
+    [created_by_user_id] VARCHAR(255),
+    [created_by_user_nameid] VARCHAR(255),
+    [last_modified_at] DATETIMEOFFSET DEFAULT SYSDATETIMEOFFSET() NOT NULL,
+    [last_modified_by_user_id] VARCHAR(255),
+    [last_modified_by_user_nameid] VARCHAR(255)
+);
