@@ -48,7 +48,7 @@ func (k ActivitySealKeys) key(version int32) ([]byte, error) {
 
 // seal gives the seal of a line: HMAC-SHA-256 as hexadecimal text over the seal of the line before it and every column
 // of the line. previousSeal is empty for the line with id 1. Each part stands with its length, so that no two lines
-// give the same text. A column that is empty is left out.
+// give the same text. A column without a value is left out.
 func (k ActivitySealKeys) seal(previousSeal string, row activityRow) (string, error) {
 	key, err := k.key(int32(row.integer("seal_key_version")))
 	if err != nil {
@@ -80,8 +80,10 @@ func sealText(v any) string {
 		return x.UTC().Format(sealTimeLayout)
 	case string:
 		return x
+	case otherForm:
+		return "not in the form of the recorder: " + string(x) // the recorder writes no time that gives this text
 	}
-	return fmt.Sprint(v) // not reached: readRow gives only the three types above
+	return fmt.Sprint(v) // not reached: readRow and readLogRow give only the types above
 }
 
 func sameSeal(a, b string) bool { return hmac.Equal([]byte(a), []byte(b)) }

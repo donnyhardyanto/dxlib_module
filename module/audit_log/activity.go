@@ -183,9 +183,14 @@ func (r activityRow) line() (ActivityLine, error) {
 		RecorderNote: r.text("recorder_note"), CreatedAt: r.time("created_at"), RecordedAt: r.time("recorded_at"),
 		SealKeyVersion: int32(r.integer("seal_key_version")), Seal: r.text(sealColumn),
 	}
+	for _, c := range logColumns {
+		if v, ok := r[c.name].(otherForm); ok {
+			return ActivityLine{}, fmt.Errorf("ACTIVITY_LOG_LINE_CHANGED: %s of the line with id %d is %q, which the recorder does not write", c.name, l.Id, string(v))
+		}
+	}
 	if s := r.text("changed_fields"); s != "" {
 		if err := json.Unmarshal([]byte(s), &l.ChangedFields); err != nil {
-			return ActivityLine{}, fmt.Errorf("changed_fields of the line with id %d: %w", l.Id, err)
+			return ActivityLine{}, fmt.Errorf("ACTIVITY_LOG_LINE_CHANGED: changed_fields of the line with id %d is not a JSON object: %w", l.Id, err)
 		}
 	}
 	return l, nil

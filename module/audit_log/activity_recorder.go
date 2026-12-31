@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/donnyhardyanto/dxlib/databases"
@@ -32,13 +33,22 @@ const ActivityNameLinesMissing = "activity_record.lines_missing"
 
 // ActivityRecorder copies the lines of the outbox to the activity log and seals them. Run one recorder for each activity
 // log. A second one at the same time does no harm: they wait for each other, and a line is recorded once.
+//
+// Keep one value for all calls, and do not copy it: it remembers the warnings about a condition that stays, such as an
+// outbox that lost its newest lines. Such a warning comes once, and not at each call.
 type ActivityRecorder struct {
 	OutboxDatabaseNameId string
 	LogDatabaseNameId    string
 	SealKeys             ActivitySealKeys
 	// Alarm gets the warnings. When it is nil, they go to the log of dxlib as warnings.
 	Alarm auth_audit.Alarm
+
+	mu     sync.Mutex
+	warned map[lastingCondition]string // the numbers that the last warning was about
 }
+
+// lastingCondition is a condition of an app that each call of Record finds again until a person or the app ends it.
+type lastingCondition struct{ kind, app string }
 
 // How many lines one read of the outbox gives, and how often a line is tried again when another recorder was first.
 const (
@@ -79,9 +89,12 @@ func (r *ActivityRecorder) recordApp(ctx context.Context, outbox enginesql.Queri
 		return 0, err
 	}
 	if err = state.check(app); err != nil {
-		r.warn(ctx, WarningActivityOutboxNumbersReused, err.Error(), "nothing recorded for this app", map[string]string{"app_nameid": app})
+		if r.isNew(lastingCondition{WarningActivityOutboxNumbersReused, app}, fmt.Sprintf("%d %s", state.lastSent, state.lastSentUID)) {
+			r.warn(ctx, WarningActivityOutboxNumbersReused, err.Error(), "nothing recorded for this app", map[string]string{"app_nameid": app})
+		}
 		return 0, err
 	}
+	r.isOver(lastingCondition{WarningActivityOutboxNumbersReused, app})
 	last := state.lastSent
 	for {
 		rows, err := outbox.Rows(ctx, "SELECT "+outbox.Columns(columnNames(outboxColumns))+" FROM "+outbox.Table(tableOutbox)+
@@ -108,7 +121,10 @@ func (r *ActivityRecorder) recordApp(ctx context.Context, outbox enginesql.Queri
 		}
 	}
 	// The counter was read before the lines, so each number up to it was saved when the lines were read.
-	if state.counter > last {
+	missing := lastingCondition{WarningActivityLinesMissing, app}
+	if state.counter <= last {
+		r.isOver(missing)
+	} else if r.isNew(missing, fmt.Sprintf("%d %d", last+1, state.counter)) {
 		r.warn(ctx, WarningActivityLinesMissing, fmt.Sprintf("app %q: the lines %d to %d are not in the outbox", app, last+1, state.counter),
 			"nothing recorded; the next line of the app brings a line about it into the log", map[string]string{"app_nameid": app, "first_number": strconv.FormatInt(last+1, 10), "last_number": strconv.FormatInt(state.counter, 10)})
 	}
@@ -297,7 +313,7 @@ func (r *ActivityRecorder) sealAndInsert(ctx context.Context, q enginesql.Querie
 	if len(rows) != 1 {
 		return head, fmt.Errorf("the line with id %d gave %d rows after the insert, not 1", head.id+1, len(rows))
 	}
-	stored, err := readRow(logColumns, rows[0])
+	stored, err := readLogRow(q.Type, rows[0])
 	if err != nil {
 		return head, err
 	}
@@ -367,6 +383,26 @@ func findPrevious(ctx context.Context, q enginesql.Queries, app, uid string) (id
 		}
 	}
 	return previous.id, "", nil
+}
+
+// isNew says if the condition was not there at the last call, or was there with other numbers, and remembers it.
+func (r *ActivityRecorder) isNew(c lastingCondition, numbers string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.warned[c] == numbers {
+		return false
+	}
+	if r.warned == nil {
+		r.warned = map[lastingCondition]string{}
+	}
+	r.warned[c] = numbers
+	return true
+}
+
+func (r *ActivityRecorder) isOver(c lastingCondition) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.warned, c)
 }
 
 func (r *ActivityRecorder) warn(ctx context.Context, kind, reason, action string, detail map[string]string) {

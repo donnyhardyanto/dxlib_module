@@ -160,11 +160,9 @@ type outboxState struct {
 
 const restoredOutboxAdvice = "the outbox was probably put back from a backup; stop the app and run RestoreOutboxNumbers"
 
-// readOutboxState reads the log before the archive, so that a line that is archived in between is seen.
+// readOutboxState reads the log before the archive, so that a line that is archived in between is seen. It reads the
+// counter after both: a line that is written and recorded in between is then never above the counter.
 func readOutboxState(ctx context.Context, outbox, activityLog enginesql.Queries, app string) (s outboxState, err error) {
-	if s.counter, _, err = outbox.Integer(ctx, "SELECT last_number AS n FROM "+outbox.Table(tableOutboxCounter)+" WHERE app_nameid = :app", utils.JSON{"app": app}); err != nil {
-		return s, err
-	}
 	for _, table := range []string{tableLog, tableArchive} {
 		rows, err := activityLog.Rows(ctx, "SELECT sent_number, "+activityLog.Column("uid")+" FROM "+activityLog.Table(table)+
 			" WHERE app_nameid = :app AND sent_number IS NOT NULL ORDER BY sent_number DESC"+activityLog.FirstRows(1), utils.JSON{"app": app})
@@ -182,8 +180,8 @@ func readOutboxState(ctx context.Context, outbox, activityLog enginesql.Queries,
 			s.lastSent, s.lastSentUID = n, row.text("uid")
 		}
 	}
-	if s.lastSent == 0 {
-		return s, nil
+	if s.counter, _, err = outbox.Integer(ctx, "SELECT last_number AS n FROM "+outbox.Table(tableOutboxCounter)+" WHERE app_nameid = :app", utils.JSON{"app": app}); err != nil || s.lastSent == 0 {
+		return s, err
 	}
 	if s.numbersReset = s.counter < s.lastSent; s.numbersReset {
 		return s, nil

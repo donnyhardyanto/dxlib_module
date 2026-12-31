@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -142,6 +143,57 @@ func readRow(columns []activityColumn, row utils.JSON) (activityRow, error) {
 	return r, nil
 }
 
+// otherForm is a value in the log or the archive that the recorder does not write in that form. No seal is right for it.
+type otherForm string
+
+// readLogRow reads a row of the log or the archive as the database keeps it, because the seal covers what is there: a
+// text that still reads as the same value was changed too. A value is not refused here, so that the check of the seals
+// can name its line. Three things are no change: another text for the same JSONB value on PostgreSQL, which keeps only
+// the value; an empty text on Oracle, which keeps it as no value; and another time zone for the same instant in a column
+// with a time type.
+func readLogRow(databaseType base.DXDatabaseType, row utils.JSON) (activityRow, error) {
+	keepsJSONText := databaseType != base.DXDatabaseTypePostgreSQL && databaseType != base.DXDatabaseTypePostgresSQLV2
+	r := activityRow{}
+	for _, c := range logColumns {
+		v := row[c.name]
+		if b, ok := v.([]byte); ok {
+			v = string(b)
+		}
+		s, isText := v.(string)
+		switch {
+		case v == nil:
+			continue
+		case isText && (c.kind == columnText || c.kind == columnJSON && keepsJSONText):
+			if s != "" || databaseType != base.DXDatabaseTypeOracle {
+				r[c.name] = s
+			}
+			continue
+		case c.kind == columnTime:
+			t, err := enginesql.ParseTime(v)
+			if err != nil || !sameStoredTime(databaseType, v, t) {
+				r[c.name] = otherForm(fmt.Sprint(v))
+				continue
+			}
+		}
+		value, err := canonicalValue(c.kind, v)
+		if err != nil {
+			return nil, fmt.Errorf("column %s: %w", c.name, err)
+		}
+		if value != nil {
+			r[c.name] = value
+		}
+	}
+	return r, nil
+}
+
+// sameStoredTime says if stored is what the recorder writes for t, which has whole microseconds.
+func sameStoredTime(databaseType base.DXDatabaseType, stored any, t time.Time) bool {
+	if s, ok := stored.(time.Time); ok {
+		return s.Equal(t)
+	}
+	return stored == enginesql.Queries{Type: databaseType}.Time(t)
+}
+
 func canonicalValue(kind columnKind, v any) (any, error) {
 	if v == nil {
 		return nil, nil
@@ -176,6 +228,9 @@ func canonicalJSON(v any) (string, error) {
 		var decoded any
 		if err := d.Decode(&decoded); err != nil {
 			return "", fmt.Errorf("not a JSON text: %w", err)
+		}
+		if _, err := d.Token(); err != io.EOF {
+			return "", fmt.Errorf("not a JSON text: something comes after the value")
 		}
 		v = storableJSON(decoded)
 	}

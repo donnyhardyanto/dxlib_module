@@ -256,8 +256,41 @@ func TestCanonicalJSON(t *testing.T) {
 	if err != nil || again != got {
 		t.Errorf("a second time gives %s, %v", again, err)
 	}
-	if _, err = canonicalJSON("{"); err == nil {
-		t.Error("half a JSON text gives no error")
+	for _, wrong := range []string{"{", `{"a":1} more`, `{"a":1} {"a":2}`, `{"a":1}}`} {
+		if got, err = canonicalJSON(wrong); err == nil {
+			t.Errorf("%s gives %s and no error", wrong, got)
+		}
+	}
+}
+
+// A row of the log is read as the database keeps it.
+func TestReadLogRow(t *testing.T) {
+	at := time.Date(2026, 1, 2, 3, 4, 5, 678901000, time.UTC)
+	const postgres, mariadb, sqlserver, oracle = base.DXDatabaseTypePostgreSQL, base.DXDatabaseTypeMariaDB, base.DXDatabaseTypeSQLServer, base.DXDatabaseTypeOracle
+	for _, c := range []struct {
+		databaseType base.DXDatabaseType
+		column       string
+		stored, want any
+	}{
+		{postgres, "changed_fields", []byte(`{"b": 1, "a": 2}`), `{"a":2,"b":1}`},
+		{mariadb, "changed_fields", []byte(`{"b": 1, "a": 2}`), `{"b": 1, "a": 2}`},
+		{sqlserver, "changed_fields", `{"a":1} more`, `{"a":1} more`},
+		{oracle, "changed_fields", `no JSON`, `no JSON`},
+		{postgres, "user_uid", "", ""},
+		{oracle, "user_uid", "", nil},
+		{mariadb, "user_uid", nil, nil},
+		{mariadb, "status_code", []byte("409"), int64(409)},
+		{postgres, "start_time", at.In(time.FixedZone("", 7*3600)), at},
+		{sqlserver, "start_time", at.Add(100), otherForm(fmt.Sprint(at.Add(100)))},
+		{mariadb, "start_time", "2026-01-02T03:04:05.678901000Z", at},
+		{mariadb, "start_time", []byte("2026-01-02T03:04:05.678901Z"), otherForm("2026-01-02T03:04:05.678901Z")},
+		{mariadb, "start_time", "yesterday", otherForm("yesterday")},
+		{mariadb, "end_time", "", otherForm("")},
+	} {
+		row, err := readLogRow(c.databaseType, utils.JSON{c.column: c.stored})
+		if err != nil || row[c.column] != c.want {
+			t.Errorf("%v, %s: %v is read as %#v, %v; want %#v", c.databaseType, c.column, c.stored, row[c.column], err, c.want)
+		}
 	}
 }
 
@@ -333,6 +366,7 @@ func TestSealCoversEachColumn(t *testing.T) {
 			}
 		})))
 	}
+	add("a time in another form", seal("before", changed(func(r activityRow) { r["start_time"] = otherForm(sealText(r["start_time"])) })))
 	add("user_id moved to user_uid", seal("before", changed(func(r activityRow) { r["user_uid"] = r["user_id"]; delete(r, "user_id") })))
 }
 

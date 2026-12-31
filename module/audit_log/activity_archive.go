@@ -125,6 +125,7 @@ type ActivityCheckPoint struct {
 // CheckActivitySeals checks the lines after from, in the log and the archive together, and gives the new check point.
 // The zero ActivityCheckPoint checks everything. The first line that is missing or changed gives an error that names
 // it: ACTIVITY_LOG_LINE_MISSING or ACTIVITY_LOG_LINE_CHANGED. The check point is then the last line that is right.
+// A line whose seal_key_version is not in keys gives ACTIVITY_SEAL_KEY_UNKNOWN: the key is missing, or the line changed.
 // It only reads, and the recorder and the archiver can work at the same time.
 func CheckActivitySeals(ctx context.Context, logDatabaseNameId string, keys ActivitySealKeys, from ActivityCheckPoint) (ActivityCheckPoint, error) {
 	d, err := enginesql.Database(logDatabaseNameId)
@@ -204,7 +205,7 @@ func readLines(ctx context.Context, q enginesql.Queries, table, where string, ar
 	}
 	lines := make([]activityRow, 0, len(rows))
 	for _, r := range rows {
-		line, err := readRow(logColumns, r)
+		line, err := readLogRow(q.Type, r)
 		if err != nil {
 			return nil, fmt.Errorf("%s, the line with id %v: %w", table, r["id"], err)
 		}

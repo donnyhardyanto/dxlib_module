@@ -700,7 +700,8 @@ of the seals or a move to the archive. Such a line has no number of an outbox, a
 
 The seal of a line is an HMAC-SHA-256 over all its columns and the seal of the line before it. The keys are in
 `secure_memory.Manager` of dxlib, with 32 bytes or more each. For a new key, add its version and set `CurrentVersion`.
-Keep the old keys, because the old lines are checked with them.
+Keep the old keys, because the old lines are checked with them. The seal covers each value in the form that the database
+keeps, so a text that was changed and still reads as the same value is a changed line too.
 
 A lost line or a wrong reference does not stop the recorder. It records what it has, and gives a warning to `Alarm`:
 
@@ -710,6 +711,11 @@ A lost line or a wrong reference does not stop the recorder. It records what it 
 | `activity_story_broken` | A line names a line before it that is not there, or that it cannot follow. The line has a `recorder_note`. | Look at the service that wrote it. |
 | `activity_text_changed` | The database of the log keeps a text in another form than the outbox. | Look at the character set or the collation. |
 | `activity_outbox_numbers_reused` | The outbox came from a backup and gives numbers again that the log has. Nothing is recorded for this app, and `Record` gives an error. | Stop the app and run `RestoreOutboxNumbers`. |
+
+Two conditions can stay for many calls: the newest lines of an app are missing, or the numbers are given again. One
+`ActivityRecorder` warns once about each of them, and again when the numbers change or the condition comes back. So keep
+one `ActivityRecorder` for all calls. A new one, such as after a restart of the service, warns again. For the numbers
+that are given again, each call of `Record` also gives the error.
 
 `CleanOutbox` deletes the lines of the outbox that were recorded longer ago than a time that you give. Use
 `OutboxKeepTime` (7 days). When the log comes back from a backup that is not older, the recorder fills it again.
