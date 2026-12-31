@@ -85,6 +85,21 @@ func InTransaction(dtx *databases.DXDatabaseTx) Queries {
 	}
 }
 
+// Before gives the same Queries, but f runs before each statement. A test uses it to let another program work between
+// two statements.
+func (q Queries) Before(f func()) Queries {
+	query, exec := q.query, q.exec
+	q.query = func(ctx context.Context, statement string, arguments utils.JSON) ([]utils.JSON, error) {
+		f()
+		return query(ctx, statement, arguments)
+	}
+	q.exec = func(ctx context.Context, statement string, arguments utils.JSON) (int64, error) {
+		f()
+		return exec(ctx, statement, arguments)
+	}
+	return q
+}
+
 // Rows runs a statement that gives rows.
 func (q Queries) Rows(ctx context.Context, statement string, arguments utils.JSON) ([]utils.JSON, error) {
 	return q.query(ctx, statement, arguments)

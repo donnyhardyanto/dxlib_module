@@ -451,6 +451,8 @@ func TestEngineLostLinesAreReported(t *testing.T) {
 		lose(6)
 		r.mustRecord(2)
 		same(t, "warnings", r.takeWarnings(), []string{WarningActivityLinesMissing, WarningActivityLinesMissing, WarningActivityLinesMissing})
+		r.mustRecord(0)
+		r.noWarnings() // the line 6 is still missing, and the warning came already
 		var got []string
 		for _, l := range r.list(ActivityFilter{}) {
 			got = append(got, fmt.Sprintf("%d %d %s %s", l.Id, l.SentNumber, l.ActorKind, l.ErrorMessage))
@@ -465,6 +467,23 @@ func TestEngineLostLinesAreReported(t *testing.T) {
 		r.mustRecord(1)
 		same(t, "warnings", r.takeWarnings(), []string{WarningActivityLinesMissing})
 		r.mustCheck(ActivityCheckPoint{}, 6)
+
+		// The newest lines are lost again, and then one more: each time there is one warning.
+		for n := int64(8); n <= 9; n++ {
+			r.write(testActivity("item.add"))
+			lose(n)
+			r.mustRecord(0)
+			r.mustRecord(0)
+			same(t, "warnings", r.takeWarnings(), []string{WarningActivityLinesMissing})
+		}
+
+		// An app that lost all its lines before the first one was recorded.
+		office := testActivity("item.add")
+		office.AppNameId = "office"
+		r.write(office)
+		r.exec(1, "DELETE FROM "+r.q.Table(tableOutbox)+" WHERE app_nameid = 'office'", nil)
+		r.mustRecord(0)
+		same(t, "warnings", r.takeWarnings(), []string{WarningActivityLinesMissing})
 	})
 }
 
@@ -562,6 +581,83 @@ func TestEngineSealsShowEachChange(t *testing.T) {
 		r.checkFails(at8, "ACTIVITY_LOG_LINE_MISSING: the newest line has id 5", 8)
 		at5.Seal = strings.Repeat("0", 64)
 		r.checkFails(at5, "ACTIVITY_LOG_LINE_CHANGED: the line with id 5 has another seal", 5)
+	})
+}
+
+// The seal covers the values as the database keeps them. A change that a reader of the line would not see, such as a
+// text after the JSON value, is a change too.
+func TestEngineSealsShowEachStoredForm(t *testing.T) {
+	eachEngine(t, func(t *testing.T, r *record) {
+		a := testActivity("item.change")
+		a.StartTime = time.Date(2026, 1, 2, 3, 4, 5, 678901000, time.UTC)
+		a.ChangedFields = utils.JSON{"a": "real"}
+		r.write(testActivity("item.add"), a, testActivity("item.add"))
+		r.mustRecord(3)
+
+		type change struct {
+			what, column string
+			from, to     any
+		}
+		const text = `{"a":"real"}`
+		postgres := r.d.DatabaseType == base.DXDatabaseTypePostgreSQL
+		mariadb := r.d.DatabaseType == base.DXDatabaseTypeMariaDB
+		oracle := r.d.DatabaseType == base.DXDatabaseTypeOracle
+		changes := []change{{"another value", "changed_fields", text, `{"a":"other"}`}}
+		if !postgres { // JSONB keeps the value, and not the text
+			changes = append(changes,
+				change{"a key two times", "changed_fields", text, `{"a":"false","a":"real"}`},
+				change{"a space", "changed_fields", text, `{"a": "real"}`})
+		}
+		if !postgres && !mariadb { // these two refuse a text that is no JSON
+			changes = append(changes,
+				change{"a text after the value", "changed_fields", text, text + ` more`},
+				change{"a second value", "changed_fields", text, text + ` {"a":"other"}`},
+				change{"no JSON", "changed_fields", text, `real`})
+		}
+		if !oracle { // it keeps an empty text as no value
+			changes = append(changes, change{"an empty text", "organization_uid", nil, ""})
+		}
+		start := r.q.Time(a.StartTime)
+		if mariadb {
+			for _, s := range []string{"2026-01-02T03:04:05.678901001Z", "2026-01-02T03:04:05.678901Z", "2026-01-02T04:04:05.678901000+01:00", "yesterday"} {
+				changes = append(changes, change{"the time " + s, "start_time", start, s})
+			}
+		}
+		if r.d.DatabaseType == base.DXDatabaseTypeSQLServer {
+			changes = append(changes, change{"100 nanoseconds more", "start_time", start, a.StartTime.Add(100 * time.Nanosecond)})
+		}
+
+		const want = "ACTIVITY_LOG_LINE_CHANGED: the seal of the line with id 2"
+		archiver := &ActivityArchiver{LogDatabaseNameId: r.d.NameId, SealKeys: r.keys}
+		for _, table := range []string{tableLog, tableArchive} {
+			for _, c := range changes {
+				set := func(v any) {
+					t.Helper()
+					r.exec(1, "UPDATE "+r.q.Table(table)+" SET "+c.column+" = :v WHERE id = 2", utils.JSON{"v": v})
+				}
+				set(c.to)
+				if p, err := CheckActivitySeals(ctx, r.d.NameId, r.keys, ActivityCheckPoint{}); err == nil || !strings.HasPrefix(err.Error(), want) || p.Id != 1 {
+					t.Errorf("%s, %s: the check reached id %d with %v, want 1 with %s", table, c.what, p.Id, err, want)
+				}
+				if table == tableLog {
+					if n, err := archiver.Archive(ctx, time.Now().Add(time.Hour), 2); err == nil || !strings.Contains(err.Error(), want) {
+						t.Fatalf("%s: Archive moved %d lines with %v", c.what, n, err)
+					}
+				}
+				if c.to == "yesterday" {
+					if _, err := ListActivities(ctx, r.d.NameId, ActivityFilter{WithArchive: true}); err == nil || !strings.Contains(err.Error(), "ACTIVITY_LOG_LINE_CHANGED: start_time of the line with id 2") {
+						t.Errorf("%s: ListActivities gives %v", c.what, err)
+					}
+				}
+				set(c.from)
+				r.mustCheck(ActivityCheckPoint{}, 3)
+			}
+			if table == tableLog {
+				if n, err := archiver.Archive(ctx, time.Now().Add(time.Hour), 2); err != nil || n != 2 {
+					t.Fatalf("Archive gave %d, %v", n, err)
+				}
+			}
+		}
 	})
 }
 
@@ -751,6 +847,36 @@ func TestEngineCleanOutbox(t *testing.T) {
 	})
 }
 
+// The app, a second recorder and a second CleanOutbox work between each two statements of a call. Nothing is wrong then,
+// so no call may say that a line is missing or that the outbox came from a backup.
+func TestEngineOthersWorkBetweenTheStatements(t *testing.T) {
+	eachEngine(t, func(t *testing.T, r *record) {
+		second := &ActivityRecorder{OutboxDatabaseNameId: r.d.NameId, LogDatabaseNameId: r.d.NameId, SealKeys: r.keys, Alarm: r.recorder.Alarm}
+		written := int64(0)
+		between := func() {
+			r.write(testActivity("item.add"))
+			written++
+			if _, err := second.Record(ctx); err != nil {
+				t.Errorf("the second recorder: %v", err)
+			}
+			if _, err := CleanOutbox(ctx, r.d.NameId, r.d.NameId, 0); err != nil {
+				t.Errorf("the second CleanOutbox: %v", err)
+			}
+		}
+		between()
+		for range 3 {
+			if _, err := cleanOutboxOfApp(ctx, r.q.Before(between), r.q.Before(between), "shop", r.q.Time(time.Now())); err != nil {
+				t.Errorf("cleanOutboxOfApp: %v", err)
+			}
+			if _, err := r.recorder.recordApp(ctx, r.q.Before(between), r.d, "shop"); err != nil {
+				t.Errorf("recordApp: %v", err)
+			}
+		}
+		r.noWarnings()
+		r.mustCheck(ActivityCheckPoint{}, written)
+	})
+}
+
 // An outbox from a backup gives numbers again that the log has. The recorder stops until the numbers are repaired.
 func TestEngineRestoreOutboxNumbers(t *testing.T) {
 	eachEngine(t, func(t *testing.T, r *record) {
@@ -787,6 +913,10 @@ func TestEngineRestoreOutboxNumbers(t *testing.T) {
 
 		backTo(3)
 		stops() // the counter is behind
+		if _, err := r.recorder.Record(ctx); err == nil {
+			t.Error("a second Record gives no error")
+		}
+		r.noWarnings() // the warning came already
 		restore(2)
 		restore(0)
 		same(t, "numbers", numbers(r.write(testActivity("item.add"))), []int64{6})
