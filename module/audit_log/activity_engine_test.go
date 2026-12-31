@@ -468,6 +468,51 @@ func TestEngineLostLinesAreReported(t *testing.T) {
 	})
 }
 
+func TestEngineRecorderWritesItsOwnLines(t *testing.T) {
+	eachEngine(t, func(t *testing.T, r *record) {
+		r.write(testActivity("item.add"))
+		r.mustRecord(1)
+		own := fullActivity(time.Date(2026, 1, 2, 3, 4, 5, 6000, time.UTC))
+		own.ActivityName, own.ResultStatus, own.ErrorMessage, own.ActorKind = "activity_record.check_seals", ActivityStarted, "", ""
+		start, err := r.recorder.RecordOwnLine(ctx, own)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.write(testActivity("item.add"))
+		r.mustRecord(1) // the numbers of the app go on as if the own line was not there
+		end := own
+		end.ResultStatus, end.PreviousActivityUID = ActivitySucceeded, start
+		if _, err = r.recorder.RecordOwnLine(ctx, end); err != nil {
+			t.Fatal(err)
+		}
+		r.noWarnings()
+		var got []string
+		for _, l := range r.list(ActivityFilter{}) {
+			got = append(got, fmt.Sprintf("%d %d %d %s %s", l.Id, l.SentNumber, l.PreviousActivityId, l.ActorKind, l.ResultStatus))
+		}
+		same(t, "lines", got, []string{"4 0 2 activity_recorder SUCCEEDED", "3 2 0 user SUCCEEDED", "2 0 0 activity_recorder STARTED", "1 1 0 user SUCCEEDED"})
+		r.mustCheck(ActivityCheckPoint{}, 4)
+
+		// A start that has its end already: the line is kept, with a note and a warning.
+		if _, err = r.recorder.RecordOwnLine(ctx, end); err != nil {
+			t.Fatal(err)
+		}
+		same(t, "warnings", r.takeWarnings(), []string{WarningActivityStoryBroken})
+		for what, change := range map[string]func(a *Activity){
+			"a UID of the caller":   func(a *Activity) { a.UID = start },
+			"another kind of actor": func(a *Activity) { a.ActorKind = "user" },
+			"no activity name":      func(a *Activity) { a.ActivityName = "" },
+		} {
+			wrong := own
+			change(&wrong)
+			if uid, err := r.recorder.RecordOwnLine(ctx, wrong); err == nil || uid != "" || !strings.HasPrefix(err.Error(), "ACTIVITY_NOT_VALID") {
+				t.Errorf("%s gives %q, %v", what, uid, err)
+			}
+		}
+		r.mustCheck(ActivityCheckPoint{}, 5)
+	})
+}
+
 func TestEngineSealsShowEachChange(t *testing.T) {
 	eachEngine(t, func(t *testing.T, r *record) {
 		for i := range 8 {

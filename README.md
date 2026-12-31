@@ -219,7 +219,8 @@ Three of the tables are not used by `Init`:
 - `user_photo_file`: the photos, for a service that keeps them in the database. No store uses it yet.
 - `user_session_detail`: one row for each sign-in. `session_id` is the SHA-256 checksum of the token, as
   `session.SessionID` gives it. Never store the token. `client_address` is the address of the browser, and
-  `ip_address_web_app`, which may be empty, the address of the web application that made the call for the browser.
+  `ip_address_web_app`, which may be empty, the address of the web application that made the call for the browser: at most
+  50 characters.
 
 **A sign-in must never use a deleted row of `user_identity_provider` or `user_identity`**: read both with
 `is_deleted = false`, or a link that was removed still signs the person in. `module/oidc_sign_in` does. Nothing in this
@@ -692,6 +693,10 @@ does not run them. Each set can have a database of its own.
         SealKeys: audit_log.ActivitySealKeys{CurrentVersion: 1, SecureMemoryKeys: map[int32]string{1: "activity-seal-1"}},
     }
     n, err := recorder.Record(ctx) // again every few seconds
+
+`recorder.RecordOwnLine(ctx, activity)` writes a line about the work of the recorder itself, such as the result of a check
+of the seals or a move to the archive. Such a line has no number of an outbox, and its `ActorKind` is
+`activity_recorder`.
 
 The seal of a line is an HMAC-SHA-256 over all its columns and the seal of the line before it. The keys are in
 `secure_memory.Manager` of dxlib, with 32 bytes or more each. For a new key, add its version and set `CurrentVersion`.

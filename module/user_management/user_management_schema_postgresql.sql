@@ -342,7 +342,7 @@ CREATE TABLE IF NOT EXISTS user_management.user_session_detail (
 
 -- client_address is the address of the browser. ip_address_web_app is the address of the web application that made
 -- the call for the browser; it may be empty. It came later, so a table that exists gets it here.
-ALTER TABLE user_management.user_session_detail ADD COLUMN IF NOT EXISTS ip_address_web_app text;
+ALTER TABLE user_management.user_session_detail ADD COLUMN IF NOT EXISTS ip_address_web_app varchar(50);
 
 -- For the reads by the other side of a link and for the checks of the foreign keys
 CREATE INDEX IF NOT EXISTS organization_parent_id_idx ON user_management.organization (parent_id);

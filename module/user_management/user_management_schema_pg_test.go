@@ -217,6 +217,7 @@ func TestPostgreSQLSchemaCanRunAgain(t *testing.T) {
 	s.exec(`INSERT INTO user_management.menu_item (nameid, name, privilege_id) VALUES ('orders', 'Orders', 1)`)
 	s.exec(`INSERT INTO user_management.user_identity_provider (nameid, name, issuer_address, user_claim_name) VALUES ('p', 'P', 'https://login.example.com', 'sub')`)
 	s.exec(`INSERT INTO user_management.user_identity (user_id, user_identity_provider_id, provider_user_id) VALUES (1, 1, 'a')`)
+	s.exec(`INSERT INTO user_management.user_session_detail (session_id, user_id, client_address, start_time, expires_at) VALUES ('s', 1, '192.0.2.1', now(), now())`)
 
 	content := func() map[string]string {
 		rows, err := s.d.Connection.Query(`SELECT tablename FROM pg_tables WHERE schemaname = 'user_management'`)
@@ -248,6 +249,15 @@ func TestPostgreSQLSchemaCanRunAgain(t *testing.T) {
 	if after := content(); !reflect.DeepEqual(before, after) {
 		t.Errorf("the second run changed the database:\nbefore %v\nafter  %v", before, after)
 	}
+
+	// A database from before the column ip_address_web_app gets it, and keeps its rows.
+	s.exec(`ALTER TABLE user_management.user_session_detail DROP COLUMN ip_address_web_app`)
+	s.install()
+	if after := content(); !reflect.DeepEqual(before, after) {
+		t.Errorf("the upgrade changed more than the column:\nbefore %v\nafter  %v", before, after)
+	}
+	s.exec(`UPDATE user_management.user_session_detail SET ip_address_web_app = repeat('1', 50)`)
+	s.refused("22001", `UPDATE user_management.user_session_detail SET ip_address_web_app = repeat('1', 51)`)
 }
 
 // Creates, reads, edits and soft-deletes one of each kind through the module.

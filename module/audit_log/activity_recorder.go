@@ -115,6 +115,29 @@ func (r *ActivityRecorder) recordApp(ctx context.Context, outbox enginesql.Queri
 	return recorded, nil
 }
 
+// RecordOwnLine records and seals a line about the work of the recorder itself, such as the result of a check of the
+// seals or a move to the archive, and gives its UID. The line does not come from an outbox, so it has no SentNumber. The
+// recorder makes the UID, and ActorKind is ActorKindRecorder. PreviousActivityUID can name a line of the same app that
+// has ActivityStarted. A second call records a second line.
+func (r *ActivityRecorder) RecordOwnLine(ctx context.Context, a Activity) (uid string, err error) {
+	if a.UID != "" || a.ActorKind != "" && a.ActorKind != ActorKindRecorder {
+		return "", fmt.Errorf("ACTIVITY_NOT_VALID: a line of the recorder has no UID %q and no ActorKind %q of the caller; leave both empty", a.UID, a.ActorKind)
+	}
+	a.ActorKind = ActorKindRecorder
+	logDatabase, err := enginesql.Database(r.LogDatabaseNameId)
+	if err != nil {
+		return "", err
+	}
+	line, err := a.row(logDatabase.DatabaseType, time.Now())
+	if err != nil {
+		return "", err
+	}
+	if _, err = r.recordLine(ctx, logDatabase, line, 0); err != nil {
+		return "", fmt.Errorf("ACTIVITY_NOT_RECORDED: the line %q of the recorder for the app %q: %w", a.ActivityName, a.AppNameId, err)
+	}
+	return line.text("uid"), nil
+}
+
 type recorderWarning struct {
 	kind, reason, action string
 	detail               map[string]string
