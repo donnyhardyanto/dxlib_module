@@ -12,8 +12,9 @@ Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newe
 ## BUG-088: on Oracle form_number_management.Generate gave no number
 
 - **Reported**: 2026-12-31, by a reading of module/form_number_management.
-- **Cause**: the query was a `MERGE` with `RETURNING` and no `INTO`. Oracle gives the values of a changed row only to out binds, so the query
-  has no rows to read, and each call failed with `incorrect array type` from the driver. No test ran on Oracle.
+- **Cause**: `Generate` ran a `MERGE` with `RETURNING` and no `INTO` as a query. The driver takes a `MERGE` as a statement without rows and
+  refused each call with `incorrect array type`, before Oracle read it. Oracle would not give rows either: it gives the values of a changed
+  row only to out binds. No test ran on Oracle.
 - **Fixed**: 2027-01-02. On Oracle the counter is changed with `UPDATE`, or with `INSERT` and `UPDATE` when it is new, and read with `SELECT`, in
   one transaction. The row stays locked until the commit, so two callers never get the same number. Test: `TestEngineFormNumberCounter`, run
   by `tools/test-activity-record.sh` on Oracle 23.26 (failed before the fix). No test ran on an older release.
