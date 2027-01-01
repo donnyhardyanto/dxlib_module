@@ -47,6 +47,7 @@ Every change a consumer can notice, newest version first. A change on `main` tha
 
 | Version | Before | Now | Who is affected | What to do |
 | --- | --- | --- | --- | --- |
+| Unreleased | On SQL Server and Oracle, `form_number_management.Generate` gave an error at each call, because the SQL text of these two engines was not valid (BUG-087, BUG-088). | `Generate` gives the numbers, as on PostgreSQL and MariaDB. | Services on SQL Server or Oracle that generate form numbers. | Nothing. The user of the service needs the rights to select, insert and update on `form_number_management.form_number_counters`. |
 | Unreleased | Each project had to write the program that runs its schema changes. | `general.RunSchemaChanges` runs the changes that are missing, one runner at a time, and writes them in `general.schema_migration`. `SchemaScript`, `SchemaMigrationScript` and `SchemaFileStatements` are new. | Nobody, until a project uses it. | See "Run the schema changes". |
 | Unreleased | `audit_log` and `general` had no SQL text for their tables. Each service made `error_log`, `user_activity_log` and `property` itself, and there was no outbox, seal or archive for the activity log, and no list of the schema changes. | `audit_log.SchemaStatements` and `general.SchemaStatements` give the tables for PostgreSQL, MariaDB, SQL Server and Oracle. New functions write, record, seal, check, archive and read the lines, and keep the list `general.schema_migration`. `DxmAudit.InitWithSchema` is new; `Init` works as before. The text of `PostgreSQLSchema()` adds the column `ip_address_web_app`, which may be empty, to `user_session_detail`. | Nobody, until a service uses the functions. The column: a service that runs the text of `PostgreSQLSchema()` again. | See "Activity record" and "Settings and schema changes". A database that has its own `audit_log.user_activity_log` cannot take the new one beside it. |
 | Unreleased | On MariaDB, `OrganizationIdsFragment`, `RoleNamesTextFragment` and `RoleNameidsTextFragment` of `user_management`, and `form_number_management.Generate`, looked for their tables in a database with the name `user_management` or `form_number_management`. dxlib has each table in the database of the connection, under one name with the dot in it, such as `` `user_management.role` ``. A service with only these tables got error 1146 (BUG-086). | The three fragments and `Generate` use the tables that dxlib uses. One set of tables is enough. | Services on MariaDB that made a second set of tables, or whose database has the name `form_number_management` or `user_management`: the second set is not read any more. | Before the upgrade, stop the service and move the counters in use: `` RENAME TABLE form_number_management.form_number_counters TO <database>.`form_number_management.form_number_counters` ``. When a table with the new name is there already, look at its rows and take it away first. With an empty table the numbers start again, and a number that was given before is given a second time. After the upgrade, make each view with a fragment in it again, because a view keeps the old names. Then the second set of the `user_management` tables can go. |
@@ -882,7 +883,8 @@ Call `RunSchemaChanges` with only `SchemaMigrationScript`. Then write each chang
 **A program that runs its changes itself** uses `Start`, `Finish` and `Record` of `SchemaMigrations`, and makes sure that
 one of it runs at a time. `RunSchemaChanges` does not go on with a change that such a program started and did not end.
 
-The tests of both modules run on the four engines, each in a throwaway container:
+The tests of both modules, and of the counter of `module/form_number_management`, run on the four engines, each in a
+throwaway container:
 
     tools/test-activity-record.sh -v                  # ENGINES="postgres mariadb" starts only these
 
@@ -1250,7 +1252,8 @@ include the package's `DBStore` tests and a test against the real session store.
 `FuzzReencode` feeds the image checks arbitrary bytes (`go test -fuzz FuzzReencode ./module/user_photo/`).
 
 `tools/test-mariadb.sh` runs the form number counter of `module/form_number_management`, and the fragments and the
-handlers of a user's state of `module/user_management`, against `mariadb:11.4.5`; without `DXLIB_MODULE_TEST_MARIADB`, `go test ./...` skips them.
+handlers of a user's state of `module/user_management`, against `mariadb:11.4.5`; without `DXLIB_MODULE_TEST_MARIADB`, `go test ./...` skips them. `tools/test-activity-record.sh` runs the
+counter on all four engines.
 `tools/test-postgres.sh` also runs the edit tests of `module/webapp` and the announcement picture tests of `module/general`.
 
 ## Mobile devices (`module/device`, v2.2.0)

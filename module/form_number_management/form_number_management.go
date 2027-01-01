@@ -11,6 +11,7 @@ import (
 	"github.com/donnyhardyanto/dxlib/errors"
 	dxlibModule "github.com/donnyhardyanto/dxlib/module"
 	"github.com/donnyhardyanto/dxlib/tables"
+	"github.com/donnyhardyanto/dxlib/utils"
 )
 
 type DxmFormNumberManagement struct {
@@ -54,6 +55,7 @@ func (fnm *DxmFormNumberManagement) Generate(ctx context.Context, nameid string,
 
 	var query string
 	var args []interface{}
+	var r []utils.JSON
 
 	err = fnm.FormNumberCounter.EnsureDatabase()
 	if err != nil {
@@ -66,8 +68,7 @@ func (fnm *DxmFormNumberManagement) Generate(ctx context.Context, nameid string,
 		args = []interface{}{nameid, year, month}
 
 	case base.DXDatabaseTypeOracle:
-		query = fnm.getOracleQuery()
-		args = []interface{}{nameid, year, month} // 3 parameters instead of 6
+		r, err = fnm.nextOracleRow(ctx, nameid, year, month)
 
 	case base.DXDatabaseTypeSQLServer:
 		query = fnm.getSQLServerQuery()
@@ -80,7 +81,9 @@ func (fnm *DxmFormNumberManagement) Generate(ctx context.Context, nameid string,
 		return "", errors.Errorf("unsupported databases type: %s", fnm.FormNumberCounter.Database.DatabaseType)
 	}
 
-	_, r, err := db.RawQueryRows(ctx, fnm.FormNumberCounter.Database.Connection, nil, query, args)
+	if query != "" {
+		_, r, err = db.RawQueryRows(ctx, fnm.FormNumberCounter.Database.Connection, nil, query, args)
+	}
 	if err != nil {
 		return "", errors.Errorf("failed to generate form number: %+v", err)
 	}

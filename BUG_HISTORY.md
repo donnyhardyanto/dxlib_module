@@ -2,6 +2,32 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-089: a run of tools/test-activity-record.sh left the data of its databases on the computer
+
+- **Reported**: 2027-01-01, when the disk of a computer that runs the tests was almost full.
+- **Cause**: the script removed its containers with `podman rm -f`, without `-v`. The images of PostgreSQL and MariaDB keep their data in a
+  volume without a name, and it stayed: 150 to 450 MB for each engine and run.
+- **Fixed**: 2027-01-02. The script removes the containers with `-v`.
+
+## BUG-088: on Oracle form_number_management.Generate gave no number
+
+- **Reported**: 2026-12-31, by a reading of module/form_number_management.
+- **Cause**: the query was a `MERGE` with `RETURNING` and no `INTO`. Oracle gives the values of a changed row only to out binds, so the query
+  has no rows to read, and each call failed with `incorrect array type` from the driver. No test ran on Oracle.
+- **Fixed**: 2027-01-02. On Oracle the counter is changed with `UPDATE`, or with `INSERT` and `UPDATE` when it is new, and read with `SELECT`, in
+  one transaction. The row stays locked until the commit, so two callers never get the same number. Test: `TestEngineFormNumberCounter`, run
+  by `tools/test-activity-record.sh` on Oracle 23.26 (failed before the fix). No test ran on an older release.
+
+## BUG-087: on SQL Server form_number_management.Generate gave no number
+
+- **Reported**: 2026-12-31, by a reading of module/form_number_management.
+- **Cause**: the query had a `MERGE` inside a `WITH` part, which SQL Server does not take, and `?` for its parameters, which the `sqlserver`
+  driver sends as it is. Each call failed with `Incorrect syntax near the keyword 'MERGE'` and `Incorrect syntax near '?'`. No test ran on SQL
+  Server.
+- **Fixed**: 2027-01-02. The query is one `MERGE` that gives the row with `OUTPUT`, with `@p1`, `@p2` and `@p3`. `HOLDLOCK` lets one caller at a
+  time make a new counter. Test: `TestEngineFormNumberCounter`, run by `tools/test-activity-record.sh` on SQL Server 2022 (failed before the
+  fix).
+
 ## BUG-086: on MariaDB two parts of the module named their tables in another way than dxlib
 
 - **Reported**: 2026-12-30, by a reading of the code after BUG-085.
