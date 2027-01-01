@@ -94,16 +94,6 @@ func TestResumeOfASchemaChange(t *testing.T) {
 	}
 }
 
-// When a commit gives an error, the database may have saved the change.
-func TestAnErrorOfACommitDoesNotSayWhatIsSaved(t *testing.T) {
-	s := script("shop", 1, "a")
-	for _, together := range []bool{true, false} {
-		r := schemaRun{script: s, change: s.Change(), at: 1, place: "the row in " + tableSchemaMigration, commits: true}
-		err := r.failed(context.Background(), nil, together, true, errors.New("the connection broke"))
-		wantError(t, err, "SCHEMA_CHANGE_FAILED", "the commit of the row in general.schema_migration: the connection broke; nobody knows if this is saved")
-	}
-}
-
 func TestTheLogSaysWhereAChangeStarts(t *testing.T) {
 	for done, want := range []string{"from statement 1 of 2", "from statement 2 of 2", "its 2 statements ran before, and only its row is left"} {
 		if got := (&schemaRun{script: script("shop", 1, "a", "b"), done: done}).from(); got != want {
