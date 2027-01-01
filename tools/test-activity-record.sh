@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs the tests of the tables of module/audit_log and module/general against real databases: PostgreSQL, MariaDB,
-# SQL Server and Oracle, each in a throwaway container pinned by digest.
+# Runs the tests of the tables of module/audit_log and module/general, and of the counter of module/form_number_management,
+# against real databases: PostgreSQL, MariaDB, SQL Server and Oracle, each in a throwaway container pinned by digest.
 #
 #   tools/test-activity-record.sh [go test flags...]      e.g. tools/test-activity-record.sh -race -v
 #
@@ -102,7 +102,7 @@ if [[ "${START_ONLY:-}" == 1 ]]; then
 fi
 
 status=0
-env "${test_env[@]}" go test -count=1 -p 1 "$@" ./module/audit_log/ ./module/general/ || status=$?
+env "${test_env[@]}" go test -count=1 -p 1 "$@" ./module/audit_log/ ./module/general/ ./module/form_number_management/ || status=$?
 if [[ $status -ne 0 ]]; then
   for e in "${engines[@]}"; do
     echo "== last lines of the log of ${e}" >&2
