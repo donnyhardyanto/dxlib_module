@@ -6,7 +6,7 @@ require (
 	firebase.google.com/go/v4 v4.23.0
 	github.com/HugoSmits86/nativewebp v1.3.0
 	github.com/coreos/go-oidc/v3 v3.22.0
-	github.com/donnyhardyanto/dxlib v1.141.0
+	github.com/donnyhardyanto/dxlib v1.142.0
 	github.com/fxamacker/cbor/v2 v2.10.0
 	github.com/go-redis/redis/v8 v8.11.5
 	github.com/go-webauthn/webauthn v0.18.2

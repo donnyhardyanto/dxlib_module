@@ -12,6 +12,7 @@ import (
 
 	"github.com/donnyhardyanto/dxlib/api"
 	"github.com/donnyhardyanto/dxlib/databases"
+	"github.com/donnyhardyanto/dxlib/tables"
 	"github.com/donnyhardyanto/dxlib/utils"
 )
 
@@ -190,6 +191,73 @@ func TestPostgresRoleAfterEdit(t *testing.T) {
 			}
 			s.want("blue", `SELECT color FROM role_side WHERE role_id = 2`)
 		})
+	}
+}
+
+// An edit that the database refuses gets the same answer with the callback as without it, and the callback does not run.
+// The rules are the service's own, which the check of the unique keys does not know.
+func TestPostgresRoleAfterEditRefusedByDatabase(t *testing.T) {
+	s := roleCallbackStore(t)
+	s.exec(`UPDATE user_management.role SET description = 'Taken' WHERE id = 1`)
+	s.exec(`CREATE UNIQUE INDEX role_description_key ON user_management.role (description) WHERE description = 'Taken'`)
+	s.exec(`ALTER TABLE user_management.role ADD CONSTRAINT role_description_check CHECK (description <> 'Refused')`)
+	clerkUid := s.text(`SELECT uid FROM user_management.role WHERE id = 2`)
+	before := s.roles()
+	for name, edit := range map[string]struct {
+		handler func(*api.DXAPIEndPointRequest) error
+		params  map[string]any
+	}{
+		"RoleEdit":      {s.um.RoleEdit, map[string]any{"id": int64(2)}},
+		"RoleEditByUid": {s.um.RoleEditByUid, map[string]any{"uid": clerkUid}},
+	} {
+		for description, want := range map[string]struct {
+			status int
+			reason string
+		}{
+			"Taken":   {http.StatusConflict, tables.InsertRefusedReasonDuplicateKey},
+			"Refused": {http.StatusUnprocessableEntity, tables.InsertRefusedReasonConstraintViolation},
+		} {
+			for _, withCallback := range []bool{true, false} {
+				var saved utils.JSON
+				s.um.OnRoleAfterEdit = nil
+				if withCallback {
+					s.um.OnRoleAfterEdit = saveColor(&saved, nil)
+				}
+				edit.params["new"], edit.params["color"] = utils.JSON{"description": description}, "red"
+				aepr, rec := organizationRequest(rootOrganizationId, edit.params)
+				err := edit.handler(aepr)
+				var got *tables.ErrInsertRefused
+				if !errors.As(err, &got) {
+					t.Errorf("%s, %s, callback %v: error %v, want a refused write", name, description, withCallback, err)
+				} else if got.StatusCode != want.status || got.Reason != want.reason || got.Table != s.um.Role.GetFullTableName() {
+					t.Errorf("%s, %s, callback %v: %d %s of %s, want %d %s", name, description, withCallback, got.StatusCode, got.Reason, got.Table, want.status, want.reason)
+				}
+				if rec.Body.Len() != 0 {
+					t.Errorf("%s, %s, callback %v: answer %s, want none from the handler", name, description, withCallback, rec.Body)
+				}
+				if saved != nil {
+					t.Errorf("%s, %s: the callback ran", name, description)
+				}
+				if after := s.roles(); after != before {
+					t.Errorf("%s, %s, callback %v changed the roles:\nbefore %s\nafter  %s", name, description, withCallback, before, after)
+				}
+			}
+		}
+	}
+
+	// A row of the service's own table that the database refuses is the service's to answer
+	s.um.OnRoleAfterEdit = func(aepr *api.DXAPIEndPointRequest, dtx *databases.DXDatabaseTx, role utils.JSON) error {
+		_, err := dtx.Exec(`INSERT INTO role_side (role_id, color) VALUES ($1, 'red'), ($1, 'blue')`, role["id"])
+		return err
+	}
+	aepr, _ := organizationRequest(rootOrganizationId, map[string]any{"id": int64(2), "new": utils.JSON{"description": "Leads"}})
+	err := s.um.RoleEdit(aepr)
+	var refused *tables.ErrInsertRefused
+	if !databases.IsDuplicateKeyError(err) || errors.As(err, &refused) {
+		t.Errorf("a duplicate key in the callback: error %v, want it as it is", err)
+	}
+	if after := s.roles(); after != before {
+		t.Errorf("a refused callback changed the roles:\nbefore %s\nafter  %s", before, after)
 	}
 }
 
