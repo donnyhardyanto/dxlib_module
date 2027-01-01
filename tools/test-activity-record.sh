@@ -40,7 +40,7 @@ name="dxlib-module-activity-$$"
 
 cleanup() {
   for e in "${engines[@]}"; do
-    pm rm -f "${name}-${e}" >/dev/null 2>&1 || true
+    pm rm -f -v "${name}-${e}" >/dev/null 2>&1 || true # -v: the data of the database is a volume without a name
   done
 }
 trap cleanup EXIT
