@@ -82,12 +82,32 @@ func TestResumeOfASchemaChange(t *testing.T) {
 		{SchemaMigrationFailed, script("shop", 1, "a", "b", "c", "d").progress(4), 0, "SCHEMA_CHANGE_EDITED"},
 		{SchemaMigrationSucceeded, script("shop", 1, "a").Change().FileHash, 0, "SCHEMA_CHANGE_EDITED"},
 		{SchemaMigrationFailed, s.Change().FileHash, 0, "SCHEMA_MIGRATION_UNFINISHED"}, // written with Start and Finish
+		{SchemaMigrationSucceeded, s.progress(2), 0, "SCHEMA_MIGRATION_UNFINISHED"},    // changed by hand
+		{SchemaMigrationSucceeded, s.progress(3), 0, "SCHEMA_MIGRATION_UNFINISHED"},
 	} {
 		done, err := resume(s, s.Change(), SchemaMigration{SchemaChange: SchemaChange{FileHash: c.hash}, Status: c.status})
 		if c.err != "" {
 			wantError(t, err, c.err, `part "shop" version 1`)
 		} else if err != nil || done != c.done {
 			t.Errorf("%s %s: got %d, %v, want %d", c.status, c.hash, done, err, c.done)
+		}
+	}
+}
+
+// When a commit gives an error, the database may have saved the change.
+func TestAnErrorOfACommitDoesNotSayWhatIsSaved(t *testing.T) {
+	s := script("shop", 1, "a")
+	for _, together := range []bool{true, false} {
+		r := schemaRun{script: s, change: s.Change(), at: 1, place: "the row in " + tableSchemaMigration, commits: true}
+		err := r.failed(context.Background(), nil, together, true, errors.New("the connection broke"))
+		wantError(t, err, "SCHEMA_CHANGE_FAILED", "the commit of the row in general.schema_migration: the connection broke; nobody knows if this is saved")
+	}
+}
+
+func TestTheLogSaysWhereAChangeStarts(t *testing.T) {
+	for done, want := range []string{"from statement 1 of 2", "from statement 2 of 2", "its 2 statements ran before, and only its row is left"} {
+		if got := (&schemaRun{script: script("shop", 1, "a", "b"), done: done}).from(); got != want {
+			t.Errorf("got %q, want %q", got, want)
 		}
 	}
 }
@@ -236,6 +256,12 @@ func TestEngineRunSchemaChanges(t *testing.T) {
 		}
 		_, err = r.run(shop1, script("invoice", 1, "DROP TABLE "+visit), script("invoice", 2, "DROP TABLE "+item))
 		wantError(t, err, "SCHEMA_CHANGE_OUT_OF_ORDER", `part "invoice" version 1`, "version 2 ran already")
+		// Also when the list does not have the higher version, such as the list of an older app.
+		ran, err = r.run(shop1, script("invoice", 1, "DROP TABLE "+visit))
+		wantError(t, err, "SCHEMA_CHANGE_OUT_OF_ORDER", `part "invoice" version 1`, "version 2 ran already")
+		if ran != "" {
+			t.Errorf("ran %q", ran)
+		}
 		r.wantTable("visit", true)
 
 		if r.together { // one text can have many statements
@@ -305,16 +331,45 @@ func TestEngineTwoRunnersAtOnce(t *testing.T) {
 		}
 		session.Close()
 		got := []result{<-results, <-results}
-		slices.SortFunc(got, func(a, b result) int { return strings.Compare(a.ran, b.ran) })
-		all := "schema_migration, shop 1, shop 2, shop 3, shop 4, shop 5, shop 6"
-		if got[0] != (result{}) || got[1] != (result{ran: all}) {
-			t.Errorf("the runners gave %+v, want nothing for one and all changes for the other", got)
+		var all []string // the runners can share the changes
+		for _, g := range got {
+			if g.err != nil {
+				t.Error(g.err)
+			}
+			if g.ran != "" {
+				all = append(all, strings.Split(g.ran, ", ")...)
+			}
+		}
+		slices.Sort(all)
+		if want := "schema_migration, shop 1, shop 2, shop 3, shop 4, shop 5, shop 6"; strings.Join(all, ", ") != want {
+			t.Errorf("the runners ran %+v, want each of %s one time", got, want)
 		}
 		r.wantCount("item", 6)
 	})
 }
 
 const schemaTestPause = 250 * time.Millisecond
+
+// A setting that a change leaves in its session does not reach the next change.
+func TestEngineASettingEndsWithItsChange(t *testing.T) {
+	type setting struct{ set, isSet string }
+	settings := map[base.DXDatabaseType]setting{
+		base.DXDatabaseTypePostgreSQL: {"SET search_path TO general", "current_schema() = 'general'"},
+		base.DXDatabaseTypeMariaDB:    {"SET SESSION sql_mode = 'ANSI_QUOTES'", "@@SESSION.sql_mode = 'ANSI_QUOTES'"},
+		base.DXDatabaseTypeSQLServer:  {"SET DATEFIRST 3", "@@DATEFIRST = 3"},
+		base.DXDatabaseTypeOracle:     {"ALTER SESSION SET CURRENT_SCHEMA = GENERAL", "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') = 'GENERAL'"},
+	}
+	eachRunner(t, func(t *testing.T, r runner) {
+		item, visit, s := r.table("item"), r.table("visit"), settings[r.d.DatabaseType]
+		addWhenSet := "INSERT INTO " + visit + " SELECT n FROM " + item + " WHERE " + s.isSet
+		r.d.Connection.SetMaxOpenConns(1)
+		r.mustRun("schema_migration, shop 1, shop 2",
+			script("shop", 1, "CREATE TABLE "+item+" (n INTEGER)", "INSERT INTO "+item+" VALUES (1)", "CREATE TABLE "+visit+" (n INTEGER)", s.set, addWhenSet),
+			script("shop", 2, addWhenSet))
+		r.d.Connection.SetMaxOpenConns(0)
+		r.wantCount("visit", 1) // from the change that made the setting
+	})
+}
 
 func TestEngineRunnerWaitsUntilItsContextEnds(t *testing.T) {
 	eachRunner(t, func(t *testing.T, r runner) {
@@ -375,6 +430,59 @@ func TestEngineAFailedChangeGoesOn(t *testing.T) {
 		r.wantCount("item", 3)
 		r.wantCount("visit", 1)
 		r.wantRows("schema_migration SUCCEEDED, shop 1 SUCCEEDED, shop 2 SUCCEEDED, shop 3 SUCCEEDED")
+	})
+}
+
+// The last statement ran, and the program stopped before the row said so. A person looked, and ends the change.
+func TestEngineAPersonEndsAChange(t *testing.T) {
+	eachRunner(t, func(t *testing.T, r runner) {
+		ctx, m := context.Background(), r.migrations()
+		r.mustRun("schema_migration")
+		create, insert := "CREATE TABLE "+r.table("item")+" (n INTEGER)", "INSERT INTO "+r.table("item")+" VALUES (1)"
+		shop1 := script("shop", 1, create, insert)
+		enginetest.Run(t, r.d, create, insert)
+		begun := shop1.Change()
+		begun.FileHash = shop1.progress(1)
+		if err := m.Start(ctx, begun, "1.0"); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := r.run(shop1)
+		wantError(t, err, "SCHEMA_MIGRATION_UNFINISHED", "statement 2 of 2", "SchemaMigrations.Record")
+		wantError(t, m.Finish(ctx, "shop", 1, true), "SCHEMA_MIGRATION_UNFINISHED", `part "shop" version 1`, "first 1 statements ran", "succeeded = false", "Record")
+		r.wantRows("schema_migration SUCCEEDED, shop 1 STARTED")
+
+		if err = m.Finish(ctx, "shop", 1, false); err != nil {
+			t.Fatal(err)
+		}
+		if err = m.Record(ctx, shop1.Change(), "1.0"); err != nil {
+			t.Fatal(err)
+		}
+		r.mustRun("", shop1)
+		r.wantCount("item", 1)
+		if d := CompareSchema([]SchemaChange{r.list.Change(), shop1.Change()}, r.wantRows("schema_migration SUCCEEDED, shop 1 SUCCEEDED")); !d.None() {
+			t.Errorf("the difference is %+v", d)
+		}
+	})
+}
+
+// A check that waits for the commit makes the commit fail.
+func TestEngineTheCommitFails(t *testing.T) {
+	eachRunner(t, func(t *testing.T, r runner) {
+		if r.d.DatabaseType != base.DXDatabaseTypePostgreSQL && r.d.DatabaseType != base.DXDatabaseTypeOracle {
+			t.Skip("only PostgreSQL and Oracle have a check that waits for the commit")
+		}
+		r.mustRun("schema_migration")
+		insert := "INSERT INTO " + r.table("item") + " VALUES (1)"
+		_, err := r.run(script("shop", 1, "CREATE TABLE "+r.table("item")+" (n INTEGER UNIQUE DEFERRABLE INITIALLY DEFERRED)", insert, insert))
+		if r.together {
+			wantError(t, err, "SCHEMA_CHANGE_FAILED", "the commit of the change: ", "nobody knows if this is saved")
+			r.wantRows("schema_migration SUCCEEDED")
+			return
+		}
+		wantError(t, err, "SCHEMA_CHANGE_FAILED", "the commit of the row in general.schema_migration after statement 3 of 3 (INSERT INTO", "nobody knows if this is saved")
+		r.wantRows("schema_migration SUCCEEDED, shop 1 STARTED")
+		r.wantCount("item", 1)
 	})
 }
 
@@ -505,6 +613,11 @@ func TestEngineOracleTextWithErrors(t *testing.T) {
 		trigger := func(column string) string {
 			return "CREATE OR REPLACE TRIGGER " + r.table("item_m") + " BEFORE INSERT ON " + r.table("item") + " FOR EACH ROW\nBEGIN\n  :NEW." + column + " := 5;\nEND;"
 		}
+		// Only the object of the statement counts, not one that somebody else made.
+		broken := func(name, text string) string {
+			return "CREATE OR REPLACE PROCEDURE " + name + " IS\nBEGIN\n  " + text + ";\nEND;"
+		}
+		enginetest.Run(t, r.d, broken(r.table("broken"), "nowhere"))
 		_, err := r.run(script("shop", 1, create, trigger("nowhere")))
 		wantError(t, err, "SCHEMA_CHANGE_FAILED", "statement 2 of 2 (CREATE OR REPLACE TRIGGER", "its text has errors", "NOWHERE")
 		r.wantRows("schema_migration SUCCEEDED, shop 1 FAILED")
@@ -513,5 +626,11 @@ func TestEngineOracleTextWithErrors(t *testing.T) {
 		if m, _, err := enginesql.OnDatabase(r.d).Integer(context.Background(), "SELECT m AS n FROM "+r.table("item"), nil); err != nil || m != 5 {
 			t.Errorf("the trigger wrote %d, %v", m, err)
 		}
+
+		// Without a schema in its name, the object is in the schema of the session.
+		t.Cleanup(func() { enginetest.Run(t, r.d, "DROP PROCEDURE IF EXISTS schema_run_test") })
+		_, err = r.run(script("shop", 2, broken("schema_run_test", "nowhere")))
+		wantError(t, err, "SCHEMA_CHANGE_FAILED", "SCHEMA_RUN_TEST", "NOWHERE")
+		r.mustRun("shop 2", script("shop", 2, broken("schema_run_test", "NULL")))
 	})
 }

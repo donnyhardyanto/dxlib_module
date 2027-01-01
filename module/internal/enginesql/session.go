@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -36,10 +37,13 @@ var (
 	}
 )
 
+// schemaLockPause is the longest time between two tries to take the lock. The first pauses are shorter, because the
+// database can need a moment to release the lock of a connection that just ended.
 const schemaLockPause = 200 * time.Millisecond
 
 // Session is one connection that has the lock for schema changes. The work goes through the same connection, so when the
-// connection breaks, the lock and the work end together.
+// connection breaks, the lock and the work end together. Use one Session for one change: Close ends the settings that
+// the change left in it.
 type Session struct {
 	Type     base.DXDatabaseType
 	database *databases.DXDatabase
@@ -59,7 +63,7 @@ func LockSchema(ctx context.Context, d *databases.DXDatabase) (*Session, error) 
 	}
 	s := &Session{Type: t, database: d, conn: conn}
 	start, waits := time.Now(), false
-	for {
+	for pause := schemaLockPause / 32; ; pause = min(2*pause, schemaLockPause) {
 		var n sql.NullInt64
 		if err = conn.QueryRowxContext(ctx, lock.try).Scan(&n); err != nil {
 			break
@@ -71,13 +75,13 @@ func LockSchema(ctx context.Context, d *databases.DXDatabase) (*Session, error) 
 			err = fmt.Errorf("the database answered %+v to %s", n, lock.try)
 			break
 		}
-		if !waits {
-			log.Log.Infof("Schema changes of database %q: another runner has the lock, waiting until it ends", d.NameId)
-			waits = true
+		waits = true
+		if 2*pause == schemaLockPause { // once, after the first pauses
+			log.Log.Infof("Schema changes of database %q: another runner has the lock, waiting until it is free", d.NameId)
 		}
 		select {
 		case <-ctx.Done():
-		case <-time.After(schemaLockPause):
+		case <-time.After(pause):
 			continue
 		}
 		err = ctx.Err()
@@ -147,28 +151,27 @@ func (q Queries) TableExists(ctx context.Context, name string) (bool, error) {
 // It may also have run when the connection broke. Then nothing more can be written through the connection.
 //
 // Oracle makes a procedure, a function, a package, a type or a trigger also when its text is wrong, and its driver does
-// not say so. RunText reads the faults and gives them as an error with refused. The object is there, and does not work.
+// not say so. After a statement that makes or compiles one, RunText reads the faults of that object and gives them as an
+// error with refused. The object is there, and does not work.
 func RunText(ctx context.Context, dtx *databases.DXDatabaseTx, statement string) (refused bool, err error) {
+	if _, err = dtx.ExecContext(ctx, statement); err != nil {
+		return ctx.Err() == nil, err // when ctx ends, the database may still go on with the statement
+	}
 	q := InTransaction(dtx)
-	run := func() (bool, error) {
-		_, err := dtx.ExecContext(ctx, statement)
-		return err != nil && ctx.Err() == nil, err // when ctx ends, the database may still go on with the statement
-	}
 	if q.Type != base.DXDatabaseTypeOracle {
-		return run()
+		return false, nil
 	}
-	const second = "'YYYYMMDDHH24MISS'"
-	clock, err := q.Rows(ctx, "SELECT TO_CHAR(SYSDATE, "+second+") AS clock FROM dual", utils.JSON{})
-	if err != nil {
-		return true, err
+	o, ok := oracleObjectOf(statement)
+	if !ok {
+		return false, nil
 	}
-	if refused, err = run(); err != nil {
-		return refused, err
+	args := utils.JSON{"object_name": o.name, "object_type": o.types[0], "other_type": o.types[len(o.types)-1]}
+	owner := "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')"
+	if o.owner != "" {
+		owner, args["object_owner"] = ":object_owner", o.owner
 	}
-	faults, err := q.Rows(ctx, "SELECT e.owner, e.name, e.type, e.line, e.text FROM all_errors e JOIN all_objects o"+
-		" ON o.owner = e.owner AND o.object_name = e.name AND o.object_type = e.type"+
-		" WHERE e.attribute = 'ERROR' AND o.last_ddl_time >= TO_DATE(:since_time, "+second+") ORDER BY e.owner, e.name, e.type, e.sequence",
-		utils.JSON{"since_time": clock[0]["clock"]})
+	faults, err := q.Rows(ctx, "SELECT owner, name, type, line, text FROM all_errors WHERE attribute = 'ERROR' AND owner = "+owner+
+		" AND name = :object_name AND type IN (:object_type, :other_type) ORDER BY type, sequence", args)
 	if err != nil || len(faults) == 0 {
 		return false, err
 	}
@@ -177,4 +180,44 @@ func RunText(ctx context.Context, dtx *databases.DXDatabaseTx, statement string)
 		texts = append(texts, fmt.Sprintf("%v %v.%v line %v: %v", f["type"], f["owner"], f["name"], f["line"], f["text"]))
 	}
 	return true, fmt.Errorf("the object is made, but its text has errors: %s", strings.Join(texts, "; "))
+}
+
+// oracleObject is an object whose text Oracle compiles, as all_errors names it.
+type oracleObject struct {
+	owner string // empty for the schema of the session
+	name  string
+	types []string
+}
+
+// oracleObjectText finds the object in a statement. In the pattern, ~ is a space or a comment, and @ is a name.
+var oracleObjectText = regexp.MustCompile(strings.NewReplacer(
+	"~", `(?:\s|--[^\n]*\n|/\*(?s:.*?)\*/)`,
+	"@", `("[^"]+"|[^\s".(;/-]+)`,
+).Replace(`(?i)^~*(CREATE|ALTER)~+(?:OR~+REPLACE~+)?(?:(?:NON)?EDITIONABLE~+)?(PROCEDURE|FUNCTION|TRIGGER|PACKAGE|TYPE)(~+BODY)?~+(?:IF~+(?:NOT~+)?EXISTS~+)?(?:@~*\.~*)?@`))
+
+// oracleObjectOf gives the object that a statement makes, or compiles with ALTER ... COMPILE.
+func oracleObjectOf(statement string) (o oracleObject, ok bool) {
+	m := oracleObjectText.FindStringSubmatch(statement)
+	if m == nil {
+		return o, false
+	}
+	name := func(s string) string {
+		if strings.HasPrefix(s, `"`) {
+			return strings.Trim(s, `"`)
+		}
+		return strings.ToUpper(s)
+	}
+	o.owner, o.name = name(m[4]), name(m[5])
+	kind := strings.ToUpper(m[2])
+	body := kind + " BODY"
+	switch {
+	case strings.EqualFold(m[1], "ALTER"):
+		o.types = []string{kind, body}
+		return o, strings.Contains(strings.ToUpper(statement), "COMPILE")
+	case m[3] != "":
+		o.types = []string{body}
+	default:
+		o.types = []string{kind}
+	}
+	return o, true
 }

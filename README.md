@@ -82,7 +82,7 @@ Every change a consumer can notice, newest version first. A change on `main` tha
 | Unreleased | A role that was marked as deleted still gave its privileges at sign-in and at the reload of a session, because its memberships and its `role_privilege` rows stay (BUG-047). | `RegenerateSessionObject` skips a role that is deleted or has no row. It gives no privilege and is not in `user_role_memberships`. `permission_table.ReadGrants` leaves out a deleted role too. The links stay, so a role that is restored gives its privileges again. | Every service that deletes roles; users who hold a role that is deleted already lose its privileges at their next sign-in or reload. | A live session keeps the right until it is reloaded. `RoleDelete` ends that. Around `Role.RequestSoftDelete`, call `RaisePrivilegeVersionForRole` before it and refuse the request on an error, then call it again after it. In a transaction of your own, call it as the last step before the commit, roll back on an error, and call it again after the commit. Call it also after you restore a role. |
 | Unreleased | `OrganizationIdsFragment`, `RoleNamesTextFragment` and `RoleNameidsTextFragment` of `user_management` also listed an organization or a role that was taken away from the user (BUG-046). | They skip a membership that is marked as deleted, and an organization or a role that is itself marked as deleted. | Services that put these fragments in a view or a query of their own. | Make the view again with the new text: a view that exists keeps the old one. The organization fragment now reads `user_management.organization` too, so the owner of the view needs the right to read it. |
 | Unreleased | `user_management` had no callback for a role. A service with data of its own beside a role copied `RoleCreate` and the edit handlers to save both together. | `OnRoleAfterCreate` runs in `RoleCreate`, and `OnRoleAfterEdit` in `RoleEdit` and `RoleEditByUid`. Each gets the request, the open transaction and the saved role as `v_role` gives it. An error from it leaves no new role and no change, and goes to the caller. An edit that names no column of the role still sets its `last_modified_at` and user, and runs `OnRoleAfterEdit`. | Nobody, until a service sets one of them. | Set them before the service answers requests. Write your own table with the transaction you get. To refuse with a status of your own, return the error of `aepr.WriteResponseAndNewErrorf`. Never write a success answer: the handler does that after the commit. |
-| Unreleased | Each service wrote the tables of `user_management` by itself. | `DxmUserManagement.PostgreSQLSchema()` gives the SQL that makes them on PostgreSQL. The module does not run it. | A new service; an existing one sees no change. | See "Tables of user management". Do not run it on a database whose `user_management` tables have another origin: it leaves those tables as they are. |
+| Unreleased | Each service wrote the tables of `user_management` by itself. | `DxmUserManagement.PostgreSQLSchema()` gives the SQL that makes them on PostgreSQL. `Init` does not run it. | A new service; an existing one sees no change. | See "Tables of user management". Do not run it on a database whose `user_management` tables have another origin: it leaves those tables as they are. |
 | Unreleased | `user_management` `Init` gave `UserOrganizationMembership` and `UserRoleMembership` the unique keys of one organization for each user (`user_id`; `user_id, role_id`), whatever `UserOrganizationMembershipType` said. | The keys follow the type that is set when `Init` runs. With `MULTIPLE_ORGANIZATION_PER_USER`, the default, both have `organization_id` too. `SetUserOrganizationMembershipType` is new and changes the type and the keys after `Init`. | Only services that call dxlib's `...WithValidation` functions on these two tables; the handlers of this module do not. | In a service with one organization for each user, set the type before `Init` or call `SetUserOrganizationMembershipType`. A type that is set in the field after `Init` does not change the keys. A create `...WithValidation` on these two tables now needs `organization_id` in its data unless the type is `SINGLE_ORGANIZATION_PER_USER`. |
 | Unreleased | When the session store did not answer, `user_management` `UserSuspend`, `UserDelete`, `UserEdit`, `UserRoleMembershipSoftDelete`, `UserRoleMembershipHardDelete`, `OrganizationEdit` and `OrganizationDelete` saved the change and logged a warning, and a live session kept the access that was taken away (BUG-041). | Nothing is saved and the answer is 503 `ACCESS_CHANGE_NOT_SAVED`, also when `SessionRedis` is set but not connected. When the store stops answering just after the change is saved, the answer is 503 `ACCESS_CHANGE_SAVED_SESSIONS_NOT_ENDED`; for the two organization handlers, whose answer is written by then, it is an error in the log. `RaiseUserPrivilegeVersion`, `RaisePrivilegeVersionForRole` and `RaisePrivilegeVersionForOrganization` are new and return the error. The `Increment...` functions still only log it. | Every service that uses these handlers, or that takes access away itself and calls an `Increment...` function; clients of the handlers. | Where your code takes access away, call the `Raise...` function as the last step of the transaction and roll back on an error, then call it again after the commit. In a client, send the request again after 503 `ACCESS_CHANGE_NOT_SAVED`, and show the `next` text of the other one. |
 | Unreleased | When the service's `OnCreateSessionObject` returned no session and no error, the six sign-in handlers answered 200 with a session key that did not work, and `SelfLoginToken` signed the user out (BUG-042). | `RegenerateSessionObject` returns an error. The answer is 503 `SESSION_CREATE_FAILED`, and 503 `SESSION_REFRESH_FAILED` from `SelfLoginToken`, whose user keeps the session. | Services whose `OnCreateSessionObject` can return no session and no error; code that calls `RegenerateSessionObject`. | Return the session object or an error from `OnCreateSessionObject`, never neither. |
@@ -156,7 +156,7 @@ details.
 The database schema `user_management` has the same tables, names and columns in every service. A service never adds,
 renames or removes a table or a column there; it makes its own tables in a schema of its own.
 `DxmUserManagement.PostgreSQLSchema()` gives the SQL text that makes the schema on PostgreSQL 13 or later: 18 tables
-and 11 views. The module does not run it. The service does, in one transaction:
+and 11 views. `Init` does not run it. The service does, in one transaction:
 
     um := &user_management.ModuleUserManagement
     um.UserOrganizationMembershipType = user_management.UserOrganizationMembershipTypeSingleOrganizationPerUser // default: MULTIPLE
@@ -798,7 +798,8 @@ The app gives one list with all its changes, also those that ran before:
 
 - The changes run in the order of the list. The versions of a part go up. A part can come after the part that it needs.
 - A change that ran is never edited: `SCHEMA_CHANGE_EDITED`, and nothing runs. A correction is a new change with the next
-  version. A new change with a version under one that ran is refused too: `SCHEMA_CHANGE_OUT_OF_ORDER`.
+  version. A new change is refused too when its part has a row with a higher version, also when the list does not have that
+  version: `SCHEMA_CHANGE_OUT_OF_ORDER`.
 - The project gives the versions of the sets of `audit_log` and of `SchemaSetProperty` (part `general`, from 2), in the
   order in which it takes them. The text of a set never changes.
 - `DxmUserManagement.PostgreSQLSchema()` can give another text after an upgrade of this module or with another setting.
@@ -807,12 +808,18 @@ The app gives one list with all its changes, also those that ran before:
   the body of a function, put it in `Statements` yourself. On PostgreSQL the whole text can be one statement.
 - A change has no statement that ends a transaction, such as `COMMIT`. On PostgreSQL and SQL Server it also has none that
   cannot run in a transaction, such as `CREATE INDEX CONCURRENTLY`.
-- Rows that the list does not have stay as they are, because another app may have written them.
+- Each change runs in a session of its own, so a setting that it makes, such as `SET search_path`, ends with it. On MariaDB
+  and Oracle no statement may need something that an earlier statement of the change left in the session: a setting (`SET`,
+  `ALTER SESSION`), a variable or a temporary table. After a failure the next call goes on with the statement that failed, in
+  a new session. So write the schema in each name.
+- Rows that the list does not have stay as they are, because another app may have written them. Two apps that share a
+  database do not share a part, other than version 1 of `general`.
 
 **After a failure**
 
 The runner stops at the first change that fails, with `SCHEMA_CHANGE_FAILED`, the statement and the error of the database.
-Correct the cause or the text, and call it again.
+Correct the cause or the text, and call it again. When the commit gave the error, nobody knows if the change is saved. The
+next call reads that in the database.
 
 | Engine | What stays | The next call |
 | --- | --- | --- |
@@ -824,16 +831,22 @@ For the last case, look in the database. When the statement ran, take it back by
 again. Then call this, and start again; the runner goes on with that statement:
 
     m, err := general.SchemaMigrationsOf(databaseNameId)
-    err = m.Finish(ctx, "shop", 3, false)
+    err = m.Finish(ctx, "shop", 3, false) // false: with true, Finish refuses a change that the runner did not end
+
+When it was the last statement of the change and it ran, you can write that the change succeeded. Call this after `Finish`:
+
+    err = m.Record(ctx, script.Change(), appVersion)
 
 On MariaDB and Oracle, put one change of a table in one statement. Oracle makes a trigger or a procedure also when its text
-is wrong. The runner takes that as a failure, so write `CREATE OR REPLACE` there.
+is wrong. The runner takes that as a failure of the statement, so write `CREATE OR REPLACE` there. It does not see this for an
+object that a PL/SQL block makes.
 
 **One runner at a time**
 
-The runner has a lock of the database on one connection, and does all its work on that connection. A second runner waits
-until its `ctx` ends (`SCHEMA_LOCK_NOT_FREE`); give a `ctx` with a time limit. When the first one ends, the second one finds
-nothing to do.
+The runner has a lock of the database on the connection that does the work. A second runner waits until its `ctx` ends
+(`SCHEMA_LOCK_NOT_FREE`); give a `ctx` with a time limit. Each change has a connection of its own, so the lock is free for a
+moment between two changes, and the two runners can share the changes. Each runner reads the list again when it has the lock,
+so each change still runs once.
 
 - **PostgreSQL**: connect to the server itself, not through a pooler that gives each transaction another connection.
 - **Oracle**: the account needs `EXECUTE` on `DBMS_LOCK` and the rights to make tables in the other schemas.
@@ -841,7 +854,7 @@ nothing to do.
 
 **At the start of the app**
 
-The app compares its list with the database, and does not start when they differ:
+The app compares its list with the database, and does not start when a change is missing, edited or not finished:
 
     m, err := general.SchemaMigrationsOf(databaseNameId)
     have, err := m.List(ctx)
@@ -849,7 +862,14 @@ The app compares its list with the database, and does not start when they differ
     for _, s := range changes {
         wanted = append(wanted, s.Change())
     }
-    difference := general.CompareSchema(wanted, have) // missing, edited, not finished, unknown; None() when there is none
+    difference := general.CompareSchema(wanted, have)
+    if len(difference.Missing)+len(difference.Edited)+len(difference.Unfinished) > 0 {
+        return fmt.Errorf("the database does not have the tables of this app: %+v", difference)
+    }
+
+`None()` also counts `Unknown`, the rows that the list does not have. Use it only when no other app shares the database.
+Otherwise neither app would start. `Unfinished` has the rows of all apps: while a change of the other app is not finished, this
+app does not start either. To prevent that, leave out the rows of `have` whose part is not one of this app.
 
 `SchemaVersions(have)` gives the version of each part.
 

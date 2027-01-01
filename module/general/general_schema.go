@@ -178,12 +178,28 @@ func failed(c SchemaChange, step string, err error) error {
 }
 
 // Finish writes the result of a change that Start began.
+//
+// For a change that RunSchemaChanges did not end, give succeeded = false. The next RunSchemaChanges then goes on with the
+// statement after those that ran. When all statements of the change ran, call Record after Finish instead. Finish refuses
+// succeeded = true for such a change (SCHEMA_MIGRATION_UNFINISHED), because its row does not have the checksum of the
+// whole change yet.
 func (m SchemaMigrations) Finish(ctx context.Context, partNameId string, version int64, succeeded bool) error {
+	c := SchemaChange{PartNameId: partNameId, Version: version}
 	status := SchemaMigrationFailed
 	if succeeded {
 		status = SchemaMigrationSucceeded
+		have, err := m.one(ctx, partNameId, version)
+		if err != nil {
+			return failed(c, "read", err)
+		}
+		if have != nil && have.Status == SchemaMigrationStarted {
+			if n, ok := progressOf(have.FileHash); ok {
+				return fmt.Errorf("SCHEMA_MIGRATION_UNFINISHED: part %q version %d (%s): RunSchemaChanges began this change, and its row says that the first %d statements ran. "+
+					"Call Finish with succeeded = false. Then start RunSchemaChanges again, and it goes on with the next statement; or, when all statements of the change ran, call Record for it", partNameId, version, have.Name, n)
+			}
+		}
 	}
-	return m.updateStarted(ctx, SchemaChange{PartNameId: partNameId, Version: version}, m.q.Column("status")+" = :new_status, "+m.q.Column("end_time")+" = :end_time",
+	return m.updateStarted(ctx, c, m.q.Column("status")+" = :new_status, "+m.q.Column("end_time")+" = :end_time",
 		utils.JSON{"new_status": string(status), "end_time": m.q.Time(time.Now())})
 }
 

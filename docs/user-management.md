@@ -230,7 +230,7 @@ Code: `module/self/self.go`, `module/account_lockout`, and in `module/user_manag
 - It has no app, department, area or level, and it checks no place (part 1).
 - It gives no menu and no privilege check to a sign-in with a passkey, Google or Microsoft 365 (part 2).
 - It does not stop a service that has an endpoint without a privilege (part 3).
-- It does not run the SQL text, and it does not change the tables of an older service.
+- `Init` does not run the SQL text (part 5, step 3), and the module does not change the tables of an older service.
 - `module/self` locks no account after wrong passwords. `module/account_lockout` can; the service calls it.
 - The sessions of `module/self` have no last moment: each request starts the lifetime again.
 - `module/self` does not know which password an `OnAuthenticateUser` of the service checked, so a sign-in at the same time
