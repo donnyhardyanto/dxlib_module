@@ -2,7 +2,9 @@ package general
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -376,7 +378,57 @@ func TestEngineAFailedChangeGoesOn(t *testing.T) {
 	})
 }
 
+// The caller ends the call while a statement runs.
 func TestEngineAStopInTheMiddleOfAStatement(t *testing.T) {
+	stopInTheMiddle(t, func(t *testing.T, r runner, scripts []SchemaScript) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, err := RunSchemaChanges(ctx, r.d.NameId, "1.0", scripts)
+		return err
+	})
+}
+
+// The database ends the connection of the runner while a statement runs, and the context goes on.
+func TestEngineTheConnectionBreaksInAStatement(t *testing.T) {
+	type session struct{ find, end string }
+	sessions := map[base.DXDatabaseType]session{
+		base.DXDatabaseTypePostgreSQL: {"SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND query = 'SELECT pg_sleep(6)'", "SELECT pg_terminate_backend(%s)"},
+		base.DXDatabaseTypeMariaDB:    {"SELECT id FROM information_schema.processlist WHERE info = 'DO SLEEP(6)'", "KILL %s"},
+		base.DXDatabaseTypeSQLServer:  {"SELECT session_id FROM sys.dm_exec_requests WHERE wait_type = 'WAITFOR' AND database_id = DB_ID()", "KILL %s"},
+		base.DXDatabaseTypeOracle:     {"SELECT sid || ',' || serial# FROM v$session WHERE event = 'PL/SQL lock timer'", "ALTER SYSTEM KILL SESSION '%s' IMMEDIATE"},
+	}
+	stopInTheMiddle(t, func(t *testing.T, r runner, scripts []SchemaScript) error {
+		stopped := make(chan error, 1)
+		go func() {
+			_, err := RunSchemaChanges(context.Background(), r.d.NameId, "1.0", scripts)
+			stopped <- err
+		}()
+		s := sessions[r.d.DatabaseType]
+		var id string
+		for err := r.d.Connection.Get(&id, s.find); err != nil; err = r.d.Connection.Get(&id, s.find) {
+			if !errors.Is(err, sql.ErrNoRows) {
+				t.Fatal(err)
+			}
+			select {
+			case early := <-stopped:
+				t.Fatalf("the runner ended before its connection was found: %v", early)
+			case <-time.After(schemaTestPause / 5):
+			}
+		}
+		_, killed := r.d.Connection.Exec(fmt.Sprintf(s.end, id))
+		err := <-stopped
+		if err == nil {
+			t.Fatalf("the runner went on without its connection %s: %v", id, killed)
+		}
+		if !r.together && !strings.Contains(err.Error(), "nobody knows if this statement ran") {
+			t.Errorf("the error does not say that the statement may have run: %v", err)
+		}
+		return err
+	})
+}
+
+func stopInTheMiddle(t *testing.T, stop func(t *testing.T, r runner, scripts []SchemaScript) error) {
+	t.Helper()
 	eachRunner(t, func(t *testing.T, r runner) {
 		item, visit := r.table("item"), r.table("visit")
 		slow := map[base.DXDatabaseType]string{
@@ -387,9 +439,7 @@ func TestEngineAStopInTheMiddleOfAStatement(t *testing.T) {
 		}[r.d.DatabaseType]
 		create, insert := "CREATE TABLE "+item+" (n INTEGER)", "INSERT INTO "+item+" VALUES (1)"
 		r.mustRun("schema_migration")
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_, err := RunSchemaChanges(ctx, r.d.NameId, "1.0", []SchemaScript{r.list, script("shop", 1, create, insert, slow)})
+		err := stop(t, r, []SchemaScript{r.list, script("shop", 1, create, insert, slow)})
 		wantError(t, err, "SCHEMA_CHANGE_FAILED", "statement 3 of 3")
 
 		// The connection ended, so the lock is free again at the latest when the statement ends in the database.
@@ -397,6 +447,7 @@ func TestEngineAStopInTheMiddleOfAStatement(t *testing.T) {
 		if r.together {
 			r.mustRun("shop 1", corrected)
 		} else {
+			r.wantRows("schema_migration SUCCEEDED, shop 1 STARTED")
 			_, err = r.run(corrected)
 			wantError(t, err, "SCHEMA_MIGRATION_UNFINISHED", `part "shop" version 1`, "statement 3 of 3 (CREATE TABLE", "Finish")
 			r.wantTable("visit", false)

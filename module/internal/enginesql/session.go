@@ -144,6 +144,7 @@ func (q Queries) TableExists(ctx context.Context, name string) (bool, error) {
 
 // RunText runs a statement as it is, without parameters. sqlx would take the ":" in a text such as '08:30' or uid::text
 // for the start of a name. With an error, refused says that the statement did not run. Without refused it may have run.
+// It may also have run when the connection broke. Then nothing more can be written through the connection.
 //
 // Oracle makes a procedure, a function, a package, a type or a trigger also when its text is wrong, and its driver does
 // not say so. RunText reads the faults and gives them as an error with refused. The object is there, and does not work.

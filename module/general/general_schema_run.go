@@ -330,7 +330,11 @@ func (r *schemaRun) failed(ctx context.Context, session *enginesql.Session, toge
 		if err := session.Transaction(ctx, func(dtx *databases.DXDatabaseTx) error {
 			return SchemaMigrationsIn(dtx).Finish(ctx, r.change.PartNameId, r.change.Version, false)
 		}); err != nil {
-			next = fmt.Sprintf("the %d statements before are saved, and the row could not get the status FAILED: %v", r.at, err)
+			// The connection broke, so the error of the statement does not say if the database ended it.
+			next = fmt.Sprintf("the %d statements before are saved, and the row keeps the status STARTED, because it could not get the status FAILED: %v", r.at, err)
+			if r.at < len(r.script.Statements) {
+				next += "; nobody knows if this statement ran, and the next start says what to do"
+			}
 		}
 	}
 	if r.noRow {

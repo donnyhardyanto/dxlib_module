@@ -788,6 +788,10 @@ The app gives one list with all its changes, also those that ran before:
     }
 
     // In the installer: stop the app, make a backup, and then
+    changes, err := schemaChanges(databaseType)
+    if err != nil {
+        return err
+    }
     ran, err := general.RunSchemaChanges(ctx, databaseNameId, appVersion, changes) // ran: what this call ran, also with an error
 
 **The list**
