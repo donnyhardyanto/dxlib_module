@@ -818,14 +818,15 @@ The app gives one list with all its changes, also those that ran before:
 **After a failure**
 
 The runner stops at the first change that fails, with `SCHEMA_CHANGE_FAILED`, the statement and the error of the database.
-Correct the cause or the text, and call it again. When the commit gave the error, nobody knows if the change is saved. The
-next call reads that in the database.
+Correct the cause or the text, and call it again. When the commit gave the error, nobody knows if it is saved. On PostgreSQL
+and SQL Server the next call reads that in the database and goes on. On MariaDB and Oracle it can need a person: see the last
+row.
 
 | Engine | What stays | The next call |
 | --- | --- | --- |
 | PostgreSQL, SQL Server | Nothing. A change and its row are one transaction, so there is no row with `FAILED` | runs the change from its first statement |
 | MariaDB, Oracle | The statements before the one that failed, because these engines save a change of a table at once. The row has the status `FAILED`, and its `file_hash` says how many statements ran, with their checksum | goes on with the statement that failed. That statement and those after it may have another text. Those that ran may not: `SCHEMA_CHANGE_EDITED` |
-| MariaDB, Oracle, when the program or the connection stopped in the middle of a statement | The same, with the status `STARTED`. Nobody knows if that statement ran | stops with `SCHEMA_MIGRATION_UNFINISHED` and names the statement |
+| MariaDB, Oracle, when the program or the connection stopped in the middle of a statement, or the commit of a statement gave an error | The same, with the status `STARTED`. Nobody knows if that statement is saved | stops with `SCHEMA_MIGRATION_UNFINISHED` and names the statement |
 
 For the last case, look in the database. When the statement ran, take it back by hand, or change its text so that it can run
 again. Then call this, and start again; the runner goes on with that statement:

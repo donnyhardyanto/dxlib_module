@@ -82,8 +82,8 @@ func SchemaMigrationScript(databaseType base.DXDatabaseType) (SchemaScript, erro
 //   - PostgreSQL and SQL Server save a change and its row together or not at all. The change runs again from its start.
 //   - MariaDB and Oracle save each change of a table at once. The row says which statements ran, so the next call goes on
 //     with the statement that failed. That statement and those after it may have a corrected text. When the program
-//     stopped in the middle of a statement, nobody knows if the statement ran. The next call then stops with
-//     SCHEMA_MIGRATION_UNFINISHED, and says which statement it is and what to do.
+//     stopped in the middle of a statement, or its commit gave an error, nobody knows if the statement is saved. The next
+//     call then stops with SCHEMA_MIGRATION_UNFINISHED, and says which statement it is and what to do.
 func RunSchemaChanges(ctx context.Context, databaseNameId, appVersion string, scripts []SchemaScript) (ran []SchemaChange, err error) {
 	d, err := enginesql.Database(databaseNameId)
 	if err != nil {
@@ -380,7 +380,7 @@ func (r *schemaRun) failed(ctx context.Context, session *enginesql.Session, toge
 	case !hasBegun:
 		next = "the next start goes on from here"
 	case r.unknown:
-		next = "nobody knows if this statement ran, so the row keeps the status STARTED, and the next start says what to do"
+		next = "nobody knows if this statement ran and is saved, so the row keeps the status STARTED, and the next start says what to do"
 	default:
 		next = fmt.Sprintf("the %d statements before are saved, and the next start goes on after them", r.at)
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
