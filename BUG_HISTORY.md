@@ -2,6 +2,18 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-090: with OnRoleAfterEdit a role edit answered the table row, and 500 when the database refused it
+
+- **Reported**: 2026-12-29, when the tests ran with the dxlib code that became v1.142.0.
+- **Cause**: with `OnRoleAfterEdit` set, `RoleEdit` and `RoleEditByUid` run their own copy of the steps of dxlib's `DoUpdateWithValidation`.
+  dxlib v1.142.0 changed two of these steps, and the copy did not follow: it answered the row of the table and not of the view `v_role`, so a
+  caller could see columns that the view leaves out, and it answered 500 for a duplicate key or a broken constraint.
+- **Fixed**: 2027-01-02. The copy answers the row of the view, 409 for a duplicate key and 422 for a broken constraint. Tests:
+  `TestPostgresRoleAfterEdit` and `TestPostgresRoleAfterEditRefusedByDatabase` on PostgreSQL (both failed with dxlib v1.142.0 before the
+  fix).
+- **Limit**: only an error of the write of the role itself gets 409 or 422. An error of the callback, and an error that the database gives at
+  the commit (a deferred constraint), go to the caller as they are.
+
 ## BUG-089: a run of tools/test-activity-record.sh left the data of its databases on the computer
 
 - **Reported**: 2027-01-01, when the disk of a computer that runs the tests was almost full.
