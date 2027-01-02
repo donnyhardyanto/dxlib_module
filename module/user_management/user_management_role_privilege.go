@@ -121,14 +121,8 @@ func (um *DxmUserManagement) rolePrivilegeCreateHeld(aepr *api.DXAPIEndPointRequ
 			return err
 		}
 		_, returning, err := t.TxInsertWithAudit(aepr, dtx, utils.JSON{"role_id": roleId, "privilege_id": privilegeId}, []string{t.FieldNameForRowUid})
-		switch {
-		case err == nil:
-		case databases.IsDuplicateKeyError(err):
-			return &tables.ErrInsertRefused{StatusCode: http.StatusConflict, Reason: tables.InsertRefusedReasonDuplicateKey, Table: t.GetFullTableName(), Err: err}
-		case databases.IsConstraintViolationError(err):
-			return &tables.ErrInsertRefused{StatusCode: http.StatusUnprocessableEntity, Reason: tables.InsertRefusedReasonConstraintViolation, Table: t.GetFullTableName(), Err: err}
-		default:
-			return err
+		if err != nil {
+			return refusedByDatabase(t.GetFullTableName(), err)
 		}
 		uid, _ = returning[t.FieldNameForRowUid].(string)
 		return nil
@@ -140,6 +134,18 @@ func (um *DxmUserManagement) rolePrivilegeCreateHeld(aepr *api.DXAPIEndPointRequ
 		t.FieldNameForRowUid: uid,
 	}))
 	return nil
+}
+
+// refusedByDatabase gives the error of a write the answer that dxlib's own handlers give: 409 for a duplicate key, 422 for
+// a broken constraint. Any other error stays as it is.
+func refusedByDatabase(table string, err error) error {
+	switch {
+	case databases.IsDuplicateKeyError(err):
+		return &tables.ErrInsertRefused{StatusCode: http.StatusConflict, Reason: tables.InsertRefusedReasonDuplicateKey, Table: table, Err: err}
+	case databases.IsConstraintViolationError(err):
+		return &tables.ErrInsertRefused{StatusCode: http.StatusUnprocessableEntity, Reason: tables.InsertRefusedReasonConstraintViolation, Table: table, Err: err}
+	}
+	return err
 }
 
 func (um *DxmUserManagement) RolePrivilegeTxInsert(dtx *databases.DXDatabaseTx, roleId int64, privilegeNameId string) (id int64, err error) {

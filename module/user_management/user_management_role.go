@@ -275,7 +275,9 @@ func (um *DxmUserManagement) roleParentMakesCircle(ctx context.Context, l *dxlib
 
 // roleUpdate saves an edit of a role and answers with the saved row. Without OnRoleAfterEdit it is dxlib's
 // DoUpdateWithValidation. With it, it takes the same steps and calls OnRoleAfterEdit before the commit; keep the two
-// the same when DoUpdateWithValidation changes. Only the removal of nil values is left out: data must hold none.
+// the same when DoUpdateWithValidation changes. Two steps are left out: the removal of nil values, because data must hold
+// none, and the encryption of columns, because the role table has no encrypted column. An error of OnRoleAfterEdit goes to
+// the caller as it is, also when the database refused a row of the service's own table.
 func (um *DxmUserManagement) roleUpdate(aepr *api.DXAPIEndPointRequest, id int64, data utils.JSON) error {
 	t := um.Role
 	if err := um.refuseProtectedRoleRename(aepr, id, data); err != nil {
@@ -313,7 +315,7 @@ func (um *DxmUserManagement) roleUpdate(aepr *api.DXAPIEndPointRequest, id int64
 		}
 		_, err = t.DXRawTable.TxUpdateById(dtx, id, data)
 		if err != nil {
-			return err
+			return refusedByDatabase(t.GetFullTableName(), err)
 		}
 		_, role, err := t.TxShouldGetById(dtx, id)
 		if err != nil {
@@ -325,7 +327,8 @@ func (um *DxmUserManagement) roleUpdate(aepr *api.DXAPIEndPointRequest, id int64
 		return err
 	}
 
-	_, updatedRow, err := t.DirectShouldGetById(aepr.Context, &aepr.Log, id)
+	// From the view, as a read: the table can hold columns that a caller must not see
+	_, updatedRow, err := t.DXRawTable.ShouldGetById(aepr.Context, &aepr.Log, id)
 	if err != nil {
 		return err
 	}
