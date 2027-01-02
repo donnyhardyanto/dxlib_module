@@ -2,6 +2,19 @@
 
 Entries move here from [BUG_OUTSTANDING.md](BUG_OUTSTANDING.md) when fixed, newest first.
 
+## BUG-091: a new role or user that the database refused was answered 500
+
+- **Reported**: 2027-01-02, by a reading of the code after BUG-090.
+- **Cause**: `RoleCreate`, `UserCreate`, `UserCreateV2` and `UserCreateWithoutPassword` make their rows in a transaction of their own, and
+  gave the error of each insert to the caller as it was. Their checks know only some rules of the tables. A row that broke another rule
+  was answered 500, which does not tell the client that its values are the reason: for example an identity number in use in `UserCreate`,
+  the same loginid in two requests at the same time, or a constraint that the service added. An edit of a role answers 409 or 422.
+- **Fixed**: 2027-01-02. They answer 409 `ERROR_DB_DUPLICATE_KEY` for a duplicate key and 422 `ERROR_DB_CONSTRAINT_VIOLATION` for a broken
+  constraint, for each row that they make. Tests on PostgreSQL: `TestPostgresCreateRefusedByDatabase` (failed before the fix),
+  `TestPostgresUserCreateIdentityNumberInUse` and `TestPostgresCreateCallbackRefusedByDatabase`.
+- **Limit**: as in BUG-090, an error of a callback, and an error that the database gives at the commit (a deferred constraint), go to the
+  caller as they are.
+
 ## BUG-090: with OnRoleAfterEdit a role edit answered the table row, and 500 when the database refused it
 
 - **Reported**: 2026-12-29, when the tests ran with the dxlib code that became v1.142.0.

@@ -114,6 +114,22 @@ func TestPostgresCreateRefusedByDatabase(t *testing.T) {
 	}
 }
 
+// UserCreate does not look for the identity number first, as UserCreateV2 does. The unique index of the module refuses it.
+func TestPostgresUserCreateIdentityNumberInUse(t *testing.T) {
+	s := newSchemaStore(t, passwordKey(t), "")
+	s.fill()
+	create := func(loginId string, wantStatus int, wantReason string) {
+		t.Helper()
+		_, more := newUserCreatePreKey(t, s.um)
+		more["identity_number"] = "3171"
+		status, body, _ := s.send(s.um.UserCreate, userParameters(loginId, more))
+		s.wantAnswer(loginId, status, body, wantStatus, wantReason)
+	}
+	create("ana", http.StatusOK, "uid")
+	create("budi", http.StatusConflict, tables.InsertRefusedReasonDuplicateKey)
+	s.want("0", `SELECT count(*) FROM user_management.user WHERE loginid = 'budi'`)
+}
+
 // A row of the service's own table that the database refuses in a callback is the service's to answer.
 func TestPostgresCreateCallbackRefusedByDatabase(t *testing.T) {
 	s, creates := createCases(t)

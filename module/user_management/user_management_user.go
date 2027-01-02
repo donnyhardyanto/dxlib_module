@@ -625,7 +625,7 @@ func (um *DxmUserManagement) UserCreate(aepr *api.DXAPIEndPointRequest) (err err
 		}
 		_, userReturning, err2 := um.User.TxInsertWithAudit(aepr, tx, p, []string{"id", "uid"})
 		if err2 != nil {
-			return err2
+			return refusedByDatabase(um.User.GetFullTableName(), err2)
 		}
 		userId, _ = utilsJson.GetInt64(userReturning, "id")
 		if uid, ok := userReturning["uid"].(string); ok {
@@ -638,7 +638,7 @@ func (um *DxmUserManagement) UserCreate(aepr *api.DXAPIEndPointRequest) (err err
 			"membership_number": membershipNumber,
 		}, []string{"uid"})
 		if err2 != nil {
-			return err2
+			return refusedByDatabase(um.UserOrganizationMembership.GetFullTableName(), err2)
 		}
 		if uid, ok := orgMemberReturning["uid"].(string); ok {
 			userOrganizationMembershipUid = uid
@@ -650,7 +650,7 @@ func (um *DxmUserManagement) UserCreate(aepr *api.DXAPIEndPointRequest) (err err
 			"role_id":         roleId,
 		}, []string{"id", "uid"})
 		if err2 != nil {
-			return err2
+			return refusedByDatabase(um.UserRoleMembership.GetFullTableName(), err2)
 		}
 		userRoleMembershipId, _ = utilsJson.GetInt64(roleMemberReturning, "id")
 		if uid, ok := roleMemberReturning["uid"].(string); ok {
@@ -659,7 +659,7 @@ func (um *DxmUserManagement) UserCreate(aepr *api.DXAPIEndPointRequest) (err err
 
 		err2 = um.TxUserPasswordCreate(tx, userId, userPassword)
 		if err2 != nil {
-			return err2
+			return refusedByDatabase(um.UserPassword.GetFullTableName(), err2)
 		}
 
 		if um.OnUserAfterCreate != nil {
@@ -893,7 +893,7 @@ func (um *DxmUserManagement) userCreateV2(aepr *api.DXAPIEndPointRequest, withPa
 
 		_, userReturning, err2 := um.User.TxInsertWithAudit(aepr, tx, p, []string{"id", "uid"})
 		if err2 != nil {
-			return err2
+			return refusedByDatabase(um.User.GetFullTableName(), err2)
 		}
 		userId, _ = utilsJson.GetInt64(userReturning, "id")
 		if uid, ok := userReturning["uid"].(string); ok {
@@ -907,7 +907,7 @@ func (um *DxmUserManagement) userCreateV2(aepr *api.DXAPIEndPointRequest, withPa
 				"membership_number": membershipNumber,
 			}, []string{"uid"})
 			if err2 != nil {
-				return err2
+				return refusedByDatabase(um.UserOrganizationMembership.GetFullTableName(), err2)
 			}
 			if uid, ok := orgMemberReturning["uid"].(string); ok {
 				userOrganizationMembershipUid = uid
@@ -919,7 +919,7 @@ func (um *DxmUserManagement) userCreateV2(aepr *api.DXAPIEndPointRequest, withPa
 				"role_id":         roleId,
 			}, []string{"id", "uid"})
 			if err2 != nil {
-				return err2
+				return refusedByDatabase(um.UserRoleMembership.GetFullTableName(), err2)
 			}
 			userRoleMembershipId, _ = utilsJson.GetInt64(roleMemberReturning, "id")
 			if uid, ok := roleMemberReturning["uid"].(string); ok {
@@ -930,7 +930,7 @@ func (um *DxmUserManagement) userCreateV2(aepr *api.DXAPIEndPointRequest, withPa
 		if withPassword {
 			err2 = um.TxUserPasswordCreate(tx, userId, userPassword)
 			if err2 != nil {
-				return err2
+				return refusedByDatabase(um.UserPassword.GetFullTableName(), err2)
 			}
 		}
 

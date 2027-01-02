@@ -80,7 +80,7 @@ func (um *DxmUserManagement) RoleCreate(aepr *api.DXAPIEndPointRequest) (err err
 		}
 		_, returningValues, err := t.DXRawTable.TxInsert(dtx, p, []string{t.FieldNameForRowUid})
 		if err != nil {
-			return err
+			return refusedByDatabase(t.GetFullTableName(), err)
 		}
 		if uid, ok := returningValues[t.FieldNameForRowUid].(string); ok {
 			newUid = uid
